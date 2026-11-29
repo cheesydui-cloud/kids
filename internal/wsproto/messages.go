@@ -89,6 +89,15 @@ type Hello struct {
 	// see hub.go's fillNodeRelayHosts. Empty from agents that predate this probe.
 	ProbedV4 string `json:"probed_v4,omitempty"`
 	ProbedV6 string `json:"probed_v6,omitempty"`
+	// ControlProxy is the http(s) proxy this hello's websocket actually used.
+	// Empty when the dial is direct (including when no_proxy bypasses a
+	// configured proxy). The panel must not treat that connection's source
+	// address as relay_host: it is the proxy, not this node.
+	ControlProxy string `json:"control_proxy,omitempty"`
+	// ReachableV4 is a public IPv4 other hops can use to reach this node,
+	// discovered off the control path (NIC or cloud metadata). Only meaningful
+	// when ControlProxy is set. Never the proxy's own address.
+	ReachableV4 string `json:"reachable_v4,omitempty"`
 	// DeclaredRelayHost/DeclaredRelayHostV6 are explicit operator-provided
 	// addresses (daemon --relay-host/--relay-host-v6), distinct from
 	// ProbedV4/ProbedV6 which are the agent's own outbound-route guesses.

@@ -22,6 +22,49 @@ require_val() {
   fi
 }
 
+# proxy_port_banned is true for ports Po0 blocks in both directions.
+proxy_port_banned() {
+  case "$1" in
+    80|443|8080|8443|8000|1080) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# proxy_listen_port prints the TCP port of a proxy URL.
+proxy_listen_port() {
+  local rest="${1#*://}"
+  rest="${rest%%/*}"
+  rest="${rest%%\?*}"
+  rest="${rest##*@}"
+  case "$rest" in
+    *:*) ;;
+    *) die "--proxy 缺少端口" ;;
+  esac
+  local port="${rest##*:}"
+  case "$port" in
+    ''|*[!0-9]*) die "--proxy 端口不合法" ;;
+  esac
+  printf '%s' "$port"
+}
+
+# proxy_unit_env prints systemd Environment lines for an http(s) proxy.
+# Socks proxies are download-only; the long-running websocket cannot use them.
+proxy_unit_env() {
+  case "${INSTALL_PROXY:-}" in
+    http://*|https://*)
+      printf 'Environment=http_proxy=%s\n' "$INSTALL_PROXY"
+      printf 'Environment=https_proxy=%s\n' "$INSTALL_PROXY"
+      printf 'Environment=HTTP_PROXY=%s\n' "$INSTALL_PROXY"
+      printf 'Environment=HTTPS_PROXY=%s\n' "$INSTALL_PROXY"
+      printf 'Environment=no_proxy=localhost,127.0.0.1,::1\n'
+      ;;
+  esac
+}
+
+if [[ "${KIDS_INSTALL_LIB_ONLY:-}" == 1 ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "请以 root 运行（精简系统往往没有 sudo）"
 
 PANEL_URL="${KIDS_PANEL_URL:-}"
@@ -59,7 +102,7 @@ kids 节点安装（只连面板）
   --relay-host H    数据面 IPv4/域名
   --relay-host-v6 H 数据面 IPv6
   --insecure        允许明文 http 控制信道
-  --proxy URL       下载安装脚本/二进制时走 HTTP 或 SOCKS 代理
+  --proxy URL       下载走代理。http(s) 代理会写入服务，供长期连接使用
   -k                curl 跳过 TLS 校验（自签证书）
 H
       exit 0 ;;
@@ -98,7 +141,15 @@ if [[ -n "$INSTALL_PROXY" ]]; then
     *) die "--proxy 只支持 http(s)://、socks5:// 或 host:port，例如 http://127.0.0.1:7890" ;;
   esac
   CURL_PROXY=(-x "$INSTALL_PROXY")
+  proxy_port="$(proxy_listen_port "$INSTALL_PROXY")"
+  if proxy_port_banned "$proxy_port"; then
+    die "--proxy 端口 ${proxy_port} 已被封，请改用其它端口（例如 18443）"
+  fi
   note "下载走代理: $INSTALL_PROXY"
+  case "$INSTALL_PROXY" in
+    http://*|https://*) ;;
+    *) warn "socks 代理只用于本次下载。长期连接不会走这个代理。Po0 请改用 http://代理:端口" ;;
+  esac
 fi
 
 case "$PANEL_URL" in
@@ -219,6 +270,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
+$(proxy_unit_env)
 ExecStart=$INSTALL_DIR/nft-agent daemon$extra
 Restart=always
 RestartSec=3
@@ -269,3 +321,37 @@ echo "架构:     linux-$ARCH"
 echo "版本:     $ver"
 echo "sha256:   $got"
 echo "日志:     journalctl -u nft-daemon.service -f"
+case "${INSTALL_PROXY:-}" in
+  http://*|https://*)
+    echo "出口代理只用于连接面板，不是这台机器的对外地址。"
+    guess="$(ip -4 -o addr show scope global 2>/dev/null | awk '
+      $2 == "lo" || $2 ~ /^(docker|br-|veth|cni|flannel|kube|virbr|tun|tap)/ { next }
+      {
+        split($4, a, "/")
+        ip = a[1]
+        if (ip ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.|169\.254\.|127\.)/) next
+        print ip
+        exit
+      }
+    ' || true)"
+    if [[ -z "$guess" ]]; then
+      for meta in \
+        http://metadata.tencentyun.com/latest/meta-data/public-ipv4 \
+        http://100.100.100.200/latest/meta-data/eipv4 \
+        http://169.254.169.254/latest/meta-data/public-ipv4
+      do
+        guess="$(curl -fsS --noproxy '*' --max-time 2 "$meta" 2>/dev/null | tr -d '[:space:]' || true)"
+        case "$guess" in
+          [0-9]*.[0-9]*.[0-9]*.[0-9]*) break ;;
+          *) guess="" ;;
+        esac
+      done
+    fi
+    if [[ -n "$guess" ]]; then
+      echo "对外地址请填: $guess"
+      echo "不要填代理地址。到面板保存后，这个字段不会再被代理地址覆盖。"
+    else
+      echo "没有自动识别到公网地址。请到云控制台查看这台机器的公网 IP，填到面板的对外地址。不要填代理地址。"
+    fi
+    ;;
+esac

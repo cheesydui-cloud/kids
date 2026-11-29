@@ -291,6 +291,12 @@ func (s *Server) serveBinary(w http.ResponseWriter, r *http.Request) {
 	http.ServeContent(w, r, "nft-agent", time.Time{}, bytes.NewReader(art.Data))
 }
 
+func (s *Server) servePo0Exit(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, installscript.Po0Exit)
+}
+
 func (s *Server) serveInstallAgent(w http.ResponseWriter, r *http.Request) {
 	// Prefer the origin the node just used to fetch this script. settings.panel_url
 	// is often empty on a fresh panel, which used to bake an empty string and the

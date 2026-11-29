@@ -3,6 +3,9 @@ package server
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -81,6 +84,52 @@ func TestServeInstallAgentBakesPanelURL(t *testing.T) {
 	if strings.Contains(body, `" != "http://31.40.214.186:7788"`) ||
 		strings.Contains(body, `" == "http://31.40.214.186:7788"`) {
 		t.Fatal("baked URL leaked into comparisons; valid panel-url would be rejected")
+	}
+}
+
+func TestInstallAgentHttpProxyIsWrittenIntoUnit(t *testing.T) {
+	s := installscript.AgentInstall
+	if !strings.Contains(s, "Environment=HTTPS_PROXY=") {
+		t.Fatal("http proxy must be written into nft-daemon.service")
+	}
+	if !strings.Contains(s, "proxy_port_banned") {
+		t.Fatal("installer must reject proxy ports Po0 blocks")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Log("bash not installed; static checks passed")
+		return
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "install-agent.sh")
+	if err := os.WriteFile(path, []byte(s), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(bash, "-c", `
+set -euo pipefail
+export KIDS_INSTALL_LIB_ONLY=1
+source "$1"
+INSTALL_PROXY="http://10.1.2.3:18443"
+env_out="$(proxy_unit_env)"
+printf '%s\n' "$env_out" | grep -q 'Environment=HTTPS_PROXY=http://10.1.2.3:18443'
+printf '%s\n' "$env_out" | grep -q 'Environment=http_proxy=http://10.1.2.3:18443'
+if ! proxy_port_banned 443 || ! proxy_port_banned 1080; then
+  echo "banned port was accepted" >&2
+  exit 1
+fi
+if proxy_port_banned 18443; then
+  echo "18443 was treated as banned" >&2
+  exit 1
+fi
+INSTALL_PROXY="socks5://10.1.2.3:18443"
+if [[ -n "$(proxy_unit_env)" ]]; then
+  echo "socks proxy must not be written into the unit" >&2
+  exit 1
+fi
+`, "bash", path)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("proxy unit check failed: %v\n%s", err, out)
 	}
 }
 

@@ -793,3 +793,82 @@ func TestHubAppliesDeclaredRelayHostV6(t *testing.T) {
 		t.Error("RelayHostV6Declared should be true after a hello carrying DeclaredRelayHostV6")
 	}
 }
+
+func TestHubDoesNotSeedRelayHostFromControlProxy(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	c := dialWSWithForwardedFor(t, srv, "177.5.54.5")
+	hp, _ := json.Marshal(wsproto.Hello{
+		NodeToken:    "tok-good",
+		AgentVersion: "v1",
+		OS:           "linux",
+		Arch:         "amd64",
+		ProbedV4:     "10.0.0.8",
+		ControlProxy: "http://177.5.54.5:18443",
+		ReachableV4:  "203.0.113.9",
+	})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	_ = recvEnvelope(t, c)
+	syncByPing(t, c)
+
+	got, err := db.GetNode(hub.DB, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RelayHost != "203.0.113.9" {
+		t.Errorf("RelayHost = %q, want 203.0.113.9 (node address, not the proxy)", got.RelayHost)
+	}
+}
+
+func TestHubClearsProxySeededRelayHost(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	if err := db.UpdateNodeRelayHost(hub.DB, n.ID, "177.5.54.5"); err != nil {
+		t.Fatal(err)
+	}
+	c := dialWSWithForwardedFor(t, srv, "177.5.54.5")
+	hp, _ := json.Marshal(wsproto.Hello{
+		NodeToken:    "tok-good",
+		AgentVersion: "v1",
+		OS:           "linux",
+		Arch:         "amd64",
+		ProbedV4:     "10.1.2.3",
+		ControlProxy: "http://177.5.54.5:18443",
+	})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	_ = recvEnvelope(t, c)
+	syncByPing(t, c)
+
+	got, err := db.GetNode(hub.DB, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RelayHost != "" {
+		t.Errorf("RelayHost = %q, want empty (proxy seed cleared when the node address is unknown)", got.RelayHost)
+	}
+}
+
+func TestHubKeepsManualRelayHostWhenControlIsProxied(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	if err := db.UpdateNodeRelayHost(hub.DB, n.ID, "203.0.113.50"); err != nil {
+		t.Fatal(err)
+	}
+	c := dialWSWithForwardedFor(t, srv, "177.5.54.5")
+	hp, _ := json.Marshal(wsproto.Hello{
+		NodeToken:    "tok-good",
+		AgentVersion: "v1",
+		OS:           "linux",
+		Arch:         "amd64",
+		ControlProxy: "http://177.5.54.5:18443",
+		ReachableV4:  "198.51.100.8",
+	})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	_ = recvEnvelope(t, c)
+	syncByPing(t, c)
+
+	got, err := db.GetNode(hub.DB, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RelayHost != "203.0.113.50" {
+		t.Errorf("RelayHost = %q, want unchanged 203.0.113.50", got.RelayHost)
+	}
+}

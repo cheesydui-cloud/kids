@@ -63,6 +63,24 @@ if [ -f /var/lib/nft/bootstrap-admin-password ]; then
     chown kids:kids /var/lib/nft/bootstrap-admin-password 2>/dev/null || true
   fi
 fi
+image_bin=/usr/local/lib/kids/nft-server
+stamp=/var/lib/nft/image-stamp
+if [ -x "$image_bin" ]; then
+  if command -v sha256sum >/dev/null 2>&1; then
+    image_id="$(sha256sum "$image_bin" | awk '{print $1}')"
+  else
+    image_id="$(stat -c '%s-%Y' "$image_bin" 2>/dev/null || wc -c <"$image_bin")"
+  fi
+  old_id="$(tr -d '\r\n' <"$stamp" 2>/dev/null || true)"
+  if [ "$image_id" != "$old_id" ]; then
+    rm -f /var/lib/nft/nft-server.next
+    printf '%s\n' "$image_bin" > /var/lib/nft/nft-server.live
+    printf '%s\n' "$image_id" > "$stamp"
+    if id kids >/dev/null 2>&1; then
+      chown kids:kids /var/lib/nft/nft-server.live "$stamp" 2>/dev/null || true
+    fi
+  fi
+fi
 if [ ! -s /var/lib/nft/nft-server.live ]; then
   printf '%s\n' /usr/local/lib/kids/nft-server > /var/lib/nft/nft-server.live
   chown kids:kids /var/lib/nft/nft-server.live 2>/dev/null || true

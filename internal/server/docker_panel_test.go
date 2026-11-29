@@ -52,7 +52,7 @@ func TestInstallDockerPanelScript(t *testing.T) {
 			}
 		}
 	}
-	for _, needle := range []string{"# kids-docker-init", "--reuid=kids", "bootstrap-admin-password", "chmod 600"} {
+	for _, needle := range []string{"# kids-docker-init", "--reuid=kids", "bootstrap-admin-password", "chmod 600", "image-stamp", "nft-server.next"} {
 		if !strings.Contains(initScript, needle) {
 			t.Fatalf("docker-init.sh missing %s", needle)
 		}

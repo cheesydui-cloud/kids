@@ -1,0 +1,5 @@
+.git
+docs
+web/node_modules
+**/*_test.go
+*.md

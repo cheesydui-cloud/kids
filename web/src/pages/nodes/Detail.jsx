@@ -7,8 +7,47 @@ import { Layout, useToast, useBlur } from '../../components/Layout'
 import { Loading, Empty, Badge, ProtoBadge, ModeBadge, SensText, NodeTypeBadge, NodeStackBadge, useConfirm, Select, Modal, CopyText, Spinner, DateInput } from '../../components/ui'
 import { TableBox, TopbarTitle } from '../../components/page'
 import { copyToClipboard } from '../../lib/clipboard'
+import { parsePo0Proxy, po0ProxyError, po0ExitCommand, po0InstallCommand } from '../../lib/installCmd'
 
 const card = 'bg-surface border border-line rounded-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)]'
+
+function InstallCommandBlock({ title, hint, cmd, blurred, onCopy }) {
+  return (
+    <div className="mb-3">
+      <div className="mb-1.5 text-[13px] font-semibold text-ink">{title}</div>
+      {hint && <p className="m-0 mb-1.5 text-[12px] text-ink-mut">{hint}</p>}
+      <div className="relative bg-[#1e1e2e] dark:bg-app border border-line rounded-[10px] px-5 py-[18px]">
+        <button onClick={() => onCopy(cmd)}
+          className="absolute top-3.5 right-3.5 text-[12.5px] font-semibold text-[#a0a4b0] bg-[#2a2a3c] border border-[#3a3a4c] px-3.5 py-[6px] rounded-[7px] cursor-pointer hover:bg-[#33334a] transition-colors">复制</button>
+        <pre className="m-0 font-mono text-[13px] leading-[1.75] text-[#e8ecf3] whitespace-pre-wrap break-all">
+          <SensText blurred={blurred}>{cmd}</SensText>
+        </pre>
+      </div>
+    </div>
+  )
+}
+
+function Po0InstallCommands({ proxy, panelUrl, token, portRange, relayHost, relayHostV6, insecure, blurred, onCopy }) {
+  const parsed = parsePo0Proxy(proxy)
+  const exitCmd = po0ExitCommand(proxy, panelUrl)
+  const installCmd = parsed.ok
+    ? po0InstallCommand({ panelUrl, token, portRange, relayHost, relayHostV6, insecure, proxy })
+    : ''
+  return (
+    <>
+      <InstallCommandBlock title="出口机先执行" hint="在能打开面板的出口机上执行。失败只会停在这一条命令，不会退出 SSH。跑完把打印的出口代理填到上面。"
+        cmd={exitCmd} blurred={blurred} onCopy={onCopy} />
+      {parsed.ok ? (
+        <InstallCommandBlock title="Po0 上执行" hint="先确认 curl -x 代理能打开面板，再贴这一段。"
+          cmd={installCmd} blurred={blurred} onCopy={onCopy} />
+      ) : (
+        <div className="mb-3 px-3 py-2 bg-transparent border-[1.5px] border-amber-500/45 rounded-xl text-amber-800 dark:text-amber-300 text-[13px]">
+          {po0ProxyError(parsed.reason)}
+        </div>
+      )}
+    </>
+  )
+}
 
 function semverLT(a, b) {
   const pa = (a || '').replace(/^v/, '').split('.').map(Number)
@@ -47,6 +86,8 @@ export default function NodeDetail() {
   const [cmdRelayHost, setCmdRelayHost] = useState('')
   const [cmdRelayHostV6, setCmdRelayHostV6] = useState('')
   const [cmdChina, setCmdChina] = useState(() => sessionStorage.getItem('nodes.install.china') === '1')
+  const [cmdPo0, setCmdPo0] = useState(() => sessionStorage.getItem('nodes.install.po0') === '1')
+  const [cmdPo0Proxy, setCmdPo0Proxy] = useState(() => sessionStorage.getItem('nodes.install.po0proxy') || '')
   // CF DNS for line entry domain (same idea as 落地仓库).
   const [cfSync, setCfSync] = useState(false)
   const [backendIP, setBackendIP] = useState('')
@@ -329,6 +370,8 @@ export default function NodeDetail() {
     needsInsecure = true
   }
 
+  const po0Parsed = parsePo0Proxy(cmdPo0Proxy)
+  const relayIsProxy = !!(po0Parsed.ok && node?.relay_host && node.relay_host === po0Parsed.host)
   const portRangePart = node.port_range && node.port_range !== '10001-60000'
     ? ` \\\n  --port-range ${node.port_range}`
     : ' \\\n  --port-range 10001-60000'
@@ -427,6 +470,11 @@ export default function NodeDetail() {
               <InfoRow label="对外地址" mono>
                 {node.relay_host ? <SensText blurred={blurred}>{node.relay_host}</SensText> : <span className="text-ink-mut">未设置（设置后才能进链路）</span>}
               </InfoRow>
+              {relayIsProxy && (
+                <div className="col-span-2 mb-2 px-3 py-2 bg-transparent border-[1.5px] border-amber-500/45 rounded-xl text-amber-800 dark:text-amber-300 text-[13px]">
+                  对外地址写成了出口代理。用户和上一跳会连到出口机，不是这台 Po0。改成 Po0 自己的公网 IP 再保存。
+                </div>
+              )}
               <InfoRow label="IPv6 对外地址" mono>
                 {node.relay_host_v6 ? <SensText blurred={blurred}>{node.relay_host_v6}</SensText> : <span className="text-ink-mut">未设置</span>}
               </InfoRow>
@@ -506,14 +554,56 @@ export default function NodeDetail() {
                 <input type="checkbox" checked={cmdChina} onChange={e => {
                   const on = e.target.checked
                   setCmdChina(on)
+                  if (on) {
+                    setCmdPo0(false)
+                    sessionStorage.setItem('nodes.install.po0', '0')
+                  }
                   sessionStorage.setItem('nodes.install.china', on ? '1' : '0')
                 }} />
                 国内机器
               </label>
+              <label className="inline-flex items-center gap-2 text-ink-soft cursor-pointer select-none">
+                <input type="checkbox" checked={cmdPo0} onChange={e => {
+                  const on = e.target.checked
+                  setCmdPo0(on)
+                  if (on) {
+                    setCmdChina(false)
+                    sessionStorage.setItem('nodes.install.china', '0')
+                  }
+                  sessionStorage.setItem('nodes.install.po0', on ? '1' : '0')
+                }} />
+                Po0 机器
+              </label>
               {cmdChina && (
                 <span className="text-[12px] text-ink-mut">从 GitHub 镜像拉 nft-agent，不经过国外面板下载；装好后仍直连面板</span>
               )}
+              {cmdPo0 && (
+                <span className="text-[12px] text-ink-mut">Po0 不直连面板。出口代理只给控制连接用，不要把它写成对外地址</span>
+              )}
             </div>
+            {cmdPo0 && (
+              <div className="mb-3 flex items-center gap-2.5 flex-wrap text-[13px]">
+                <span className="text-ink-soft">出口代理</span>
+                <input className="input-field font-mono" style={{ height: 30, maxWidth: 280 }} value={cmdPo0Proxy}
+                  onChange={e => {
+                    setCmdPo0Proxy(e.target.value)
+                    sessionStorage.setItem('nodes.install.po0proxy', e.target.value)
+                  }} placeholder="http://出口地址:18443" />
+              </div>
+            )}
+            {cmdPo0 ? (
+              <Po0InstallCommands
+                proxy={cmdPo0Proxy}
+                panelUrl={normalizedPanelUrl}
+                token={tokenForCmd}
+                portRange={node.port_range}
+                relayHost={cmdRelayHost.trim()}
+                relayHostV6={cmdRelayHostV6.trim()}
+                insecure={needsInsecure}
+                blurred={blurred}
+                onCopy={text => copyToClipboard(text).then(() => toast('已复制')).catch(() => toast('复制失败', 'error'))}
+              />
+            ) : (
             <div className="relative bg-[#1e1e2e] dark:bg-app border border-line rounded-[10px] px-5 py-[18px]">
               <button onClick={() => copyToClipboard(installCmd).then(() => toast('已复制')).catch(() => toast('复制失败', 'error'))}
                 className="absolute top-3.5 right-3.5 text-[12.5px] font-semibold text-[#a0a4b0] bg-[#2a2a3c] border border-[#3a3a4c] px-3.5 py-[6px] rounded-[7px] cursor-pointer hover:bg-[#33334a] transition-colors">复制</button>
@@ -521,6 +611,7 @@ export default function NodeDetail() {
                 <SensText blurred={blurred}>{installCmd}</SensText>
               </pre>
             </div>
+            )}
           </section>
           )}
 
@@ -537,7 +628,7 @@ export default function NodeDetail() {
               </form>
             </ConfigField>
 
-            <ConfigField label="对外地址" hint="用户和上一跳连接这台机器时用的域名或 IP">
+            <ConfigField label="对外地址" hint={relayIsProxy ? "这是出口代理的地址。改成 Po0 自己的公网 IP 再保存，保存后不会被代理地址盖掉" : "用户和上一跳连接这台机器时用的域名或 IP"}>
               <form onSubmit={saveRelay} className="flex gap-2">
                 <input className="input-field font-mono flex-1" value={relayHost} onChange={e => setRelayHost(e.target.value)} placeholder="域名或 IP" disabled={node.relay_host_declared} />
                 <button type="submit" className="btn-primary flex-none px-5" disabled={node.relay_host_declared}>保存</button>

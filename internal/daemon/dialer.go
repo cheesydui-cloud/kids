@@ -77,6 +77,13 @@ const (
 	probeV6Target = "[2001:4860:4860::8888]:80"
 )
 
+// Replaced in tests so a hello can carry a proxy without pointing the
+// websocket dial at one.
+var (
+	controlProxyForHello = controlProxyFor
+	reachableV4ForHello  = discoverReachableV4
+)
+
 // DialerConfig wires the dialer to its host daemon without import cycles.
 // GetState/OnApply give the dialer read-and-write access to the
 // owner-segmented state through plain function values so the test in
@@ -501,6 +508,11 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 
 	_, currentMeta := d.cfg.GetState()
 	probedV4, probedV6 := probeOutboundIPs()
+	controlProxy := controlProxyForHello(d.cfg.URL)
+	reachableV4 := ""
+	if controlProxy != "" {
+		reachableV4 = reachableV4ForHello(controlProxy)
+	}
 	discReason, discAt := loadDisconnect(d.cfg.DisconnectPath)
 	helloPayload, err := json.Marshal(wsproto.Hello{
 		NodeToken:            d.cfg.Token,
@@ -512,6 +524,8 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 		PortRange:            d.cfg.PortRange,
 		ProbedV4:             probedV4,
 		ProbedV6:             probedV6,
+		ControlProxy:         controlProxy,
+		ReachableV4:          reachableV4,
 		DeclaredRelayHost:    d.cfg.DeclaredRelayHost,
 		DeclaredRelayHostV6:  d.cfg.DeclaredRelayHostV6,
 		LastDisconnectReason: discReason,

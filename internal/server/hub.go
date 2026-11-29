@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -232,7 +233,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	applyDeclaredRelayHosts(h.DB, node, hello.DeclaredRelayHost, hello.DeclaredRelayHostV6)
-	fillNodeRelayHosts(h.DB, node, connectIP, hello.ProbedV4, hello.ProbedV6, hello.DeclaredRelayHost, hello.DeclaredRelayHostV6)
+	fillNodeRelayHosts(h.DB, node, connectIP, hello.ProbedV4, hello.ProbedV6, hello.DeclaredRelayHost, hello.DeclaredRelayHostV6, hello.ControlProxy, hello.ReachableV4)
 	// After fill, so a first seed of an empty relay does not look like a change.
 	// node.Address is still the previous connect IP; MarkNodeOnline does not
 	// mutate the in-memory struct.
@@ -678,6 +679,13 @@ func forwardedClientIP(r *http.Request) string {
 // OTHER family, the one this connection didn't use. Never overwrites a
 // manually-configured value (only fires when the DB field is still empty).
 //
+// Exception: when controlProxy is set, this websocket arrived through that
+// proxy, so connectIP is the proxy, not the node. It must not be written
+// into relay_host. A previous seed that still equals the proxy (or this
+// connection's source) is replaced with reachableV4, or cleared, unless the
+// operator declared the field. A saved address that is neither the proxy
+// nor this connection's source is left alone.
+//
 // relay_host must always hold a v4 literal or hostname: an IPv6 literal
 // found there can only be leftover data from before the two fields were
 // split by address family. Such a value is evicted from relay_host
@@ -699,11 +707,13 @@ func forwardedClientIP(r *http.Request) string {
 // value suppresses auto-fill for its family regardless of whether it was
 // valid. Nodes that never declare anything see declaredV4/declaredV6 always
 // empty, so this guard is always true for them and behavior is unchanged.
-func fillNodeRelayHosts(d *sql.DB, node *db.Node, connectIP, probedV4, probedV6, declaredV4, declaredV6 string) {
+func fillNodeRelayHosts(d *sql.DB, node *db.Node, connectIP, probedV4, probedV6, declaredV4, declaredV6, controlProxy, reachableV4 string) {
 	connectIsV6 := false
 	if ip := net.ParseIP(connectIP); ip != nil {
 		connectIsV6 = ip.To4() == nil
 	}
+	proxyHost := controlProxyHost(controlProxy)
+	proxied := proxyHost != ""
 	if ip := net.ParseIP(node.RelayHost); ip != nil && ip.To4() == nil {
 		if node.RelayHostV6 == "" && !(connectIsV6 && connectIP != "") {
 			_ = db.UpdateNodeRelayHostV6(d, node.ID, node.RelayHost)
@@ -712,20 +722,111 @@ func fillNodeRelayHosts(d *sql.DB, node *db.Node, connectIP, probedV4, probedV6,
 		_ = db.UpdateNodeRelayHost(d, node.ID, "")
 		node.RelayHost = ""
 	}
+	candidate := relayCandidate(reachableV4, proxyHost, connectIP)
+	writeV4 := func(host string) {
+		if node.RelayHost == host {
+			return
+		}
+		if err := db.UpdateNodeRelayHost(d, node.ID, host); err != nil {
+			log.Printf("hub: node %d relay_host: %v", node.ID, err)
+			return
+		}
+		node.RelayHost = host
+	}
 	if node.RelayHost == "" && declaredV4 == "" {
-		if !connectIsV6 && connectIP != "" {
-			_ = db.UpdateNodeRelayHost(d, node.ID, connectIP)
-		} else if probedV4 != "" {
-			_ = db.UpdateNodeRelayHost(d, node.ID, probedV4)
+		if !proxied && !connectIsV6 && connectIP != "" {
+			writeV4(connectIP)
+		} else if candidate != "" {
+			writeV4(candidate)
+		} else if !connectIsV6 && probedV4 != "" && !proxied {
+			writeV4(probedV4)
+		}
+	} else if proxied && declaredV4 == "" && !node.RelayHostDeclared && relayHostIsControlPath(node.RelayHost, proxyHost, connectIP) {
+		if candidate != "" {
+			log.Printf("hub: node %d relay_host %q is the control proxy, using %s", node.ID, node.RelayHost, candidate)
+			writeV4(candidate)
+		} else {
+			log.Printf("hub: node %d relay_host %q is the control proxy, clearing", node.ID, node.RelayHost)
+			writeV4("")
 		}
 	}
 	if node.RelayHostV6 == "" && declaredV6 == "" {
-		if connectIsV6 && connectIP != "" {
+		if connectIsV6 && connectIP != "" && !proxied {
 			_ = db.UpdateNodeRelayHostV6(d, node.ID, connectIP)
 		} else if probedV6 != "" {
 			_ = db.UpdateNodeRelayHostV6(d, node.ID, probedV6)
 		}
 	}
+}
+
+func controlProxyHost(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.Trim(u.Hostname(), "[]")
+}
+
+func sameHost(a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	ia, ib := net.ParseIP(a), net.ParseIP(b)
+	if ia != nil && ib != nil {
+		return ia.Equal(ib)
+	}
+	return strings.EqualFold(a, b)
+}
+
+func publicRelayIPv4(s string) bool {
+	ip := net.ParseIP(strings.TrimSpace(s))
+	if ip == nil {
+		return false
+	}
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	if v4.IsPrivate() || v4.IsLoopback() || v4.IsLinkLocalUnicast() || v4.IsMulticast() || v4.IsUnspecified() {
+		return false
+	}
+	if v4[0] == 100 && v4[1]&0xc0 == 64 {
+		return false
+	}
+	if v4[0] == 0 || v4[0] >= 224 {
+		return false
+	}
+	return true
+}
+
+func relayCandidate(reachable, proxyHost, connectIP string) string {
+	ip := strings.TrimSpace(reachable)
+	if !publicRelayIPv4(ip) {
+		return ""
+	}
+	if sameHost(ip, proxyHost) || sameHost(ip, connectIP) {
+		return ""
+	}
+	return ip
+}
+
+func relayHostIsControlPath(relay, proxyHost, connectIP string) bool {
+	if relay == "" {
+		return false
+	}
+	if proxyHost != "" && sameHost(relay, proxyHost) {
+		return true
+	}
+	return connectIP != "" && sameHost(relay, connectIP)
 }
 
 // applyDeclaredRelayHosts handles operator-declared relay_host/relay_host_v6

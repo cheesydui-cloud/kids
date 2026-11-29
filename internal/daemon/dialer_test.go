@@ -529,6 +529,50 @@ func TestDialerHelloIncludesDeclaredRelayHost(t *testing.T) {
 	}
 }
 
+func TestDialerHelloReportsControlProxy(t *testing.T) {
+	prevProxy := controlProxyForHello
+	prevReach := reachableV4ForHello
+	controlProxyForHello = func(string) string { return "http://177.5.54.5:18443" }
+	reachableV4ForHello = func(string) string { return "203.0.113.9" }
+	t.Cleanup(func() {
+		controlProxyForHello = prevProxy
+		reachableV4ForHello = prevReach
+	})
+
+	fh := newFakeHub()
+	fh.onAck(wsproto.TypeHello, helloAckHook())
+	srv := httptest.NewServer(fh.handler(t))
+	defer srv.Close()
+
+	dl := NewDialer(DialerConfig{
+		URL:          "ws" + strings.TrimPrefix(srv.URL, "http") + "/",
+		Token:        "tok",
+		AgentVersion: "v1",
+		GetState:     func() (OwnerRuleset, AgentMeta) { return OwnerRuleset{}, AgentMeta{} },
+		OnApply:      func(_ context.Context, rev string, rules []nft.Rule) (string, error) { return "", nil },
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := dl.runOnce(ctx); err != nil && err != context.DeadlineExceeded {
+		t.Logf("runOnce returned: %v (expected timeout)", err)
+	}
+
+	frames := fh.Frames()
+	if len(frames) == 0 || frames[0].Type != wsproto.TypeHello {
+		t.Fatalf("expected first frame to be hello, got %+v", frames)
+	}
+	var hello wsproto.Hello
+	if err := json.Unmarshal(frames[0].Payload, &hello); err != nil {
+		t.Fatal(err)
+	}
+	if hello.ControlProxy != "http://177.5.54.5:18443" {
+		t.Errorf("ControlProxy = %q", hello.ControlProxy)
+	}
+	if hello.ReachableV4 != "203.0.113.9" {
+		t.Errorf("ReachableV4 = %q", hello.ReachableV4)
+	}
+}
+
 func helloAckHook() func(wsproto.Envelope) wsproto.Envelope {
 	return func(env wsproto.Envelope) wsproto.Envelope {
 		ack, _ := json.Marshal(wsproto.HelloAck{NodeID: 7, Name: "edge"})

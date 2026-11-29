@@ -7,17 +7,40 @@
 # On a machine that only has Docker, use scripts/install-docker-panel.sh.
 # That script downloads the release and does not need the Go toolchain.
 
+FROM node:22-bookworm-slim AS web
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build \
+ && grep -q '<title>nft</title>' dist/index.html
+
 FROM golang:1.26-bookworm AS build
 WORKDIR /src
 ARG VERSION=dev
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath \
-    -ldflags "-s -w -X nft/internal/server.buildVersion=${VERSION}" \
-    -o /out/nft-server ./cmd/nft-server
+COPY --from=web /src/web/dist ./web/dist
+# Pack both agents into nft-server so a node can install from the panel.
+RUN set -eu; \
+    LDFLAGS="-s -w -X nft/internal/server.buildVersion=${VERSION}"; \
+    for arch in amd64 arm64; do \
+      CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" \
+        -o /tmp/nft-agent-linux-$arch ./cmd/nft-agent; \
+    done; \
+    cp /tmp/nft-agent-linux-amd64 internal/agentbin/linux-amd64; \
+    cp /tmp/nft-agent-linux-arm64 internal/agentbin/linux-arm64; \
+    test "$(stat -c%s internal/agentbin/linux-amd64)" -gt 1048576; \
+    test "$(stat -c%s internal/agentbin/linux-arm64)" -gt 1048576; \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags "$LDFLAGS" \
+      -o /out/nft-server ./cmd/nft-server
 
 FROM debian:bookworm-slim
+ARG VERSION=dev
+LABEL org.opencontainers.image.title="kids" \
+      org.opencontainers.image.description="kids panel" \
+      org.opencontainers.image.version="${VERSION}"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash ca-certificates curl tzdata passwd util-linux \

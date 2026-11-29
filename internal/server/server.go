@@ -640,6 +640,7 @@ func (s *Server) Router() http.Handler {
 	r.HandleFunc("/v1/agents", s.Hub.ServeWS)
 	r.Get("/v1/binary", s.serveBinary)
 	r.Get("/v1/install-agent", s.serveInstallAgent)
+	r.Get("/v1/po0-exit", s.servePo0Exit)
 
 	// --- JSON API ---
 	r.Route("/api", func(r chi.Router) {
