@@ -2111,6 +2111,8 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	tgConfigured, tgPrefix := maskedSecret(tgToken)
 	tgChat, _ := db.GetSetting(s.DB, "alert_telegram_chat_id")
 	webhook, _ := db.GetSetting(s.DB, "alert_webhook_url")
+	po0FW, _ := db.GetSetting(s.DB, po0FWSettingKey)
+	po0Entries := po0FWEntriesFromStored(po0FW)
 	jsonOK(w, map[string]any{
 		"panel_url": panelURL, "panel_name": panelName,
 		"logo_url":          logoURLFor(logoName),
@@ -2126,6 +2128,8 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		"alert_telegram_configured": tgConfigured,
 		"alert_telegram_prefix":     tgPrefix,
 		"alert_telegram_chat_id":    tgChat,
+		"po0_fw_configured":         len(po0Entries) > 0,
+		"po0_fw_entries":            po0Entries,
 	})
 }
 
@@ -2148,6 +2152,10 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		AlertTelegramToken  *string `json:"alert_telegram_token"`
 		AlertClearTelegram  bool    `json:"alert_clear_telegram"`
 		AlertTelegramChatID *string `json:"alert_telegram_chat_id"`
+		// Po0 firewall credentials, one row per machine. Absent means leave unchanged.
+		Po0FWItems []po0FWItem `json:"po0_fw_items"`
+		Po0FWSet   bool        `json:"po0_fw_set"`
+		Po0ClearFW bool        `json:"po0_clear_fw"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -2286,6 +2294,26 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			db.WriteAudit(s.DB, u.ID, "settings.alert_telegram", "updated", "")
 		}
+	}
+	if body.Po0ClearFW {
+		if err := db.SetSetting(s.DB, po0FWSettingKey, ""); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		db.WriteAudit(s.DB, u.ID, "settings.po0_fw", "cleared", "")
+	} else if body.Po0FWSet {
+		prev, _ := db.GetSetting(s.DB, po0FWSettingKey)
+		existing := parsePo0FWStored(prev)
+		stored, entries, err := mergePo0FW(existing, body.Po0FWItems)
+		if err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := db.SetSetting(s.DB, po0FWSettingKey, stored); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		db.WriteAudit(s.DB, u.ID, "settings.po0_fw", "updated", strconv.Itoa(len(entries)))
 	}
 	if body.AlertTelegramChatID != nil {
 		chat, err := normalizeTelegramChat(*body.AlertTelegramChatID)

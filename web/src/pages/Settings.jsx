@@ -42,6 +42,23 @@ const TABS = [
   { id: 'migrate', label: '迁移' },
 ]
 
+let po0RowSeq = 1
+
+function po0RowsFromEntries(entries) {
+  return (entries || []).map(e => ({
+    key: `saved-${po0RowSeq++}`,
+    name: e.name || '',
+    keepName: e.name || '',
+    prefix: e.prefix || '',
+    slot: e.slot,
+    token: '',
+  }))
+}
+
+function blankPo0Row() {
+  return { key: `new-${po0RowSeq++}`, name: '', keepName: '', prefix: '', slot: undefined, token: '' }
+}
+
 export default function Settings() {
   const [tab, setTab] = useState('panel')
   const [form, setForm] = useState({
@@ -65,6 +82,9 @@ export default function Settings() {
     cf_clear_token: false,
     cf_zone_name: '',
     cf_ttl: 1,
+    po0_rows: [],
+    po0_fw_configured: false,
+    po0_clear_fw: false,
   })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -106,6 +126,9 @@ export default function Settings() {
         cf_clear_token: false,
         cf_zone_name: data.cf_zone_name || '',
         cf_ttl: data.cf_ttl ?? 1,
+        po0_rows: po0RowsFromEntries(data.po0_fw_entries),
+        po0_fw_configured: !!data.po0_fw_configured,
+        po0_clear_fw: false,
       }))
     }).catch(e => setError(e.message)).finally(() => setLoading(false))
   }, [])
@@ -157,6 +180,15 @@ export default function Settings() {
         cf_zone_name: form.cf_zone_name,
         cf_ttl: ttl,
         cf_clear_token: !!form.cf_clear_token,
+        po0_clear_fw: !!form.po0_clear_fw,
+        po0_fw_set: !form.po0_clear_fw,
+        po0_fw_items: form.po0_clear_fw ? [] : form.po0_rows
+          .filter(r => r.name.trim() || r.token.trim() || r.keepName)
+          .map(r => ({
+            name: r.name.trim(),
+            token: r.token.trim(),
+            keep_name: r.token.trim() ? '' : r.keepName,
+          })),
       }
       if (!form.cf_clear_token && form.cf_api_token.trim()) {
         body.cf_api_token = form.cf_api_token.trim()
@@ -185,6 +217,9 @@ export default function Settings() {
         cf_clear_token: false,
         cf_zone_name: data.cf_zone_name || '',
         cf_ttl: data.cf_ttl ?? 1,
+        po0_rows: po0RowsFromEntries(data.po0_fw_entries),
+        po0_fw_configured: !!data.po0_fw_configured,
+        po0_clear_fw: false,
       }))
     } catch (err) { setError(err.message) } finally { setSaving(false) }
   }
@@ -545,6 +580,7 @@ export default function Settings() {
                     <p className="text-[12px] text-ink-mut m-0">节点离线超过 1 分钟、恢复在线、同步失败时通知。Webhook 收 JSON，Telegram 收同一句中文。留空则不发。不采集主机 CPU 和磁盘。</p>
                   </div>
                 </div>
+                <Po0FWFields form={form} set={set} />
               </>
             )}
 
@@ -624,6 +660,60 @@ export default function Settings() {
         </div>
       </div>
     </Layout>
+  )
+}
+
+function Po0FWFields({ form, set }) {
+  const rows = form.po0_rows || []
+  const patch = (key, field, value) => {
+    set('po0_rows', rows.map(r => (r.key === key ? { ...r, [field]: value } : r)))
+  }
+  const remove = (key) => set('po0_rows', rows.filter(r => r.key !== key))
+  return (
+    <div className="flex items-start gap-6 mt-[22px]">
+      <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft pt-2">Po0 加白</label>
+      <div className="flex-1 max-w-[640px]">
+        {rows.map(row => (
+          <div key={row.key} className="flex flex-wrap items-center gap-2 mb-2">
+            <input
+              className="input-field w-[148px]"
+              type="text"
+              placeholder="机器名"
+              value={row.name}
+              disabled={form.po0_clear_fw}
+              onChange={e => patch(row.key, 'name', e.target.value)}
+            />
+            <input
+              className="input-field flex-1 min-w-[220px] font-mono text-sm"
+              type="password"
+              autoComplete="new-password"
+              placeholder={row.keepName
+                ? `已保存（${row.prefix}${row.slot === 0 || row.slot ? ` · 槽位 ${row.slot}` : ''}）· 留空不修改`
+                : 'pgnfw_…'}
+              value={row.token}
+              disabled={form.po0_clear_fw}
+              onChange={e => patch(row.key, 'token', e.target.value)}
+            />
+            <button type="button" className="text-xs text-ink-mut hover:text-ink" disabled={form.po0_clear_fw} onClick={() => remove(row.key)}>删除</button>
+          </div>
+        ))}
+        <div className="flex flex-wrap items-center gap-3 mt-1">
+          <button
+            type="button"
+            className="btn-secondary px-3 text-xs"
+            disabled={form.po0_clear_fw || rows.length >= 8}
+            onClick={() => set('po0_rows', [...rows, blankPo0Row()])}
+          >再加一台</button>
+          {form.po0_fw_configured && (
+            <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-soft cursor-pointer">
+              <input type="checkbox" checked={!!form.po0_clear_fw} onChange={e => set('po0_clear_fw', e.target.checked)} />
+              清除全部
+            </label>
+          )}
+        </div>
+        <p className="text-[12px] text-ink-mut mt-1.5 m-0">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。</p>
+      </div>
+    </div>
   )
 }
 
