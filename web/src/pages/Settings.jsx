@@ -6,6 +6,7 @@ import { PageHeader } from '../components/page'
 import { BrandBadge } from '../components/BrandMark'
 import { applySkin, normalizeSkin } from '../lib/theme'
 import { fmtDate } from '../lib/fmt'
+import { copyToClipboard } from '../lib/clipboard'
 
 const SKINS = [
   {
@@ -36,6 +37,7 @@ const SKINS = [
 
 const TABS = [
   { id: 'panel', label: '面板' },
+  { id: 'po0', label: 'Po0' },
   { id: 'update', label: '更新' },
   { id: 'forward', label: '转发' },
   { id: 'cloudflare', label: 'Cloudflare' },
@@ -51,12 +53,18 @@ function po0RowsFromEntries(entries) {
     keepName: e.name || '',
     prefix: e.prefix || '',
     slot: e.slot,
+    inModule: !!e.in_module,
     token: '',
   }))
 }
 
 function blankPo0Row() {
-  return { key: `new-${po0RowSeq++}`, name: '', keepName: '', prefix: '', slot: undefined, token: '' }
+  return { key: `new-${po0RowSeq++}`, name: '', keepName: '', prefix: '', slot: undefined, inModule: true, token: '' }
+}
+
+function rowLooksPinned(row) {
+  if (row.slot === 0 || row.slot) return true
+  return /@[0-9]+\s*$/.test(row.token || '')
 }
 
 export default function Settings() {
@@ -147,7 +155,7 @@ export default function Settings() {
   }
 
   const submit = async (e) => {
-    e.preventDefault()
+    if (e && e.preventDefault) e.preventDefault()
     setError('')
     const ps = parseInt(form.pool_size, 10)
     if (isNaN(ps) || ps < 0 || ps > 64) {
@@ -180,14 +188,15 @@ export default function Settings() {
         cf_zone_name: form.cf_zone_name,
         cf_ttl: ttl,
         cf_clear_token: !!form.cf_clear_token,
-        po0_clear_fw: !!form.po0_clear_fw,
-        po0_fw_set: !form.po0_clear_fw,
-        po0_fw_items: form.po0_clear_fw ? [] : form.po0_rows
+        po0_clear_fw: tab === 'po0' && !!form.po0_clear_fw,
+        po0_fw_set: tab === 'po0' && !form.po0_clear_fw,
+        po0_fw_items: tab !== 'po0' || form.po0_clear_fw ? [] : form.po0_rows
           .filter(r => r.name.trim() || r.token.trim() || r.keepName)
           .map(r => ({
             name: r.name.trim(),
             token: r.token.trim(),
             keep_name: r.token.trim() ? '' : r.keepName,
+            in_module: !!r.inModule,
           })),
       }
       if (!form.cf_clear_token && form.cf_api_token.trim()) {
@@ -198,6 +207,7 @@ export default function Settings() {
       }
       await api.post('/settings', body)
       toast('设置已保存')
+      return true
       const data = await api.get('/settings')
       applySession({ panel_name: form.panel_name, monitor_url: data.monitor_url || '', panel_skin: data.panel_skin || 'xuan' })
       setForm(f => ({
@@ -221,7 +231,10 @@ export default function Settings() {
         po0_fw_configured: !!data.po0_fw_configured,
         po0_clear_fw: false,
       }))
-    } catch (err) { setError(err.message) } finally { setSaving(false) }
+    } catch (err) {
+      setError(err.message)
+      return false
+    } finally { setSaving(false) }
   }
 
   const uploadLogo = async (file) => {
@@ -580,8 +593,11 @@ export default function Settings() {
                     <p className="text-[12px] text-ink-mut m-0">节点离线超过 1 分钟、恢复在线、同步失败时通知。Webhook 收 JSON，Telegram 收同一句中文。留空则不发。不采集主机 CPU 和磁盘。</p>
                   </div>
                 </div>
-                <Po0FWFields form={form} set={set} />
               </>
+            )}
+
+            {tab === 'po0' && (
+              <Po0Panel form={form} set={set} saving={saving} onSave={submit} toast={toast} confirm={confirm} />
             )}
 
             {tab === 'forward' && (
@@ -663,38 +679,91 @@ export default function Settings() {
   )
 }
 
-function Po0FWFields({ form, set }) {
+function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
   const rows = form.po0_rows || []
+  const [busy, setBusy] = useState(false)
   const patch = (key, field, value) => {
     set('po0_rows', rows.map(r => (r.key === key ? { ...r, [field]: value } : r)))
   }
   const remove = (key) => set('po0_rows', rows.filter(r => r.key !== key))
+  const hasPinned = rows.some(rowLooksPinned)
+  const hasPhone = rows.some(r => r.inModule && (r.keepName || r.token.trim() || r.name.trim()))
+
+  const issue = async (rotate) => {
+    if (rotate && !(await confirm({
+      title: '更换模块链接',
+      message: '旧链接马上失效。手机上已经安装的模块要重新装一次。路由器上的定时任务也要换成新命令。',
+      confirmText: '更换',
+    }))) return
+    setBusy(true)
+    try {
+      if (!(await onSave())) return
+      const data = await api.post('/settings/po0-module', { rotate: !!rotate })
+      return data
+    } catch (err) {
+      toast(err.message, 'error')
+      return null
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const copyField = async (rotate, field, okText) => {
+    const data = await issue(rotate)
+    const text = data && data[field]
+    if (!text) {
+      if (data) toast('这一项还没有可复制的内容', 'error')
+      return
+    }
+    try {
+      await copyToClipboard(text)
+      toast(okText)
+    } catch (err) {
+      toast(err.message || '复制失败', 'error')
+    }
+  }
+
   return (
-    <div className="flex items-start gap-6 mt-[22px]">
-      <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft pt-2">Po0 加白</label>
-      <div className="flex-1 max-w-[640px]">
+    <div className="space-y-8">
+      <div>
+        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">加白凭证</h3>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。</p>
         {rows.map(row => (
-          <div key={row.key} className="flex flex-wrap items-center gap-2 mb-2">
-            <input
-              className="input-field w-[148px]"
-              type="text"
-              placeholder="机器名"
-              value={row.name}
-              disabled={form.po0_clear_fw}
-              onChange={e => patch(row.key, 'name', e.target.value)}
-            />
-            <input
-              className="input-field flex-1 min-w-[220px] font-mono text-sm"
-              type="password"
-              autoComplete="new-password"
-              placeholder={row.keepName
-                ? `已保存（${row.prefix}${row.slot === 0 || row.slot ? ` · 槽位 ${row.slot}` : ''}）· 留空不修改`
-                : 'pgnfw_…'}
-              value={row.token}
-              disabled={form.po0_clear_fw}
-              onChange={e => patch(row.key, 'token', e.target.value)}
-            />
-            <button type="button" className="text-xs text-ink-mut hover:text-ink" disabled={form.po0_clear_fw} onClick={() => remove(row.key)}>删除</button>
+          <div key={row.key} className="mb-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                className="input-field w-[148px]"
+                type="text"
+                placeholder="机器名"
+                value={row.name}
+                disabled={form.po0_clear_fw}
+                onChange={e => patch(row.key, 'name', e.target.value)}
+              />
+              <input
+                className="input-field flex-1 min-w-[220px] font-mono text-sm"
+                type="password"
+                autoComplete="new-password"
+                placeholder={row.keepName
+                  ? `已保存（${row.prefix}${row.slot === 0 || row.slot ? ` · 槽位 ${row.slot}` : ''}）· 留空不修改`
+                  : 'pgnfw_…'}
+                value={row.token}
+                disabled={form.po0_clear_fw}
+                onChange={e => patch(row.key, 'token', e.target.value)}
+              />
+              <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-soft whitespace-nowrap">
+                <input
+                  type="checkbox"
+                  checked={!!row.inModule}
+                  disabled={form.po0_clear_fw}
+                  onChange={e => patch(row.key, 'inModule', e.target.checked)}
+                />
+                写入手机
+              </label>
+              <button type="button" className="text-xs text-ink-mut hover:text-ink" disabled={form.po0_clear_fw} onClick={() => remove(row.key)}>删除</button>
+            </div>
+            {row.inModule && rowLooksPinned(row) && (
+              <p className="text-[12px] text-rose-700 dark:text-rose-300 m-0 mt-1">这台钉了槽位。写进手机会把家宽地址顶掉。</p>
+            )}
           </div>
         ))}
         <div className="flex flex-wrap items-center gap-3 mt-1">
@@ -711,8 +780,63 @@ function Po0FWFields({ form, set }) {
             </label>
           )}
         </div>
-        <p className="text-[12px] text-ink-mut mt-1.5 m-0">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。</p>
       </div>
+
+      <div>
+        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">手机小火箭</h3>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">勾选「写入手机」的机器会装进模块。模块在切网时、以及每 10 分钟，用手机自己的网络直接加白，不走代理。面板不会代发。钉了槽位的家宽默认不勾。改完凭证后不用重装，下次运行会用新凭证。链接不要发给别人。</p>
+        {!form.panel_url.trim() && (
+          <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">先在「面板」页填写面板地址。手机要能打开这个地址，才能装上模块。</p>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={saving || busy || form.po0_clear_fw || !hasPhone}
+            onClick={async () => {
+              const data = await issue(false)
+              if (!data?.shadowrocket_url) return
+              window.location.href = data.shadowrocket_url
+              toast('若没有打开小火箭，改用复制安装链接')
+            }}
+          >安装到小火箭</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy || form.po0_clear_fw || !hasPhone}
+            onClick={() => copyField(false, 'module_url', '已复制安装链接。到小火箭的模块里，从 URL 安装')}
+          >复制安装链接</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy || form.po0_clear_fw || !form.po0_fw_configured}
+            onClick={async () => {
+              const data = await issue(true)
+              const text = data?.module_url || data?.router_cmd
+              if (!text) return
+              try {
+                await copyToClipboard(text)
+                toast(data.module_url ? '已更换并复制新链接。手机上的旧模块要重装' : '已更换并复制新的路由器命令')
+              } catch (err) {
+                toast(err.message || '复制失败', 'error')
+              }
+            }}
+          >更换链接</button>
+        </div>
+      </div>
+
+      {hasPinned && (
+        <div>
+          <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">家宽路由器</h3>
+          <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">钉了槽位的机器用这一行在路由器上加白。它只加白，不会退出 SSH。要自动跑，把同一行放进 cron，每 10 分钟一次。加白请求直连，不走代理。</p>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy || form.po0_clear_fw}
+            onClick={() => copyField(false, 'router_cmd', '已复制。到家宽路由器上执行')}
+          >复制路由器命令</button>
+        </div>
+      )}
     </div>
   )
 }

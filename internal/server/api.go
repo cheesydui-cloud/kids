@@ -2300,6 +2300,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		_ = db.SetSetting(s.DB, po0FWModuleKeySetting, "")
 		db.WriteAudit(s.DB, u.ID, "settings.po0_fw", "cleared", "")
 	} else if body.Po0FWSet {
 		prev, _ := db.GetSetting(s.DB, po0FWSettingKey)
@@ -2312,6 +2313,9 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		if err := db.SetSetting(s.DB, po0FWSettingKey, stored); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		if stored == "" {
+			_ = db.SetSetting(s.DB, po0FWModuleKeySetting, "")
 		}
 		db.WriteAudit(s.DB, u.ID, "settings.po0_fw", "updated", strconv.Itoa(len(entries)))
 	}

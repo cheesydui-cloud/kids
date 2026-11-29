@@ -641,6 +641,7 @@ func (s *Server) Router() http.Handler {
 	r.Get("/v1/binary", s.serveBinary)
 	r.Get("/v1/install-agent", s.serveInstallAgent)
 	r.Get("/v1/po0-exit", s.servePo0Exit)
+	r.Get("/po0fw/{name}", s.servePo0FWAsset)
 
 	// --- JSON API ---
 	r.Route("/api", func(r chi.Router) {
@@ -709,6 +710,7 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/settings", s.apiGetSettings)
 			r.Post("/settings", s.apiSaveSettings)
+			r.Post("/settings/po0-module", s.apiIssuePo0FWModule)
 			r.Post("/settings/logo", s.apiUploadPanelLogo)
 			r.Delete("/settings/logo", s.apiClearPanelLogo)
 			r.Get("/settings/update", s.apiGetPanelUpdate)
@@ -894,7 +896,16 @@ func securityHeaders(next http.Handler) http.Handler {
 
 func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		log.Printf("%s %s", r.Method, r.URL.Path)
+		log.Printf("%s %s", r.Method, requestLogPath(r.URL.Path))
 		next.ServeHTTP(w, r)
 	})
+}
+
+// requestLogPath hides the Po0 module key. That key is the only thing standing
+// between a log line and the firewall credential inside the served script.
+func requestLogPath(path string) string {
+	if strings.HasPrefix(path, "/po0fw/") {
+		return "/po0fw/…"
+	}
+	return path
 }

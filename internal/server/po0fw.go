@@ -11,6 +11,10 @@ import (
 
 const po0FWSettingKey = "po0_fw_tokens"
 
+// po0FWModuleKeySetting unlocks the phone module and router script. It is not
+// the firewall credential. The credential stays out of logs and audit payloads.
+const po0FWModuleKeySetting = "po0_fw_module_key"
+
 // po0FWTokenRe matches one firewall credential, optionally pinned to a slot.
 var po0FWTokenRe = regexp.MustCompile(`pgnfw_[A-Za-z0-9_-]+(?:@[0-9]+)?`)
 
@@ -19,9 +23,10 @@ var po0FWBareAt = regexp.MustCompile(`pgnfw_[A-Za-z0-9_-]+@([^0-9]|$)`)
 // po0FWEntry is the public view of one machine's credential. The token never
 // leaves the database; Name is how several Po0 machines are told apart.
 type po0FWEntry struct {
-	Name   string `json:"name"`
-	Prefix string `json:"prefix"`
-	Slot   *int   `json:"slot,omitempty"`
+	Name     string `json:"name"`
+	Prefix   string `json:"prefix"`
+	Slot     *int   `json:"slot,omitempty"`
+	InModule bool   `json:"in_module"`
 }
 
 // po0FWItem is one row from the settings form. An empty token keeps the
@@ -30,11 +35,21 @@ type po0FWItem struct {
 	Name     string `json:"name"`
 	Token    string `json:"token"`
 	KeepName string `json:"keep_name"`
+	// InModule is nil when an older client omits the checkbox. Nil means
+	// "phone module" for an unpinned credential and "router only" when pinned.
+	InModule *bool `json:"in_module"`
 }
 
 type po0FWStoredItem struct {
-	Name  string `json:"name"`
-	Token string `json:"token"`
+	Name     string `json:"name"`
+	Token    string `json:"token"`
+	InModule bool   `json:"in_module"`
+}
+
+type po0FWStoredRaw struct {
+	Name     string `json:"name"`
+	Token    string `json:"token"`
+	InModule *bool  `json:"in_module"`
 }
 
 func normalizePo0FWTokens(raw string) (string, []po0FWEntry, error) {
@@ -119,7 +134,22 @@ func entryFromStored(it po0FWStoredItem) po0FWEntry {
 		n, _ := strconv.Atoi(slot)
 		entry.Slot = &n
 	}
+	entry.InModule = it.InModule
 	return entry
+}
+
+// defaultPo0FWInModule keeps a pinned home credential off the phone. A phone
+// that posts a pinned slot would replace the home address.
+func defaultPo0FWInModule(token string) bool {
+	_, slot, err := splitPo0FWToken(token)
+	return err == nil && slot == ""
+}
+
+func resolvePo0FWInModule(token string, explicit *bool) bool {
+	if explicit != nil {
+		return *explicit
+	}
+	return defaultPo0FWInModule(token)
 }
 
 func parsePo0FWStored(raw string) []po0FWStoredItem {
@@ -128,9 +158,17 @@ func parsePo0FWStored(raw string) []po0FWStoredItem {
 		return nil
 	}
 	if strings.HasPrefix(raw, "[") {
-		var items []po0FWStoredItem
-		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		var rawItems []po0FWStoredRaw
+		if err := json.Unmarshal([]byte(raw), &rawItems); err != nil {
 			return nil
+		}
+		items := make([]po0FWStoredItem, 0, len(rawItems))
+		for _, it := range rawItems {
+			items = append(items, po0FWStoredItem{
+				Name:     it.Name,
+				Token:    it.Token,
+				InModule: resolvePo0FWInModule(it.Token, it.InModule),
+			})
 		}
 		return items
 	}
@@ -142,6 +180,7 @@ func parsePo0FWStored(raw string) []po0FWStoredItem {
 		if items[i].Name == "" {
 			items[i].Name = unnamedPo0FW(i + 1)
 		}
+		items[i].InModule = defaultPo0FWInModule(items[i].Token)
 	}
 	return items
 }
@@ -202,7 +241,11 @@ func mergePo0FW(existing []po0FWStoredItem, inputs []po0FWItem) (string, []po0FW
 				return "", nil, errors.New("「" + name + "」没有可保留的凭证，请重新粘贴")
 			}
 			usedKeep[keep] = true
-			stored = append(stored, po0FWStoredItem{Name: name, Token: prev.Token})
+			stored = append(stored, po0FWStoredItem{
+				Name:     name,
+				Token:    prev.Token,
+				InModule: resolvePo0FWInModule(prev.Token, in.InModule),
+			})
 			continue
 		}
 		extracted, err := extractPo0FWTokens(token)
@@ -212,7 +255,11 @@ func mergePo0FW(existing []po0FWStoredItem, inputs []po0FWItem) (string, []po0FW
 		if len(extracted) != 1 {
 			return "", nil, errors.New("一台机器只填一条凭证，多台请分行")
 		}
-		stored = append(stored, po0FWStoredItem{Name: name, Token: extracted[0].Token})
+		stored = append(stored, po0FWStoredItem{
+			Name:     name,
+			Token:    extracted[0].Token,
+			InModule: resolvePo0FWInModule(extracted[0].Token, in.InModule),
+		})
 	}
 	if len(stored) == 0 {
 		return "", nil, nil
