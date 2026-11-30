@@ -135,9 +135,9 @@ type po0FWBuildError struct{ msg string }
 
 func (e *po0FWBuildError) Error() string { return e.msg }
 
-func po0FWAssetURLs(base, key string) (moduleURL, scriptURL, hostURL string) {
+func po0FWAssetURLs(base, key string) (moduleURL, scriptURL, hostURL, runURL, openwrtURL string) {
 	root := strings.TrimRight(base, "/") + "/po0fw/" + key
-	return root + ".srmodule", root + ".js", root + ".host.sh"
+	return root + ".srmodule", root + ".js", root + ".host.sh", root + ".run.sh", root + ".openwrt.sh"
 }
 
 func buildPo0FWModule(scriptURL string, names []string) string {
@@ -190,6 +190,57 @@ func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// buildPo0FWOpenWrt installs a router job that re-fetches the add script.
+// The installer itself has no credential. Token edits apply on the next run.
+// It must not call logout; the published command is piped to sh.
+func buildPo0FWOpenWrt(runURL string) string {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("set -eu\n")
+	b.WriteString("if ! command -v curl >/dev/null 2>&1; then\n")
+	b.WriteString("  if command -v opkg >/dev/null 2>&1; then\n")
+	b.WriteString("    opkg update\n")
+	b.WriteString("    opkg install curl ca-bundle\n")
+	b.WriteString("  fi\n")
+	b.WriteString("fi\n")
+	b.WriteString("if ! command -v curl >/dev/null 2>&1; then\n")
+	b.WriteString("  printf '%s\\n' '需要先安装 curl'\n")
+	b.WriteString("else\n")
+	b.WriteString("  umask 077\n")
+	b.WriteString("  mkdir -p /usr/bin /etc/crontabs /etc/hotplug.d/iface\n")
+	b.WriteString("  cat > /usr/bin/po0fw <<'EOF'\n")
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("curl -fsSL --max-time 30 " + shellSingleQuote(runURL) + " | sh\n")
+	b.WriteString("EOF\n")
+	b.WriteString("  chmod 755 /usr/bin/po0fw\n")
+	b.WriteString("  touch /etc/crontabs/root\n")
+	b.WriteString("  sed -i '\\#/usr/bin/po0fw#d' /etc/crontabs/root\n")
+	b.WriteString("  printf '%s\\n' '*/10 * * * * /usr/bin/po0fw >/tmp/po0fw.log 2>&1' >> /etc/crontabs/root\n")
+	b.WriteString("  /etc/init.d/cron enable >/dev/null 2>&1 || true\n")
+	b.WriteString("  /etc/init.d/cron restart >/dev/null 2>&1 || /etc/init.d/cron start >/dev/null 2>&1 || true\n")
+	b.WriteString("  cat > /etc/hotplug.d/iface/99-po0fw <<'EOF'\n")
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString("run=0\n")
+	b.WriteString("case \"$ACTION\" in\n")
+	b.WriteString("  ifup) run=1 ;;\n")
+	b.WriteString("  ifupdate) [ -n \"${IFUPDATE_ADDRESSES:-}\" ] && run=1 ;;\n")
+	b.WriteString("esac\n")
+	b.WriteString("if [ \"$run\" = 1 ]; then\n")
+	b.WriteString("  case \"$INTERFACE\" in\n")
+	b.WriteString("    *6|*6_*) ;;\n")
+	b.WriteString("    wan*|wwan*|pppoe*|modem*)\n")
+	b.WriteString("      (sleep 5; /usr/bin/po0fw >/tmp/po0fw.log 2>&1) &\n")
+	b.WriteString("      ;;\n")
+	b.WriteString("  esac\n")
+	b.WriteString("fi\n")
+	b.WriteString("EOF\n")
+	b.WriteString("  chmod 755 /etc/hotplug.d/iface/99-po0fw\n")
+	b.WriteString("  /usr/bin/po0fw\n")
+	b.WriteString("  printf '%s\\n' 'OpenWrt 加白已装上。日志在 /tmp/po0fw.log'\n")
+	b.WriteString("fi\n")
+	return b.String()
+}
+
 func (s *Server) authorizedPo0FW(r *http.Request) ([]po0FWStoredItem, bool) {
 	name := chi.URLParam(r, "name")
 	key, _, ok := splitPo0FWAsset(name)
@@ -209,8 +260,12 @@ func splitPo0FWAsset(name string) (key, kind string, ok bool) {
 	switch {
 	case strings.HasSuffix(name, ".srmodule"):
 		return strings.TrimSuffix(name, ".srmodule"), "module", true
+	case strings.HasSuffix(name, ".openwrt.sh"):
+		return strings.TrimSuffix(name, ".openwrt.sh"), "openwrt", true
 	case strings.HasSuffix(name, ".host.sh"):
 		return strings.TrimSuffix(name, ".host.sh"), "host", true
+	case strings.HasSuffix(name, ".run.sh"):
+		return strings.TrimSuffix(name, ".run.sh"), "run", true
 	case strings.HasSuffix(name, ".js"):
 		return strings.TrimSuffix(name, ".js"), "script", true
 	default:
@@ -231,7 +286,7 @@ func (s *Server) servePo0FWAsset(w http.ResponseWriter, r *http.Request) {
 	case "module":
 		base := panelBaseURL(s.DB, r)
 		key := mustPo0FWModuleKey(s.DB)
-		_, scriptURL, _ := po0FWAssetURLs(base, key)
+		_, scriptURL, _, _, _ := po0FWAssetURLs(base, key)
 		names := make([]string, 0)
 		for _, it := range po0FWPhoneItems(items) {
 			names = append(names, it.Name)
@@ -256,6 +311,17 @@ func (s *Server) servePo0FWAsset(w http.ResponseWriter, r *http.Request) {
 		body := buildPo0FWHostScript(po0FWTokenList(po0FWPinnedItems(items)))
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 		_, _ = w.Write([]byte(body))
+	case "run":
+		body := buildPo0FWHostScript(po0FWTokenList(items))
+		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+		_, _ = w.Write([]byte(body))
+	case "openwrt":
+		base := panelBaseURL(s.DB, r)
+		key := mustPo0FWModuleKey(s.DB)
+		_, _, _, runURL, _ := po0FWAssetURLs(base, key)
+		body := buildPo0FWOpenWrt(runURL)
+		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
+		_, _ = w.Write([]byte(body))
 	default:
 		http.NotFound(w, r)
 	}
@@ -264,7 +330,8 @@ func (s *Server) servePo0FWAsset(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	var body struct {
-		Rotate bool `json:"rotate"`
+		Rotate    bool `json:"rotate"`
+		ClashCopy bool `json:"clash_copy"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -274,7 +341,7 @@ func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 	items := parsePo0FWStored(raw)
 	phone := po0FWPhoneItems(items)
 	pinned := po0FWPinnedItems(items)
-	if len(phone) == 0 && len(pinned) == 0 {
+	if len(items) == 0 {
 		jsonErr(w, http.StatusBadRequest, "请先保存至少一台 Po0 的加白凭证")
 		return
 	}
@@ -288,8 +355,11 @@ func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "请先在面板页填写面板地址，手机要能打开这个地址")
 		return
 	}
-	moduleURL, _, hostURL := po0FWAssetURLs(base, key)
-	resp := map[string]any{}
+	moduleURL, _, hostURL, _, openwrtURL := po0FWAssetURLs(base, key)
+	resp := map[string]any{
+		"clash_rule":  "IP-CIDR,124.221.69.228/32,DIRECT,no-resolve",
+		"openwrt_cmd": "curl -fsSL " + shellSingleQuote(openwrtURL) + " | sh",
+	}
 	if len(phone) > 0 {
 		resp["module_url"] = moduleURL
 		resp["shadowrocket_url"] = "shadowrocket://install?module=" + url.QueryEscape(moduleURL)
@@ -298,6 +368,9 @@ func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 			names[i] = it.Name
 		}
 		resp["phone_names"] = names
+		if body.ClashCopy {
+			resp["clash_tokens"] = strings.Join(po0FWTokenList(phone), "\n")
+		}
 	}
 	if len(pinned) > 0 {
 		resp["router_cmd"] = "curl -fsSL " + shellSingleQuote(hostURL) + " | sh"

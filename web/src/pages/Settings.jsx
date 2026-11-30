@@ -689,16 +689,16 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
   const hasPinned = rows.some(rowLooksPinned)
   const hasPhone = rows.some(r => r.inModule && (r.keepName || r.token.trim() || r.name.trim()))
 
-  const issue = async (rotate) => {
+  const issue = async (rotate, clashCopy) => {
     if (rotate && !(await confirm({
       title: '更换模块链接',
-      message: '旧链接马上失效。手机上已经安装的模块要重新装一次。路由器上的定时任务也要换成新命令。',
+      message: '旧链接马上失效。手机上已经安装的模块要重新装一次。OpenWrt 和路由器上的定时任务也要换成新命令。',
       confirmText: '更换',
     }))) return
     setBusy(true)
     try {
       if (!(await onSave())) return
-      const data = await api.post('/settings/po0-module', { rotate: !!rotate })
+      const data = await api.post('/settings/po0-module', { rotate: !!rotate, clash_copy: !!clashCopy })
       return data
     } catch (err) {
       toast(err.message, 'error')
@@ -772,7 +772,7 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
             className="btn-secondary px-3 text-xs"
             disabled={form.po0_clear_fw || rows.length >= 8}
             onClick={() => set('po0_rows', [...rows, blankPo0Row()])}
-          >再加一台</button>
+          >加一台</button>
           {form.po0_fw_configured && (
             <label className="inline-flex items-center gap-1.5 text-[12px] text-ink-soft cursor-pointer">
               <input type="checkbox" checked={!!form.po0_clear_fw} onChange={e => set('po0_clear_fw', e.target.checked)} />
@@ -784,7 +784,7 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
 
       <div>
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">手机小火箭</h3>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">勾选「写入手机」的机器会装进模块。模块在切网时、以及每 10 分钟，用手机自己的网络直接加白，不走代理。面板不会代发。钉了槽位的家宽默认不勾。改完凭证后不用重装，下次运行会用新凭证。链接不要发给别人。</p>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">勾选「写入手机」的机器会装进模块。脚本请求强制直连官方地址，不走当前节点的代理。小火箭底部选「配置」，不要选「全局」。切网时和每 10 分钟各跑一次。钉了槽位的家宽默认不勾。改完凭证或升级面板后，下次运行即生效，不用重装。链接不要发给别人。</p>
         {!form.panel_url.trim() && (
           <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">先在「面板」页填写面板地址。手机要能打开这个地址，才能装上模块。</p>
         )}
@@ -816,7 +816,7 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
               if (!text) return
               try {
                 await copyToClipboard(text)
-                toast(data.module_url ? '已更换并复制新链接。手机上的旧模块要重装' : '已更换并复制新的路由器命令')
+                toast(data.module_url ? '已更换并复制新链接。手机上的旧模块要重装，OpenWrt 也要换新命令' : '已更换并复制新的路由器命令')
               } catch (err) {
                 toast(err.message || '复制失败', 'error')
               }
@@ -825,10 +825,63 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
         </div>
       </div>
 
+      <div>
+        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">Clash</h3>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">把直连规则放到 Clash、Mihomo、OpenClash 规则最前面。YAML 的 rules 下写成带横杠的一行。OpenClash 还要打开「绕过本机」，否则路由器自己的加白仍会进代理。Windows、macOS、Android 可以用 po0-clash：打开「po0 加白」，贴上勾选了「写入手机」的凭证，打开自动加白。Android 第一次打开后重启一次 VPN。钉了槽位的家宽不要贴进 po0-clash。</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy}
+            onClick={async () => {
+              try {
+                await copyToClipboard('IP-CIDR,124.221.69.228/32,DIRECT,no-resolve')
+                toast('已复制。放到规则最前面')
+              } catch (err) {
+                toast(err.message || '复制失败', 'error')
+              }
+            }}
+          >复制直连规则</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy || form.po0_clear_fw || !hasPhone}
+            onClick={async () => {
+              const data = await issue(false, true)
+              const text = data && data.clash_tokens
+              if (!text) {
+                if (data) toast('没有可复制到 po0-clash 的凭证', 'error')
+                return
+              }
+              try {
+                await copyToClipboard(text)
+                toast('已复制。贴到 po0-clash 的加白页，不要发给别人')
+              } catch (err) {
+                toast(err.message || '复制失败', 'error')
+              }
+            }}
+          >复制 po0-clash 凭证</button>
+        </div>
+      </div>
+
+      <div>
+        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">OpenWrt</h3>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">在软路由上整行执行，不要分段贴进 SSH。它会装上每 10 分钟的定时，WAN 重连后几秒再加一次。全部已保存的机器都会加白，钉了槽位的保持钉住。请求直连，不会退出 SSH。改完凭证不用重装，下次运行会向面板要新凭证。同时开着 OpenClash 时，打开「绕过本机」。安装命令不要发给别人。</p>
+        {!form.panel_url.trim() && (
+          <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">先在「面板」页填写面板地址。路由器要能打开这个地址。</p>
+        )}
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={saving || busy || form.po0_clear_fw || !form.po0_fw_configured}
+          onClick={() => copyField(false, 'openwrt_cmd', '已复制。到 OpenWrt 上整行执行')}
+        >复制安装命令</button>
+      </div>
+
       {hasPinned && (
         <div>
-          <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">家宽路由器</h3>
-          <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">钉了槽位的机器用这一行在路由器上加白。它只加白，不会退出 SSH。要自动跑，把同一行放进 cron，每 10 分钟一次。加白请求直连，不走代理。</p>
+          <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">其他路由器</h3>
+          <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">不是 OpenWrt 时，钉了槽位的机器用这一行。它只加白，不会退出 SSH。要自动跑，把同一行放进 cron，每 10 分钟一次。加白请求直连，不走代理。</p>
           <button
             type="button"
             className="btn-secondary"

@@ -311,6 +311,9 @@ function apiCall(token, slot) {
     url: url,
     headers: { "Content-Type": "application/json" },
     body: "",
+    // 小火箭的 $httpClient 默认走 HTTPS 代理，模块里的 DIRECT 规则拦不住。
+    // 这里指定直连策略，请求才从手机自己的网络出去。
+    policy: "DIRECT",
   };
   if (REQUEST_TIMEOUT !== null) opts.timeout = REQUEST_TIMEOUT;
 

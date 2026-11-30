@@ -204,6 +204,9 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 		ModuleURL       string `json:"module_url"`
 		ShadowrocketURL string `json:"shadowrocket_url"`
 		RouterCmd       string `json:"router_cmd"`
+		OpenWrtCmd      string `json:"openwrt_cmd"`
+		ClashRule       string `json:"clash_rule"`
+		ClashTokens     string `json:"clash_tokens"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &issued); err != nil {
 		t.Fatal(err)
@@ -214,6 +217,12 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	}
 	if !strings.Contains(issued.RouterCmd, ".host.sh") || strings.Contains(issued.RouterCmd, "logout") {
 		t.Fatal("router command is not a single add script")
+	}
+	if !strings.Contains(issued.OpenWrtCmd, ".openwrt.sh") || strings.Contains(issued.OpenWrtCmd, "logout") || issued.ClashTokens != "" {
+		t.Fatal("openwrt command missing, or clash tokens were returned without a copy request")
+	}
+	if issued.ClashRule != "IP-CIDR,124.221.69.228/32,DIRECT,no-resolve" {
+		t.Fatal("clash rule missing")
 	}
 	key := moduleURL[strings.LastIndex(moduleURL, "/")+1 : strings.LastIndex(moduleURL, ".srmodule")]
 	if !validPo0FWModuleKey(key) {
@@ -258,6 +267,9 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	if !strings.Contains(script.Body.String(), "eastTokenValue") || strings.Contains(script.Body.String(), "homeTokenValue") {
 		t.Fatal("phone script had the wrong credentials")
 	}
+	if !strings.Contains(script.Body.String(), `policy: "DIRECT"`) {
+		t.Fatal("phone script did not force a direct policy")
+	}
 	host := get("/po0fw/" + key + ".host.sh")
 	if host.Code != http.StatusOK {
 		t.Fatalf("host status=%d", host.Code)
@@ -268,6 +280,36 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	}
 	if strings.Contains(hostBody, "\nexit") || strings.Contains(hostBody, "logout") {
 		t.Fatal("router script would end the SSH session")
+	}
+	run := get("/po0fw/" + key + ".run.sh")
+	if run.Code != http.StatusOK {
+		t.Fatalf("run status=%d", run.Code)
+	}
+	runBody := run.Body.String()
+	if !strings.Contains(runBody, "homeTokenValue") || !strings.Contains(runBody, "eastTokenValue") || !strings.Contains(runBody, "--noproxy") {
+		t.Fatal("openwrt runner did not include every saved machine")
+	}
+	if strings.Contains(runBody, "\nexit") || strings.Contains(runBody, "logout") {
+		t.Fatal("openwrt runner would end the SSH session")
+	}
+	ow := get("/po0fw/" + key + ".openwrt.sh")
+	if ow.Code != http.StatusOK {
+		t.Fatalf("openwrt status=%d", ow.Code)
+	}
+	owBody := ow.Body.String()
+	if strings.Contains(owBody, "pgnfw_") || strings.Contains(owBody, "homeTokenValue") || strings.Contains(owBody, "logout") || strings.Contains(owBody, "\nexit") {
+		t.Fatal("openwrt installer leaked a credential or would end the SSH session")
+	}
+	if !strings.Contains(owBody, "/po0fw/"+key+".run.sh") || !strings.Contains(owBody, "/usr/bin/po0fw") || !strings.Contains(owBody, "99-po0fw") {
+		t.Fatal("openwrt installer did not install the scheduled job")
+	}
+	copyReq := newTestRequest("POST", "/api/settings/po0-module", strings.NewReader(`{"rotate":false,"clash_copy":true}`))
+	copyReq.Header.Set("Content-Type", "application/json")
+	copyReq.AddCookie(admin)
+	copyRec := httptest.NewRecorder()
+	s.Router().ServeHTTP(copyRec, copyReq)
+	if copyRec.Code != http.StatusOK || !strings.Contains(copyRec.Body.String(), "eastTokenValue") || strings.Contains(copyRec.Body.String(), "homeTokenValue") {
+		t.Fatalf("clash copy status=%d body leaked home or missed phone token", copyRec.Code)
 	}
 	if got := get("/po0fw/" + strings.Repeat("ab", 32) + ".js"); got.Code != http.StatusNotFound {
 		t.Fatalf("wrong key status=%d", got.Code)
