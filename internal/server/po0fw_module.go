@@ -140,11 +140,16 @@ func po0FWAssetURLs(base, key string) (moduleURL, scriptURL, hostURL, runURL, op
 	return root + ".srmodule", root + ".js", root + ".host.sh", root + ".run.sh", root + ".openwrt.sh"
 }
 
+// po0FWScriptRev is part of the script URL. Shadowrocket caches script-path for a day.
+// A new revision makes the next install download the script immediately.
+const po0FWScriptRev = "2"
+
 func buildPo0FWModule(scriptURL string, names []string) string {
-	desc := "切网时和每 10 分钟，用本机网络直接加白。不走代理。面板里改过凭证后，下次运行即生效，不用重装。"
+	desc := "切网时和每 10 分钟，用本机网络直接加白。不走代理。点一次安装即可，不用改模块文字。"
 	if len(names) > 0 {
 		desc = "维护：" + strings.Join(names, "、") + "。" + desc
 	}
+	scriptURL = scriptURL + "?v=" + po0FWScriptRev
 	var b strings.Builder
 	b.WriteString("#!name=po0 防火墙自动加白\n")
 	b.WriteString("#!desc=" + desc + "\n")
@@ -156,7 +161,8 @@ func buildPo0FWModule(scriptURL string, names []string) string {
 		{"po0-fw-cron", `type=cron,cronexpr="*/10 * * * *"`},
 		{"po0-fw-event", "type=event,event-name=network-changed"},
 	} {
-		b.WriteString(spec.name + " = " + spec.kind + ",script-path=" + scriptURL + ",timeout=60\n")
+		// 默认一天才重新下载脚本。600 秒后，面板上的新脚本和凭证会自己生效。
+		b.WriteString(spec.name + " = " + spec.kind + ",script-path=" + scriptURL + ",script-update-interval=600,timeout=60\n")
 	}
 	return b.String()
 }

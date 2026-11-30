@@ -784,7 +784,7 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
 
       <div>
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">手机小火箭</h3>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">勾选「写入手机」的机器会装进模块。脚本请求强制直连官方地址，不走当前节点的代理。小火箭底部选「配置」，不要选「全局」。切网时和每 10 分钟各跑一次。钉了槽位的家宽默认不勾。改完凭证或升级面板后，下次运行即生效，不用重装。链接不要发给别人。</p>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">勾选「写入手机」的机器会装进模块。脚本会换几种直连方式，不走当前节点的代理。小火箭底部选「配置」。切网时和每 10 分钟各跑一次。钉了槽位的家宽默认不勾。这次升级后点一次「安装到小火箭」，不用改模块里的文字。装上之后，改凭证或再升级面板，10 分钟内自动换新脚本。链接不要发给别人。</p>
         {!form.panel_url.trim() && (
           <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">先在「面板」页填写面板地址。手机要能打开这个地址，才能装上模块。</p>
         )}

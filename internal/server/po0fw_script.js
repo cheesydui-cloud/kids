@@ -173,6 +173,8 @@ function httpRequest(method, opts, attempt) {
   attempt = attempt || 1;
   return httpRequestOnce(method, opts).then(function (r) {
     if (!r.error && !isRetryableServerError(r)) return r;
+    // 310 是请求进了 HTTPS 代理。同一条代理再试也是 310，立刻换直连策略。
+    if (r.error && isProxyTunnelError(r.error)) return r;
     if (attempt >= HTTP_RETRY) {
       if (r.error) r.error = r.error + "（已重试 " + HTTP_RETRY + " 次）";
       else r.retried = HTTP_RETRY;
@@ -182,6 +184,50 @@ function httpRequest(method, opts, attempt) {
       return httpRequest(method, opts, attempt + 1);
     });
   });
+}
+
+// 小火箭默认把 $httpClient 送进 HTTPS 代理，模块规则拦不住，全局时更是如此。
+// 先用 DIRECT，不行再试中文策略名和临时直连描述。
+var SCRIPT_REV = "2";
+
+function isProxyTunnelError(error) {
+  var text = String(error || "");
+  return text.indexOf("310") >= 0 || text.indexOf("HTTPSProxy") >= 0 || text.indexOf("kCFErrorDomainCFNetwork") >= 0;
+}
+
+function directRequestOpts(url, kind) {
+  var opts = {
+    url: url,
+    headers: { "Content-Type": "application/json" },
+    body: "",
+  };
+  if (REQUEST_TIMEOUT !== null) opts.timeout = REQUEST_TIMEOUT;
+  if (kind === "descriptor") opts["policy-descriptor"] = "direct";
+  else opts.policy = kind;
+  return opts;
+}
+
+function proxyTunnelFailure() {
+  return { error: "直连失败，请求仍走了代理（脚本" + SCRIPT_REV + "）" };
+}
+
+function postDirect(url) {
+  var kinds = ["DIRECT", "直连"];
+  function run(i) {
+    if (i >= kinds.length) {
+      return httpRequest("POST", directRequestOpts(url, "descriptor")).then(function (r) {
+        if (r.error && isProxyTunnelError(r.error)) return proxyTunnelFailure();
+        return r;
+      }, function () {
+        return proxyTunnelFailure();
+      });
+    }
+    return httpRequest("POST", directRequestOpts(url, kinds[i])).then(function (r) {
+      if (r.error && isProxyTunnelError(r.error)) return run(i + 1);
+      return r;
+    });
+  }
+  return run(0);
 }
 
 function getArgumentTokens() {
@@ -307,17 +353,7 @@ function apiCall(token, slot) {
   if (slot !== null && slot !== undefined && slot !== "") {
     url += "?slot=" + encodeURIComponent(slot);
   }
-  var opts = {
-    url: url,
-    headers: { "Content-Type": "application/json" },
-    body: "",
-    // 小火箭的 $httpClient 默认走 HTTPS 代理，模块里的 DIRECT 规则拦不住。
-    // 这里指定直连策略，请求才从手机自己的网络出去。
-    policy: "DIRECT",
-  };
-  if (REQUEST_TIMEOUT !== null) opts.timeout = REQUEST_TIMEOUT;
-
-  return httpRequest("POST", opts).then(function (r) {
+  return postDirect(url).then(function (r) {
     if (r.error) return { error: r.error };
     var data = null;
     try {

@@ -257,8 +257,8 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	if strings.Contains(mod.Body.String(), "pgnfw_") || strings.Contains(mod.Body.String(), "eastTokenValue") {
 		t.Fatal("module file contained a credential")
 	}
-	if !strings.Contains(mod.Body.String(), "/po0fw/"+key+".js") {
-		t.Fatal("module did not point at the panel script")
+	if !strings.Contains(mod.Body.String(), "/po0fw/"+key+".js?v=2") || !strings.Contains(mod.Body.String(), "script-update-interval=600") {
+		t.Fatal("module did not point at a cache-busted panel script")
 	}
 	script := get("/po0fw/" + key + ".js")
 	if script.Code != http.StatusOK {
@@ -267,8 +267,8 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	if !strings.Contains(script.Body.String(), "eastTokenValue") || strings.Contains(script.Body.String(), "homeTokenValue") {
 		t.Fatal("phone script had the wrong credentials")
 	}
-	if !strings.Contains(script.Body.String(), `policy: "DIRECT"`) {
-		t.Fatal("phone script did not force a direct policy")
+	if !strings.Contains(script.Body.String(), `opts.policy = kind`) || !strings.Contains(script.Body.String(), `policy-descriptor`) || !strings.Contains(script.Body.String(), `SCRIPT_REV = "`+po0FWScriptRev+`"`) {
+		t.Fatal("phone script did not try direct policies")
 	}
 	host := get("/po0fw/" + key + ".host.sh")
 	if host.Code != http.StatusOK {
