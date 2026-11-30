@@ -31,7 +31,7 @@ func ResetAllUserTraffic(d *sql.DB, userID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, total_traffic_used_bytes = 0 WHERE id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, total_traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0, total_traffic_up_bytes = 0, total_traffic_down_bytes = 0 WHERE id=?`, userID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0 WHERE user_id=?`, userID); err != nil {
@@ -469,7 +469,7 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, last_traffic_reset_at = ? WHERE id=?`, nowTs, u.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0, last_traffic_reset_at = ? WHERE id=?`, nowTs, u.ID); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0 WHERE user_id=?`, u.ID); err != nil {

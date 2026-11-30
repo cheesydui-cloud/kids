@@ -44,13 +44,16 @@ func TestResetAllUserTraffic(t *testing.T) {
 	_ = AddUserTraffic(d, uid, 5000)
 	_ = AddUserNodeTraffic(d, uid, n1, 2000)
 	_ = AddUserNodeTraffic(d, uid, n2, 3000)
+	if _, err := d.Exec(`UPDATE users SET traffic_up_bytes=11, traffic_down_bytes=22, total_traffic_up_bytes=33, total_traffic_down_bytes=44 WHERE id=?`, uid); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := ResetAllUserTraffic(d, uid); err != nil {
 		t.Fatal(err)
 	}
 	u, _ := GetUserByID(d, uid)
-	if u.TrafficUsedBytes != 0 {
-		t.Fatalf("global not reset: %d", u.TrafficUsedBytes)
+	if u.TrafficUsedBytes != 0 || u.TotalTrafficUsedBytes != 0 || u.TrafficUpBytes != 0 || u.TrafficDownBytes != 0 || u.TotalTrafficUpBytes != 0 || u.TotalTrafficDownBytes != 0 {
+		t.Fatalf("global not reset: used=%d total=%d up=%d down=%d life=%d/%d", u.TrafficUsedBytes, u.TotalTrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes, u.TotalTrafficUpBytes, u.TotalTrafficDownBytes)
 	}
 	g1, _ := GetNodeGrant(d, uid, n1)
 	g2, _ := GetNodeGrant(d, uid, n2)
@@ -159,7 +162,7 @@ func TestCheckAndResetTrafficCycle(t *testing.T) {
 
 	// set reset_days=30, created_at=31 days ago, add traffic
 	past := now() - 31*86400
-	d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=? WHERE id=?`, past, uid)
+	d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=?, traffic_up_bytes=11, traffic_down_bytes=22, total_traffic_up_bytes=33, total_traffic_down_bytes=44 WHERE id=?`, past, uid)
 	_ = AddUserTraffic(d, uid, 9999)
 	_ = AddUserNodeTraffic(d, uid, nid, 8888)
 
@@ -169,8 +172,11 @@ func TestCheckAndResetTrafficCycle(t *testing.T) {
 		t.Fatal("should have reset after 31 days with 30-day cycle")
 	}
 	u, _ = GetUserByID(d, uid)
-	if u.TrafficUsedBytes != 0 {
-		t.Fatalf("global not reset: %d", u.TrafficUsedBytes)
+	if u.TrafficUsedBytes != 0 || u.TrafficUpBytes != 0 || u.TrafficDownBytes != 0 {
+		t.Fatalf("cycle counters not reset: used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
+	}
+	if u.TotalTrafficUpBytes != 33 || u.TotalTrafficDownBytes != 44 {
+		t.Fatalf("lifetime directional ledger must survive cycle reset, got %d/%d", u.TotalTrafficUpBytes, u.TotalTrafficDownBytes)
 	}
 	g, _ := GetNodeGrant(d, uid, nid)
 	if g.TrafficUsedBytes != 0 {

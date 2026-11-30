@@ -52,11 +52,11 @@ func TestApplyCountersNodeRawTraffic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Global usage is landing-based now: raw up+down at the final hop, entry
-	// multiplier and unidirectional setting are ignored for billing. The single
-	// hop here is both entry and final hop, so 300 + 700 = 1000.
-	if u.TrafficUsedBytes != 1000 {
-		t.Fatalf("global billed bytes want 1000, got %d", u.TrafficUsedBytes)
+	// The single hop is the last hop and the node is one-way, so the user
+	// quota takes uplink only. Directional ledgers still record both ways.
+	// The entry multiplier stays off the user quota.
+	if u.TrafficUsedBytes != 300 || u.TrafficUpBytes != 300 || u.TrafficDownBytes != 700 {
+		t.Fatalf("user quota want uplink 300 (up 300 down 700), got used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
 	}
 
 	if err := db.ResetAllUserTraffic(d, uid); err != nil {

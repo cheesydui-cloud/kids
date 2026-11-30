@@ -154,6 +154,10 @@ export default function UserDetail() {
     : <Badge color="green">正常</Badge>
 
   // Asia/Shanghai calendar day raw traffic (0:00–23:59); billable = raw × rate.
+  const cycleUp = Math.round((user.traffic_up_bytes || 0) * (rate > 0 ? rate : 1))
+  const cycleDown = Math.round((user.traffic_down_bytes || 0) * (rate > 0 ? rate : 1))
+  const lifeUp = Math.round((user.total_traffic_up_bytes || 0) * (rate > 0 ? rate : 1))
+  const lifeDown = Math.round((user.total_traffic_down_bytes || 0) * (rate > 0 ? rate : 1))
   const todayRaw = data?.today_raw_bytes || 0
   const todayBillable = todayRaw * rate
   const todayDay = data?.today_day || ''
@@ -244,6 +248,7 @@ export default function UserDetail() {
               {folders.map(f => <option key={f.id} value={String(f.id)}>{f.name}</option>)}
             </select>
             <span className="text-ink-soft">{resetCycleLabel(user)}</span>
+            <Badge color={user.unidirectional ? 'amber' : 'green'}>{user.unidirectional ? '单向计费' : '双向计费'}</Badge>
           </div>
         ) : null}
         chips={chips}
@@ -264,6 +269,25 @@ export default function UserDetail() {
           </>
         ) : null}
       />
+
+      {isRegularUser && (
+        <div className="mb-4">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              ['本期上行', cycleUp, '本周期出站，随重置清零'],
+              ['本期下行', cycleDown, '本周期入站，随重置清零'],
+              ['累计上行', lifeUp, '升级后的出站累计，管理员重置才清零'],
+              ['累计下行', lifeDown, '升级后的入站累计，管理员重置才清零'],
+            ].map(([label, bytes, hint]) => (
+              <div key={label} className="rounded-2xl border border-line-soft bg-surface/80 px-4 py-3" title={hint}>
+                <div className="text-[12px] font-bold text-ink tracking-wide mb-2">{label}</div>
+                <div className="text-[18px] font-bold tabular-nums text-ink leading-tight">{fmtBytes(bytes)}</div>
+              </div>
+            ))}
+          </div>
+          <p className="mt-2 mb-0 text-[11px] text-ink-mut leading-relaxed">上行、下行从本次升级之后开始累计，不含升级前的已用。配额按{user.unidirectional ? '单向（仅出站）' : '双向（出站+入站）'}计算。最后一跳节点若是单向，这一跳只计出站。</p>
+        </div>
+      )}
 
       {isRegularUser && (
         <div className="mb-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -406,6 +430,7 @@ export default function UserDetail() {
               resetDays={user.traffic_reset_days}
               adminNote={user.admin_note || ''}
               billingRate={user.billing_rate}
+              unidirectional={!!user.unidirectional}
               onDone={load}
             />
           </div>

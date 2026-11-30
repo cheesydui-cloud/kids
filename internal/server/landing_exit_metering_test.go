@@ -74,8 +74,8 @@ func TestExitLedgerIgnoresRelayCollision(t *testing.T) {
 	}
 }
 
-// Unidirectional nodes still bill last-hop raw up+down on the user ledger.
-// The exit ledger records the same raw volume, and its growth must still
+// A one-way last hop bills the user on uplink only. Downlink still lands in
+// the directional ledger and the exit ledger, and that growth must still
 // trigger the quota callback.
 func TestExitLedgerUnidirectionalAndTouch(t *testing.T) {
 	d := openDB(t)
@@ -102,8 +102,8 @@ func TestExitLedgerUnidirectionalAndTouch(t *testing.T) {
 		t.Fatalf("exit ledger ignores unidirectional billing, want 800 got %d", used)
 	}
 	u, _ := db.GetUserByID(d, uid)
-	if u.TrafficUsedBytes != 800 {
-		t.Fatalf("last-hop raw downlink still bills the user, got %d", u.TrafficUsedBytes)
+	if u.TrafficUsedBytes != 0 || u.TrafficDownBytes != 800 || u.TrafficUpBytes != 0 {
+		t.Fatalf("one-way last hop must not bill downlink, got used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
 	}
 	select {
 	case <-touched:

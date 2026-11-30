@@ -13,7 +13,7 @@ func TestUpdateUserTrafficBatchChunks(t *testing.T) {
 	for i := range ids {
 		ids[i] = createTestUser(t, d)
 		delta := int64(10 * (i + 1))
-		rows[i] = UserTrafficUpdate{UserID: ids[i], Cycle: delta, Total: delta}
+		rows[i] = UserTrafficUpdate{UserID: ids[i], Cycle: delta, Total: delta, Up: delta, Down: delta / 2, Raw: delta + delta/2}
 	}
 	tx, err := d.Begin()
 	if err != nil {
@@ -32,8 +32,9 @@ func TestUpdateUserTrafficBatchChunks(t *testing.T) {
 	if err := d.QueryRow(`SELECT COALESCE(SUM(raw_bytes),0) FROM daily_user_traffic`).Scan(&dailySum); err != nil {
 		t.Fatal(err)
 	}
-	if dailySum != 60 {
-		t.Fatalf("daily sum = %d, want 60", dailySum)
+	// 10+5 + 20+10 + 30+15 = 90. Raw is preferred over Cycle for the daily ledger.
+	if dailySum != 90 {
+		t.Fatalf("daily sum = %d, want 90", dailySum)
 	}
 	for i, id := range ids {
 		u, err := GetUserByID(d, id)
@@ -43,6 +44,9 @@ func TestUpdateUserTrafficBatchChunks(t *testing.T) {
 		want := int64(10 * (i + 1))
 		if u.TrafficUsedBytes != want || u.TotalTrafficUsedBytes != want {
 			t.Fatalf("user %d cycle=%d lifetime=%d, want %d", id, u.TrafficUsedBytes, u.TotalTrafficUsedBytes, want)
+		}
+		if u.TrafficUpBytes != want || u.TotalTrafficUpBytes != want || u.TrafficDownBytes != want/2 {
+			t.Fatalf("user %d directional up=%d down=%d, want %d/%d", id, u.TrafficUpBytes, u.TrafficDownBytes, want, want/2)
 		}
 	}
 }

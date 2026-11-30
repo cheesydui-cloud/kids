@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../../lib/api'
-import { billedUsedBytes, fmtDate, fmtTrafficGB, nullStr, nullInt, toLocalDateTimeValue, unixFromDateInput, resetCycleLabel } from '../../lib/fmt'
+import { billedUsedBytes, fmtBytes, fmtDate, fmtTrafficGB, nullStr, nullInt, toLocalDateTimeValue, unixFromDateInput, resetCycleLabel } from '../../lib/fmt'
 import { Layout, useToast } from '../../components/Layout'
 import { Loading, Empty, Badge, Modal, Select, DateInput, activateProps, useConfirm } from '../../components/ui'
 import { copyToClipboard } from '../../lib/clipboard'
@@ -384,13 +384,40 @@ function trafficText(user) {
   return `${fmtTrafficGB(used, quota)}${pct}${mark}`
 }
 
+function directionText(user) {
+  return user.unidirectional ? '单向' : '双向'
+}
+
+function directionLine(user) {
+  const up = billedUsedBytes(user.traffic_up_bytes, user.billing_rate)
+  const down = billedUsedBytes(user.traffic_down_bytes, user.billing_rate)
+  const lifeUp = billedUsedBytes(user.total_traffic_up_bytes, user.billing_rate)
+  const lifeDown = billedUsedBytes(user.total_traffic_down_bytes, user.billing_rate)
+  return {
+    text: `${directionText(user)} · 本期 ↑${fmtBytes(up)} ↓${fmtBytes(down)}`,
+    title: `累计上行 ${fmtBytes(lifeUp)}，累计下行 ${fmtBytes(lifeDown)}。从本次升级后开始记录，不含升级前已用。`,
+  }
+}
+
 function TrafficCell({ user }) {
   if (user.role !== 'user') return <td className="font-mono">--</td>
-  return <td className={`font-mono text-xs whitespace-nowrap ${trafficTone(user)}`}>{trafficText(user)}</td>
+  const dir = directionLine(user)
+  return (
+    <td className={`font-mono text-xs whitespace-nowrap ${trafficTone(user)}`}>
+      <div>{trafficText(user)}</div>
+      <div className="text-[11px] text-ink-mut font-normal" title={dir.title}>{dir.text}</div>
+    </td>
+  )
 }
 
 function TrafficInline({ user }) {
-  return <span className={`font-mono ${trafficTone(user)}`}>{trafficText(user)}</span>
+  const dir = directionLine(user)
+  return (
+    <span className="inline-flex flex-col">
+      <span className={`font-mono ${trafficTone(user)}`}>{trafficText(user)}</span>
+      <span className="font-mono text-[11px] text-ink-mut" title={dir.title}>{dir.text}</span>
+    </span>
+  )
 }
 
 function BatchValueModal({ kind, count, onClose, onSubmit }) {
@@ -473,7 +500,7 @@ function genPassword(len = 16) {
   crypto.getRandomValues(arr)
   return [...arr].map(n => chars[n % chars.length]).join('')
 }
-const emptyForm = () => ({ username: '', password: CARD_INITIAL_PASSWORD, role: 'user', group_id: '0', max_forwards: '100', traffic_quota_gb: '0', traffic_reset_days: '0', expires_at: plusDaysStr(30), landing_sub_url: '', admin_note: '', billing_rate: '1' })
+const emptyForm = () => ({ username: '', password: CARD_INITIAL_PASSWORD, role: 'user', group_id: '0', max_forwards: '100', traffic_quota_gb: '0', traffic_reset_days: '0', expires_at: plusDaysStr(30), landing_sub_url: '', admin_note: '', billing_rate: '1', unidirectional: false })
 
 function CreateUserModal({ folders = [], open, onClose, onDone }) {
   const [form, setForm] = useState(emptyForm)
@@ -541,6 +568,7 @@ function CreateUserModal({ folders = [], open, onClose, onDone }) {
           admin_note: form.admin_note.trim() || undefined,
           billing_rate: Math.max(0, Number(form.billing_rate) || 1),
           traffic_reset_days: Math.max(0, Math.round(Number(form.traffic_reset_days) || 0)),
+          unidirectional: !!form.unidirectional,
         } : {}),
       })
       toast(copied ? '用户已创建，名片已复制' : '用户已创建（复制失败，请手动记录）')
@@ -573,6 +601,13 @@ function CreateUserModal({ folders = [], open, onClose, onDone }) {
               <input className="input-field font-mono" type="number" min="1" value={form.max_forwards} onChange={e => set('max_forwards', e.target.value)} style={{ maxWidth: 160 }} />
               <label className="fl">流量配额 <span className="text-ink-mut font-normal text-xs">(GB，0 = 不限)</span></label>
               <input className="input-field font-mono" type="number" min="0" step="0.1" value={form.traffic_quota_gb} onChange={e => set('traffic_quota_gb', e.target.value)} style={{ maxWidth: 160 }} />
+              <label className="fl">计费方向</label>
+              <div>
+                <button type="button" onClick={() => set('unidirectional', !form.unidirectional)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-[7px] rounded-[8px] text-[13px] font-semibold border-[1.5px] cursor-pointer transition-all hover:-translate-y-px ${form.unidirectional ? 'bg-surface text-[#9a6b1f] border-[#d4b07a] hover:border-[#9a6b1f]' : 'bg-surface text-[#3d6b45] border-[#7d9a7a] hover:border-[#3d6b45]'}`}>
+                  {form.unidirectional ? '单向计费（仅出站）' : '双向计费（出站+入站）'}
+                </button>
+              </div>
               <label className="fl">计费倍率 <span className="text-ink-mut font-normal text-xs">(已用量按 ×N 计入配额)</span></label>
               <div className="flex items-center gap-1.5">
                 <input className="input-field font-mono" type="number" min="0" step="0.1" value={form.billing_rate} onChange={e => set('billing_rate', e.target.value)} style={{ maxWidth: 120 }} title="已用量按 ×N 计入配额" />

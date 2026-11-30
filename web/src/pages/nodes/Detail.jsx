@@ -299,6 +299,13 @@ export default function NodeDetail() {
     e.preventDefault()
     try { await api.post(`/nodes/${id}/port-range`, { port_range: portRange }); toast('端口范围已保存'); load() } catch (err) { toast(err.message, 'error') }
   }
+  const saveDirection = async (next) => {
+    try {
+      await api.post(`/nodes/${id}/unidirectional`, { unidirectional: next })
+      toast(next ? '已改为单向计费' : '已改为双向计费')
+      load()
+    } catch (err) { toast(err.message, 'error') }
+  }
   const resetToken = async () => {
     if (!(await confirm({ title: '重置 Token', message: '重置后旧 Token 立即失效，正在运行的 Agent 会在下次重连时被拒绝，需用新 Token 重新配置并重装。', confirmText: '重置', danger: true }))) return
     try {
@@ -511,6 +518,15 @@ export default function NodeDetail() {
                 {node.last_disconnect_reason
                   ? <>{disconnectReasonLabel(node.last_disconnect_reason)} <span className="text-ink-mut">{fmtTime(node.last_disconnect_at)}</span></>
                   : <span className="text-ink-mut">无记录</span>}
+              </InfoRow>
+              <InfoRow label="计费方向">
+                <span className="inline-flex items-center gap-2 flex-wrap">
+                  <button type="button" onClick={() => saveDirection(!node.unidirectional)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-[8px] text-[12.5px] font-semibold border-[1.5px] cursor-pointer transition-all ${node.unidirectional ? 'bg-surface text-[#9a6b1f] border-[#d4b07a]' : 'bg-surface text-[#3d6b45] border-[#7d9a7a]'}`}>
+                    {node.unidirectional ? '单向计费（仅出站）' : '双向计费（出站+入站）'}
+                  </button>
+                  <span className="text-[11px] text-ink-mut">点一下切换。单向时本节点授权用量只计出站；作为最后一跳时，用户配额也只计出站。</span>
+                </span>
               </InfoRow>
               <InfoRow label="出口变化">
                 {node.egress_note ? <span className="text-amber-800 dark:text-amber-300 break-all">{node.egress_note}</span> : <span className="text-ink-mut">无</span>}

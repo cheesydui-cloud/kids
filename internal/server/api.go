@@ -3241,6 +3241,7 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 		BillingRate       float64 `json:"billing_rate"`
 		GroupID           int64   `json:"group_id"`
 		TrafficResetDays  int     `json:"traffic_reset_days"`
+		Unidirectional    bool    `json:"unidirectional"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -3285,8 +3286,12 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 	if resetDays < 0 {
 		resetDays = 0
 	}
-	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=?, traffic_quota_bytes=?, billing_rate=?, traffic_reset_days=? WHERE id=?`,
-		maxFwd, body.TrafficQuotaBytes, billingRate, resetDays, id); err != nil {
+	uni := 0
+	if body.Unidirectional {
+		uni = 1
+	}
+	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=?, traffic_quota_bytes=?, billing_rate=?, traffic_reset_days=?, unidirectional=? WHERE id=?`,
+		maxFwd, body.TrafficQuotaBytes, billingRate, resetDays, uni, id); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -3557,6 +3562,7 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 		TrafficResetDays int     `json:"traffic_reset_days"`
 		AdminNote        string  `json:"admin_note"`
 		BillingRate      float64 `json:"billing_rate"`
+		Unidirectional   *bool   `json:"unidirectional"`
 	}
 
 	if err := decodeJSON(r, &body); err != nil {
@@ -3596,15 +3602,27 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 	if billingRate <= 0 {
 		billingRate = 1.0
 	}
-	if _, err := s.DB.Exec(
-		`UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, admin_note=?, billing_rate=? WHERE id=?`,
-		expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, strings.TrimSpace(body.AdminNote), billingRate, id,
-	); err != nil {
+	q := `UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, admin_note=?, billing_rate=?`
+	args := []any{expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, strings.TrimSpace(body.AdminNote), billingRate}
+	auditExtra := ""
+	if body.Unidirectional != nil {
+		v := 0
+		auditExtra = "双向"
+		if *body.Unidirectional {
+			v = 1
+			auditExtra = "单向"
+		}
+		q += `, unidirectional=?`
+		args = append(args, v)
+	}
+	q += ` WHERE id=?`
+	args = append(args, id)
+	if _, err := s.DB.Exec(q, args...); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	db.WriteAudit(s.DB, u.ID, "user.update_profile", strconv.FormatInt(id, 10), "")
+	db.WriteAudit(s.DB, u.ID, "user.update_profile", strconv.FormatInt(id, 10), auditExtra)
 	// Profile may lower the quota or raise billing_rate so an existing used
 	// counter now exceeds the cap — enforce before the fan-out so the next
 	// push already excludes a freshly disabled owner.
@@ -4485,6 +4503,11 @@ func apiUserFullView(u *db.User) map[string]any {
 	m["traffic_quota_bytes"] = u.TrafficQuotaBytes
 	m["traffic_used_bytes"] = u.TrafficUsedBytes
 	m["total_traffic_used_bytes"] = u.TotalTrafficUsedBytes
+	m["unidirectional"] = u.Unidirectional
+	m["traffic_up_bytes"] = u.TrafficUpBytes
+	m["traffic_down_bytes"] = u.TrafficDownBytes
+	m["total_traffic_up_bytes"] = u.TotalTrafficUpBytes
+	m["total_traffic_down_bytes"] = u.TotalTrafficDownBytes
 	if u.ExpiresAt.Valid && u.ExpiresAt.Int64 != 0 {
 		m["expires_at"] = u.ExpiresAt.Int64
 	} else {

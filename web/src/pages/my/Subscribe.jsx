@@ -334,6 +334,10 @@ export default function MySubscribe() {
                 {fmtTrafficGB(used, quota)}
                 {quota > 0 && <span className="text-ink-mut font-sans font-medium"> · {pct(used, quota)}%</span>}
                 {displayRate !== 1 && <span className="sub-rate-note">已按倍率 ×{rateLabel(displayRate)}</span>}
+                <span className="block text-[12px] text-ink-mut font-sans font-medium mt-1">
+                  {account.unidirectional ? '单向' : '双向'} · 本期 ↑{fmtBytes(Math.round((account.traffic_up_bytes || 0) * displayRate))} ↓{fmtBytes(Math.round((account.traffic_down_bytes || 0) * displayRate))}
+                  {' · '}累计 ↑{fmtBytes(Math.round((account.total_traffic_up_bytes || 0) * displayRate))} ↓{fmtBytes(Math.round((account.total_traffic_down_bytes || 0) * displayRate))}
+                </span>
               </strong>
             </div>
             <div>

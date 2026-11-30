@@ -138,6 +138,9 @@ func TestBillingEntryOnlyAndRawGrantBytes(t *testing.T) {
 	if u.TrafficUsedBytes != 1000 || u.TotalTrafficUsedBytes != 1000 { // 1000 at final hop only
 		t.Fatalf("global used want 1000, got %d/%d", u.TrafficUsedBytes, u.TotalTrafficUsedBytes)
 	}
+	if u.TrafficUpBytes != 600 || u.TrafficDownBytes != 400 || u.TotalTrafficUpBytes != 600 || u.TotalTrafficDownBytes != 400 {
+		t.Fatalf("directional ledger want 600/400, got up=%d down=%d life=%d/%d", u.TrafficUpBytes, u.TrafficDownBytes, u.TotalTrafficUpBytes, u.TotalTrafficDownBytes)
+	}
 	ge, _ := db.GetNodeGrant(d, uid, entry.ID)
 	gm, _ := db.GetNodeGrant(d, uid, mid.ID)
 	if ge.TrafficUsedBytes != 1000 || gm.TrafficUsedBytes != 1000 {
@@ -333,5 +336,66 @@ func TestApplyCountersNegativeMultiplierBillsAtUnit(t *testing.T) {
 	// per-segment grant is raw bytes, independent of the billing multiplier
 	if gc.TrafficUsedBytes != 5000 {
 		t.Fatalf("composite grant want raw 5000, got %d", gc.TrafficUsedBytes)
+	}
+}
+
+// Quota direction is uplink-only when the user switch or the reporting node
+// switch is on. Daily and directional ledgers still keep both directions.
+func TestQuotaDirectionUserOrNode(t *testing.T) {
+	cases := []struct {
+		name             string
+		userUni, nodeUni bool
+		wantUsed         int64
+		wantGrant        int64
+	}{
+		{name: "both two-way", wantUsed: 1000, wantGrant: 1000},
+		{name: "user one-way", userUni: true, wantUsed: 600, wantGrant: 600},
+		{name: "node one-way", nodeUni: true, wantUsed: 600, wantGrant: 600},
+		{name: "both one-way", userUni: true, nodeUni: true, wantUsed: 600, wantGrant: 600},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := openDB(t)
+			uid, _ := loginAsUser(t, d, 10)
+			n, _ := db.CreateNode(d, "dir", "", "")
+			_ = db.UpdateNodeRelayHost(d, n.ID, "1.1.1.1")
+			_ = db.GrantNode(d, uid, n.ID, 5, 0)
+			if tc.userUni {
+				if _, err := d.Exec(`UPDATE users SET unidirectional=1 WHERE id=?`, uid); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.nodeUni {
+				if err := db.UpdateNodeUnidirectional(d, n.ID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ruleID := createTestRuleDirectNode(t, d, uid, n.ID)
+			port := getHopPort(t, d, ruleID, n.ID)
+			NewHub(d).applyCounters(n.ID, []wsproto.CounterSample{
+				{Proto: "tcp", ListenPort: port, BytesUp: 600, BytesDown: 400},
+			})
+			u, err := db.GetUserByID(d, uid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if u.TrafficUsedBytes != tc.wantUsed || u.TrafficUpBytes != 600 || u.TrafficDownBytes != 400 {
+				t.Fatalf("user used=%d up=%d down=%d, want used=%d up=600 down=400", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes, tc.wantUsed)
+			}
+			g, err := db.GetNodeGrant(d, uid, n.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.TrafficUsedBytes != tc.wantGrant {
+				t.Fatalf("grant used=%d, want %d", g.TrafficUsedBytes, tc.wantGrant)
+			}
+			var daily int64
+			if err := d.QueryRow(`SELECT COALESCE(raw_bytes,0) FROM daily_user_traffic WHERE user_id=?`, uid).Scan(&daily); err != nil {
+				t.Fatal(err)
+			}
+			if daily != 1000 {
+				t.Fatalf("daily raw want 1000, got %d", daily)
+			}
+		})
 	}
 }

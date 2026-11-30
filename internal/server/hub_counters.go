@@ -189,11 +189,13 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 	for id := range ownerSet {
 		ownerIDs = append(ownerIDs, id)
 	}
+	usersByID := map[int64]*db.User{}
 	if len(ownerIDs) > 0 {
 		loaded, err := db.GetUsersByIDs(h.DB, ownerIDs)
 		if err != nil {
 			log.Printf("hub: node %d load users for counters: %v", nodeID, err)
 		} else {
+			usersByID = loaded
 			for uid, u := range loaded {
 				if u == nil {
 					continue
@@ -211,9 +213,10 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 	}
 
 	type hopWrite struct{ lastBytes, lastUp, lastDown, addTotal, addBilled int64 }
+	type userLedgerAdd struct{ billed, raw, up, down int64 }
 	hopWrites := map[int64]*hopWrite{}
 	userNodeAdds := map[userNode]int64{}
-	userAdds := map[int64]int64{}
+	userAdds := map[int64]*userLedgerAdd{}
 	ruleExitAdds := map[int64]int64{}
 	exitAdds := map[db.UserExitKey]int64{}
 	var unmatched int
@@ -221,9 +224,11 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 
 	for _, s := range samples {
 		totalDelta := s.sumUp + s.sumDown
-		billedDelta := totalDelta
+		// Hop display billing follows the reporting node only. Entry multiplier
+		// stays on that figure and is not applied to the user quota.
+		nodeBilled := totalDelta
 		if snap.unidirectional {
-			billedDelta = s.sumUp
+			nodeBilled = s.sumUp
 		}
 		key := s.proto + "/" + strconv.Itoa(s.port)
 		rh, ok := snap.hopMap[key]
@@ -245,7 +250,7 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 			}
 		}
 
-		billedBase := billedDelta
+		billedBase := nodeBilled
 		var userID int64
 		hasOwner := r != nil && r.OwnerID.Valid && totalDelta > 0
 		if hasOwner {
@@ -254,7 +259,7 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 			if !ok || entryMult < 0 {
 				entryMult = 1.0
 			}
-			billedBase = int64(math.Round(float64(billedDelta) * entryMult))
+			billedBase = int64(math.Round(float64(nodeBilled) * entryMult))
 		}
 
 		w := hopWrites[rh.ID]
@@ -272,13 +277,32 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 		if !hasOwner {
 			continue
 		}
+		// Grant usage follows the user switch or the reporting node's switch.
+		// User quota is charged once, at the last hop, with the same rule.
+		oneWay := snap.unidirectional || userIsOneWay(usersByID, userID)
+		grantDelta := totalDelta
+		if oneWay {
+			grantDelta = s.sumUp
+		}
 		if via, ok := snap.segFirst[rh.RuleID][rh.Position]; ok {
-			userNodeAdds[userNode{userID, via}] += billedDelta
+			userNodeAdds[userNode{userID, via}] += grantDelta
 			touched[userNode{userID, via}] = true
 		}
 		if len(snap.maxPos) > 0 && rh.Position == snap.maxPos[rh.RuleID] && totalDelta > 0 {
 			ruleExitAdds[rh.RuleID] += totalDelta
-			userAdds[userID] += totalDelta
+			acc := userAdds[userID]
+			if acc == nil {
+				acc = &userLedgerAdd{}
+				userAdds[userID] = acc
+			}
+			if oneWay {
+				acc.billed += s.sumUp
+			} else {
+				acc.billed += totalDelta
+			}
+			acc.raw += totalDelta
+			acc.up += s.sumUp
+			acc.down += s.sumDown
 		}
 	}
 	if unmatched > 0 {
@@ -297,8 +321,14 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 		grants = append(grants, db.UserNodeTrafficUpdate{UserID: un.userID, NodeID: un.nodeID, Delta: delta})
 	}
 	users := make([]db.UserTrafficUpdate, 0, len(userAdds))
-	for uid, delta := range userAdds {
-		users = append(users, db.UserTrafficUpdate{UserID: uid, Cycle: delta, Total: delta})
+	for uid, acc := range userAdds {
+		if acc == nil || (acc.billed == 0 && acc.up == 0 && acc.down == 0) {
+			continue
+		}
+		users = append(users, db.UserTrafficUpdate{
+			UserID: uid, Cycle: acc.billed, Total: acc.billed,
+			Up: acc.up, Down: acc.down, Raw: acc.raw,
+		})
 	}
 	exits := make([]db.IDDelta, 0, len(ruleExitAdds))
 	for id, delta := range ruleExitAdds {
@@ -536,6 +566,11 @@ func (h *Hub) fetchCounterSnap(nodeID int64) (*counterSnap, error) {
 		segFirst: segFirst, exitSet: exitSet, maxPos: maxPos,
 		unidirectional: node.Unidirectional,
 	}, nil
+}
+
+func userIsOneWay(users map[int64]*db.User, id int64) bool {
+	u := users[id]
+	return u != nil && u.Unidirectional
 }
 
 // closeForWritePressure drops the agent connection when the panel cannot

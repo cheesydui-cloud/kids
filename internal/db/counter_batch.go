@@ -25,11 +25,28 @@ type UserNodeTrafficUpdate struct {
 	UserID, NodeID, Delta int64
 }
 
-// UserTrafficUpdate adds the same final-hop raw bytes to the cycle counter,
-// the lifetime counter, and today's per-user ledger.
+// UserTrafficUpdate adds one user's last-hop sample.
+// Cycle and Total are the quota deltas (uplink only when the user or the
+// last-hop node is one-way). Up and Down are raw directional bytes and always
+// accumulate, including downlink that did not count toward quota. Raw is the
+// combined last-hop volume written to the daily ledger; zero falls back to
+// Cycle so older callers keep the previous combined figure.
 type UserTrafficUpdate struct {
 	UserID       int64
 	Cycle, Total int64
+	Up, Down     int64
+	Raw          int64
+}
+
+// ledgerBytes is the raw up+down figure for today's per-user ledger.
+func (r UserTrafficUpdate) ledgerBytes() int64 {
+	if r.Raw != 0 {
+		return r.Raw
+	}
+	if r.Up != 0 || r.Down != 0 {
+		return r.Up + r.Down
+	}
+	return r.Cycle
 }
 
 // IDDelta adds delta bytes to a row keyed by a single id.
@@ -80,12 +97,16 @@ func UpdateUserNodeTrafficBatch(tx DBTX, rows []UserNodeTrafficUpdate) error {
 func UpdateUserTrafficBatch(tx DBTX, rows []UserTrafficUpdate) error {
 	vals := make([][]any, len(rows))
 	for i, r := range rows {
-		vals[i] = []any{r.UserID, r.Cycle, r.Total}
+		vals[i] = []any{r.UserID, r.Cycle, r.Total, r.Up, r.Down}
 	}
 	return execUpdateFrom(tx, `UPDATE users SET
 		traffic_used_bytes = users.traffic_used_bytes + v.cycle_delta,
-		total_traffic_used_bytes = users.total_traffic_used_bytes + v.total_delta`,
-		[]string{"id", "cycle_delta", "total_delta"},
+		total_traffic_used_bytes = users.total_traffic_used_bytes + v.total_delta,
+		traffic_up_bytes = users.traffic_up_bytes + v.up_delta,
+		traffic_down_bytes = users.traffic_down_bytes + v.down_delta,
+		total_traffic_up_bytes = users.total_traffic_up_bytes + v.up_delta,
+		total_traffic_down_bytes = users.total_traffic_down_bytes + v.down_delta`,
+		[]string{"id", "cycle_delta", "total_delta", "up_delta", "down_delta"},
 		"users.id = v.id", vals)
 }
 
@@ -132,7 +153,7 @@ func UpdateLandingExitUsedBatch(tx DBTX, rows []LandingExitTrafficUpdate, update
 func AddUserDailyTrafficBatch(tx DBTX, rows []UserTrafficUpdate) error {
 	kept := rows[:0:0]
 	for _, r := range rows {
-		if r.Cycle != 0 {
+		if r.ledgerBytes() != 0 {
 			kept = append(kept, r)
 		}
 	}
@@ -150,7 +171,7 @@ func AddUserDailyTrafficBatch(tx DBTX, rows []UserTrafficUpdate) error {
 				b.WriteString(",")
 			}
 			b.WriteString("(?,?,?)")
-			args = append(args, day, r.UserID, r.Cycle)
+			args = append(args, day, r.UserID, r.ledgerBytes())
 		}
 		b.WriteString(` ON CONFLICT(day, user_id) DO UPDATE SET raw_bytes = raw_bytes + excluded.raw_bytes`)
 		if _, err := tx.Exec(b.String(), args...); err != nil {
