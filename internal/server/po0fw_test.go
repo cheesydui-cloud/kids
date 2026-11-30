@@ -212,7 +212,7 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 		t.Fatal(err)
 	}
 	moduleURL := issued.ModuleURL
-	if !strings.Contains(moduleURL, ".srmodule") || !strings.HasPrefix(issued.ShadowrocketURL, "shadowrocket://install?module=") {
+	if !strings.Contains(moduleURL, ".srmodule?v="+po0FWScriptRev) || !strings.HasPrefix(issued.ShadowrocketURL, "shadowrocket://install?module=") || !strings.Contains(issued.ShadowrocketURL, "v%3D"+po0FWScriptRev) {
 		t.Fatal("install links missing")
 	}
 	if !strings.Contains(issued.RouterCmd, ".host.sh") || strings.Contains(issued.RouterCmd, "logout") {
@@ -257,8 +257,11 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	if strings.Contains(mod.Body.String(), "pgnfw_") || strings.Contains(mod.Body.String(), "eastTokenValue") {
 		t.Fatal("module file contained a credential")
 	}
-	if !strings.Contains(mod.Body.String(), "/po0fw/"+key+".js?v=2") || !strings.Contains(mod.Body.String(), "script-update-interval=600") {
+	if !strings.Contains(mod.Body.String(), "/po0fw/"+key+".js?v=3") || !strings.Contains(mod.Body.String(), "script-update-interval=600") {
 		t.Fatal("module did not point at a cache-busted panel script")
+	}
+	if !strings.Contains(mod.Body.String(), "bypass-tun = ") || !strings.Contains(mod.Body.String(), "tun-excluded-routes = ") || !strings.Contains(mod.Body.String(), "124.221.69.228/32") || !strings.Contains(mod.Body.String(), "skip-proxy = ") || !strings.Contains(mod.Body.String(), "192.168.0.0/16") {
+		t.Fatal("module did not exclude the firewall address from the tunnel")
 	}
 	script := get("/po0fw/" + key + ".js")
 	if script.Code != http.StatusOK {
@@ -267,7 +270,7 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	if !strings.Contains(script.Body.String(), "eastTokenValue") || strings.Contains(script.Body.String(), "homeTokenValue") {
 		t.Fatal("phone script had the wrong credentials")
 	}
-	if !strings.Contains(script.Body.String(), `opts.policy = kind`) || !strings.Contains(script.Body.String(), `policy-descriptor`) || !strings.Contains(script.Body.String(), `SCRIPT_REV = "`+po0FWScriptRev+`"`) {
+	if !strings.Contains(script.Body.String(), `opts.policy = "DIRECT"`) || !strings.Contains(script.Body.String(), `policy-descriptor`) || !strings.Contains(script.Body.String(), `insecure: true`) || !strings.Contains(script.Body.String(), `SCRIPT_REV = "`+po0FWScriptRev+`"`) {
 		t.Fatal("phone script did not try direct policies")
 	}
 	host := get("/po0fw/" + key + ".host.sh")

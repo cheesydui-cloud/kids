@@ -142,10 +142,10 @@ func po0FWAssetURLs(base, key string) (moduleURL, scriptURL, hostURL, runURL, op
 
 // po0FWScriptRev is part of the script URL. Shadowrocket caches script-path for a day.
 // A new revision makes the next install download the script immediately.
-const po0FWScriptRev = "2"
+const po0FWScriptRev = "3"
 
 func buildPo0FWModule(scriptURL string, names []string) string {
-	desc := "切网时和每 10 分钟，用本机网络直接加白。不走代理。点一次安装即可，不用改模块文字。"
+	desc := "切网时和每 10 分钟，用本机网络直接加白。官方地址不进隧道，全局路由也会直连。点一次安装即可，不用改模块文字。"
 	if len(names) > 0 {
 		desc = "维护：" + strings.Join(names, "、") + "。" + desc
 	}
@@ -154,6 +154,15 @@ func buildPo0FWModule(scriptURL string, names []string) string {
 	b.WriteString("#!name=po0 防火墙自动加白\n")
 	b.WriteString("#!desc=" + desc + "\n")
 	b.WriteString("#!author=kids\n\n")
+	// 全局路由会忽略 [Rule]，也会忽略脚本里的 policy。
+	// 错误 310 是请求进了 HTTPS 代理。skip-proxy 让这个 IP 不走代理。
+	// bypass-tun 是小火箭的隧道排除，tun-excluded-routes 是同一件事的另一写法。
+	// 两条都写上，连接才会从手机自己的网卡出去，防火墙才能看到手机的地址。
+	// 覆盖时保留常见局域网段，避免家里设备被送进代理。
+	b.WriteString("[General]\n")
+	b.WriteString("skip-proxy = 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local, captive.apple.com, 124.221.69.228, 124.221.69.228/32\n")
+	b.WriteString("bypass-tun = 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32, 124.221.69.228/32\n")
+	b.WriteString("tun-excluded-routes = 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 255.255.255.255/32, 124.221.69.228/32\n\n")
 	b.WriteString("[Rule]\n")
 	b.WriteString("IP-CIDR,124.221.69.228/32,DIRECT,no-resolve\n\n")
 	b.WriteString("[Script]\n")
@@ -362,6 +371,8 @@ func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	moduleURL, _, hostURL, _, openwrtURL := po0FWAssetURLs(base, key)
+	// 小火箭会按完整 URL 缓存模块。版本号变了才会重新下载，旧模块里没有隧道排除。
+	moduleURL += "?v=" + po0FWScriptRev
 	resp := map[string]any{
 		"clash_rule":  "IP-CIDR,124.221.69.228/32,DIRECT,no-resolve",
 		"openwrt_cmd": "curl -fsSL " + shellSingleQuote(openwrtURL) + " | sh",

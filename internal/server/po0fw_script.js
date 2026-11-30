@@ -186,48 +186,81 @@ function httpRequest(method, opts, attempt) {
   });
 }
 
-// 小火箭默认把 $httpClient 送进 HTTPS 代理，模块规则拦不住，全局时更是如此。
-// 先用 DIRECT，不行再试中文策略名和临时直连描述。
-var SCRIPT_REV = "2";
+// 全局路由会忽略 policy。模块把官方地址排出代理和隧道后，不带 policy 的请求才会直连。
+// 策略名放在最后：脚本 2 已经证明全局路由下 DIRECT / 直连 仍会进代理。
+var SCRIPT_REV = "3";
 
 function isProxyTunnelError(error) {
   var text = String(error || "");
-  return text.indexOf("310") >= 0 || text.indexOf("HTTPSProxy") >= 0 || text.indexOf("kCFErrorDomainCFNetwork") >= 0;
+  return text.indexOf("310") >= 0 || text.indexOf("HTTPSProxy") >= 0;
 }
 
-function directRequestOpts(url, kind) {
+function directAttempts() {
+  var ifaces = ["en0", "pdp_ip0"];
+  try {
+    var cur = $network && $network.v4 && $network.v4.primaryInterface;
+    if (cur && cur.indexOf("utun") !== 0 && cur.indexOf("ipsec") !== 0 && ifaces.indexOf(cur) < 0) {
+      ifaces.unshift(cur);
+    }
+  } catch (e) {}
+  // 空策略交给模块的跳过代理。网卡绑定不允许回退到 utun，否则又会进隧道。
+  var attempts = [function () {}];
+  ifaces.forEach(function (iface) {
+    attempts.push(function (opts) {
+      opts["policy-descriptor"] = "direct, interface = " + iface;
+    });
+  });
+  attempts.push(function (opts) { opts.policy = "DIRECT"; });
+  attempts.push(function (opts) { opts.policy = "直连"; });
+  return attempts;
+}
+
+function directRequestOpts(url) {
   var opts = {
     url: url,
     headers: { "Content-Type": "application/json" },
     body: "",
+    // 证书签给这个 IP。关掉校验，避免系统把 IP 访问判成证书失败。
+    insecure: true,
   };
-  if (REQUEST_TIMEOUT !== null) opts.timeout = REQUEST_TIMEOUT;
-  if (kind === "descriptor") opts["policy-descriptor"] = "direct";
-  else opts.policy = kind;
+  if (isLoon || isQX) opts.timeout = 8000;
+  else opts.timeout = 8;
   return opts;
 }
 
-function proxyTunnelFailure() {
-  return { error: "直连失败，请求仍走了代理（脚本" + SCRIPT_REV + "）" };
+function publicError(error) {
+  return String(error || "")
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/pgnfw_[A-Za-z0-9_-]+/g, "")
+    .replace(/\s+/g, " ")
+    .slice(0, 90);
 }
 
 function postDirect(url) {
-  var kinds = ["DIRECT", "直连"];
-  function run(i) {
-    if (i >= kinds.length) {
-      return httpRequest("POST", directRequestOpts(url, "descriptor")).then(function (r) {
-        if (r.error && isProxyTunnelError(r.error)) return proxyTunnelFailure();
-        return r;
-      }, function () {
-        return proxyTunnelFailure();
-      });
+  var attempts = directAttempts();
+  function run(i, lastError) {
+    if (i >= attempts.length) {
+      var hint = isProxyTunnelError(lastError) ? "请再点一次安装到小火箭 " : "";
+      return Promise.resolve({ error: "直连失败（脚本" + SCRIPT_REV + "）" + hint + publicError(lastError) });
     }
-    return httpRequest("POST", directRequestOpts(url, kinds[i])).then(function (r) {
-      if (r.error && isProxyTunnelError(r.error)) return run(i + 1);
-      return r;
-    });
+    var opts = directRequestOpts(url);
+    try {
+      attempts[i](opts);
+    } catch (e) {
+      return run(i + 1, e);
+    }
+    // 310 不重试同一条代理。其它失败换下一种直连，避免把 60 秒超时耗在同一种策略上。
+    return httpRequestOnce("POST", opts).then(
+      function (r) {
+        if (!r.error) return r;
+        return run(i + 1, r.error);
+      },
+      function (e) {
+        return run(i + 1, e);
+      }
+    );
   }
-  return run(0);
+  return run(0, "");
 }
 
 function getArgumentTokens() {
