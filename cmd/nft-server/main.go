@@ -36,6 +36,14 @@ func main() {
 			os.Exit(runExport(args[1:]))
 		case "import":
 			os.Exit(runImport(args[1:]))
+		case "unidirectional-report":
+			os.Exit(runUnidirectionalReport(args[1:]))
+		case "verify-traffic":
+			os.Exit(runVerifyTraffic(args[1:]))
+		case "reconcile-traffic":
+			os.Exit(runReconcileTraffic(args[1:]))
+		case "backfill-exit-bytes":
+			os.Exit(runBackfillExitBytes(args[1:]))
 		}
 	}
 	os.Exit(runServer(args))
@@ -207,6 +215,119 @@ func runImport(args []string) int {
 	}
 	fmt.Println("已重启。约 10 秒后用原账号登录新面板。")
 	return 0
+}
+
+func runUnidirectionalReport(args []string) int {
+	d, err := openCLI(args, "unidirectional-report")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer d.Close()
+	rows, err := db.UnidirectionalMigrationReport(d)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取失败:", err)
+		return 1
+	}
+	fmt.Print(db.FormatUnidirectionalReport(rows))
+	return 0
+}
+
+func runVerifyTraffic(args []string) int {
+	var dbPath string
+	var fix bool
+	fs := flag.NewFlagSet("verify-traffic", flag.ExitOnError)
+	fs.StringVar(&dbPath, "db", "/var/lib/nft/panel.db", "SQLite database path")
+	fs.BoolVar(&fix, "fix", false, "write recomputed user counters")
+	fs.Parse(args)
+	d, err := db.Open(dbPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "打开数据库:", err)
+		return 1
+	}
+	defer d.Close()
+	rep, err := db.VerifyTraffic(d)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "校验失败:", err)
+		return 1
+	}
+	fmt.Print(db.FormatTrafficVerify(rep))
+	if !fix {
+		if rep.UserDrift() > 0 {
+			return 1
+		}
+		return 0
+	}
+	n, err := db.FixUserTrafficCounters(d, rep)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "写回失败:", err)
+		return 1
+	}
+	fmt.Printf("已写回 %d 个用户的 cycle_billed、total_billed、cycle_carry。线路和出口未改。\n", n)
+	again, err := db.VerifyTraffic(d)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "校验失败:", err)
+		return 1
+	}
+	fmt.Print(db.FormatTrafficVerify(again))
+	if again.UserDrift() > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runReconcileTraffic(args []string) int {
+	var dbPath string
+	fs := flag.NewFlagSet("reconcile-traffic", flag.ExitOnError)
+	fs.StringVar(&dbPath, "db", "/var/lib/nft/panel.db", "SQLite database path")
+	fs.Parse(args)
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "用法: nft-server reconcile-traffic [-db path] <节点 id 或名称>")
+		return 2
+	}
+	d, err := db.Open(dbPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "打开数据库:", err)
+		return 1
+	}
+	defer d.Close()
+	n, err := db.FindNode(d, fs.Arg(0))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	cursors, err := db.ListCounterCursors(d, n.ID)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "读取游标失败:", err)
+		return 1
+	}
+	fmt.Printf("节点 %d %s\n", n.ID, n.Name)
+	fmt.Print(db.FormatReconcile(db.CursorOnlyReport(cursors), false))
+	return 0
+}
+
+func runBackfillExitBytes(args []string) int {
+	d, err := openCLI(args, "backfill-exit-bytes")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer d.Close()
+	n, err := db.BackfillExitBytesSummary(d)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "回填失败:", err)
+		return 1
+	}
+	fmt.Printf("已写入 %d 条出口汇总。没有删除旧列，也没有改 total_billed。\n", n)
+	return 0
+}
+
+func openCLI(args []string, name string) (*sql.DB, error) {
+	var dbPath string
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	fs.StringVar(&dbPath, "db", "/var/lib/nft/panel.db", "SQLite database path")
+	fs.Parse(args)
+	return db.Open(dbPath)
 }
 
 // execCommand is os/exec.Command; tests do not import this file.

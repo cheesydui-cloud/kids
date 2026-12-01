@@ -818,6 +818,7 @@ type RepoExitUser struct {
 	Name         string  `json:"name"`
 	QuotaBytes   int64   `json:"quota_bytes"`
 	UsedBytes    int64   `json:"used_bytes"`
+	CycleRaw     int64   `json:"cycle_raw"`
 	BillingRate  float64 `json:"billing_rate"`
 	ExpiresAt    int64   `json:"expires_at"`
 	// RuleCount is how many of this user's rules exit to the same host:port.
@@ -851,7 +852,7 @@ func CountRepoExitUsers(d *sql.DB) (map[string]int, error) {
 // rules owned by those users that still dial the same exit.
 func ListRepoExitUsers(d *sql.DB, host string, port int) ([]RepoExitUser, error) {
 	rows, err := d.Query(`
-			SELECT e.user_id, u.username, e.name, e.name_override, e.quota_bytes, e.used_bytes, u.billing_rate, e.expires_at,
+			SELECT e.user_id, u.username, e.name, e.name_override, e.quota_bytes, e.used_bytes, e.cycle_raw, u.billing_rate, e.expires_at,
 				(SELECT COUNT(*) FROM rules r WHERE r.owner_id=e.user_id AND r.exit_host=e.host AND r.exit_port=e.port)
 			FROM user_landing_exits e
 			JOIN users u ON u.id = e.user_id
@@ -865,7 +866,7 @@ func ListRepoExitUsers(d *sql.DB, host string, port int) ([]RepoExitUser, error)
 	for rows.Next() {
 		var u RepoExitUser
 		var exp sql.NullInt64
-		if err := rows.Scan(&u.UserID, &u.Username, &u.Name, &u.NameOverride, &u.QuotaBytes, &u.UsedBytes, &u.BillingRate, &exp, &u.RuleCount); err != nil {
+		if err := rows.Scan(&u.UserID, &u.Username, &u.Name, &u.NameOverride, &u.QuotaBytes, &u.UsedBytes, &u.CycleRaw, &u.BillingRate, &exp, &u.RuleCount); err != nil {
 			return nil, err
 		}
 		if exp.Valid {
