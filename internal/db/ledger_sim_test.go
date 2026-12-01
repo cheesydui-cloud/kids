@@ -68,7 +68,13 @@ func simulateLedger(seed int64) error {
 		billed += b
 	}
 	report := func(h *hop) {
+		had := h.cursor.ok
 		up, down := h.cursor.accept(h.kernelUp, h.kernelDown)
+		if !had {
+			// The first sighting anchors. Bytes already on the kernel are
+			// not billed, so they leave the generated total too.
+			generated -= h.kernelUp + h.kernelDown
+		}
 		accepted += up + down
 		charge(up, down)
 	}
@@ -121,11 +127,13 @@ func simulateLedger(seed int64) error {
 		}
 	}
 
-	// Rule rebuild: the old cursor stays on the old key. The new key has
-	// no cursor, so its first total is the whole delta.
+	// Rule rebuild: the old cursor stays on the old key. The new key anchors
+	// on its first total and bills only what arrives after that.
 	old := &hops[0]
 	report(old)
 	rebuilt := hop{key: old.key + "-rebuilt"}
+	addBytes(&rebuilt)
+	report(&rebuilt)
 	addBytes(&rebuilt)
 	report(&rebuilt)
 	// The retired cursor is still the pre-rebuild total. Leaving it in place
@@ -136,9 +144,13 @@ func simulateLedger(seed int64) error {
 
 	unkUp := int64(rng.Intn(60))
 	unkDown := int64(rng.Intn(60))
-	unknownInjected += unkUp + unkDown
-	// An unknown key has no cursor. The whole total is unattributed, once.
-	unattributed += unkUp + unkDown
+	var unk simCursor
+	unk.accept(unkUp, unkDown)
+	extraUp := int64(rng.Intn(60))
+	extraDown := int64(rng.Intn(60))
+	u, d := unk.accept(unkUp+extraUp, unkDown+extraDown)
+	unknownInjected += u + d
+	unattributed += u + d
 
 	for i := range hops {
 		report(&hops[i])

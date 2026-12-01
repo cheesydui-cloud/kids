@@ -27,8 +27,10 @@ function SpeedLine({ arrow, bps }) {
   return (
     <span className="speed-readout relative inline-block whitespace-nowrap text-emerald-600">
       <span className="invisible select-none" aria-hidden="true">{SPEED_SLOT}</span>
-      <span className="absolute inset-0">{arrow}{fmtSpeed(bps)}</span>
-      <span className="speed-band" aria-hidden="true" />
+      <span className="absolute inset-0 z-[1]">{arrow}{fmtSpeed(bps)}</span>
+      <span className="speed-band-clip" aria-hidden="true">
+        <span className="speed-band" />
+      </span>
     </span>
   )
 }

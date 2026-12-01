@@ -27,8 +27,12 @@ type User struct {
 	TrafficQuotaBytes     int64          `json:"traffic_quota_bytes"`
 	TrafficUsedBytes      int64          `json:"traffic_used_bytes"`
 	TotalTrafficUsedBytes int64          `json:"total_traffic_used_bytes"`
-	// TrafficResetDays is the rolling window length in days; 0 means never auto-reset.
+	// TrafficResetDays is the rolling window length in days; 0 means never auto-reset
+	// unless TrafficResetDay is set. TrafficResetDay 1-28 is that calendar day
+	// at 00:00 Asia/Shanghai. 29-31 means the last day of the month. 0 keeps
+	// the rolling window.
 	TrafficResetDays   int           `json:"traffic_reset_days"`
+	TrafficResetDay    int           `json:"traffic_reset_day"`
 	LastTrafficResetAt int64         `json:"last_traffic_reset_at"`
 	CreatedAt          int64         `json:"created_at"`
 	ExpiresAt          sql.NullInt64 `json:"expires_at"`
@@ -40,8 +44,8 @@ type User struct {
 	LandingURIs   string  `json:"landing_uris"`
 	AdminNote     string  `json:"admin_note"`
 	BillingRate   float64 `json:"billing_rate"`
-	// Unidirectional bills the account quota on uplink only. A two-way account
-	// still bills uplink only on a hop whose node is itself unidirectional.
+	// Unidirectional bills the account quota on uplink only. The switch is read
+	// on each batch, so a change applies to the next sample without a rebuild.
 	Unidirectional bool `json:"unidirectional"`
 	// Directional ledgers are raw last-hop bytes, independent of billing_rate.
 	// Cycle columns follow the quota window. Lifetime columns survive that
@@ -200,6 +204,12 @@ type Rule struct {
 	// hop (the landing exit). User billing is based on this value, not on the
 	// entry hop or any intermediate multiplier.
 	ExitBytes int64 `json:"exit_bytes"`
+	// Directional totals come from the last-hop ledger. Cycle columns count
+	// hours at or after the owner's cycle_start hour. They are display fields.
+	UpBytes       int64 `json:"up_bytes"`
+	DownBytes     int64 `json:"down_bytes"`
+	CycleUpBytes  int64 `json:"cycle_up_bytes"`
+	CycleDownBytes int64 `json:"cycle_down_bytes"`
 }
 
 type RuleHop struct {
@@ -280,7 +290,7 @@ func CreateUser(d *sql.DB, username, pwHash, role string) (int64, error) {
 func scanUser(r rowScanner) (*User, error) {
 	u := &User{}
 	var disabled, unidirectional int
-	if err := r.Scan(&u.ID, &u.Username, &u.PwHash, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.BillingRateMilli, &u.CycleStart, &u.CycleCarry, &u.CycleBilled, &u.TotalBilled); err != nil {
+	if err := r.Scan(&u.ID, &u.Username, &u.PwHash, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.BillingRateMilli, &u.CycleStart, &u.CycleCarry, &u.CycleBilled, &u.TotalBilled, &u.TrafficResetDay); err != nil {
 		return nil, err
 	}
 	finishUser(u, disabled, unidirectional)
@@ -290,7 +300,7 @@ func scanUser(r rowScanner) (*User, error) {
 func scanUserPublic(r rowScanner) (*User, error) {
 	u := &User{}
 	var disabled, unidirectional int
-	if err := r.Scan(&u.ID, &u.Username, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.BillingRateMilli, &u.CycleStart, &u.CycleCarry, &u.CycleBilled, &u.TotalBilled); err != nil {
+	if err := r.Scan(&u.ID, &u.Username, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.BillingRateMilli, &u.CycleStart, &u.CycleCarry, &u.CycleBilled, &u.TotalBilled, &u.TrafficResetDay); err != nil {
 		return nil, err
 	}
 	finishUser(u, disabled, unidirectional)
@@ -311,7 +321,7 @@ func finishUser(u *User, disabled, unidirectional int) {
 	u.TotalTrafficUsedBytes = u.TotalBilled
 }
 
-const userDirectionCols = `, unidirectional, billing_rate_milli, cycle_start, cycle_carry, cycle_billed, total_billed`
+const userDirectionCols = `, unidirectional, billing_rate_milli, cycle_start, cycle_carry, cycle_billed, total_billed, traffic_reset_day`
 
 const userCols = `id, username, pw_hash, role, disabled, disable_reason, max_forwards, traffic_quota_bytes, traffic_reset_days, last_traffic_reset_at, created_at, expires_at, speed_limit_mbytes, landing_sub_url, landing_uris, admin_note, group_name, group_id, sort_order` + userDirectionCols
 
@@ -485,9 +495,9 @@ func CreateSession(d *sql.DB, userID int64, ttl time.Duration) (string, error) {
 	return token, nil
 }
 
-const userColsQualified = `u.id, u.username, u.pw_hash, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.billing_rate_milli, u.cycle_start, u.cycle_carry, u.cycle_billed, u.total_billed`
+const userColsQualified = `u.id, u.username, u.pw_hash, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.billing_rate_milli, u.cycle_start, u.cycle_carry, u.cycle_billed, u.total_billed, u.traffic_reset_day`
 
-const userPublicColsQualified = `u.id, u.username, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.billing_rate_milli, u.cycle_start, u.cycle_carry, u.cycle_billed, u.total_billed`
+const userPublicColsQualified = `u.id, u.username, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.billing_rate_milli, u.cycle_start, u.cycle_carry, u.cycle_billed, u.total_billed, u.traffic_reset_day`
 
 func GetSessionUser(d *sql.DB, token string) (*User, error) {
 	u, err := scanUser(d.QueryRow(`

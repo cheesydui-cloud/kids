@@ -11,17 +11,24 @@ func TestCursorResendIsZero(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Up != 100 || first.Down != 40 || first.HadCursor || first.Discontinuity {
-		t.Fatalf("first = %+v", first)
+	if first.Up != 0 || first.Down != 0 || first.HadCursor || first.Discontinuity {
+		t.Fatalf("first = %+v, want an anchor with zero delta", first)
 	}
-	second, err := ApplyCursorSample(d, n, key, "tcp", 12000, 100, 40)
+	grown, err := ApplyCursorSample(d, n, key, "tcp", 12000, 130, 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grown.Up != 30 || grown.Down != 0 || !grown.HadCursor {
+		t.Fatalf("grown = %+v, want the difference after the anchor", grown)
+	}
+	second, err := ApplyCursorSample(d, n, key, "tcp", 12000, 130, 40)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if second.Up != 0 || second.Down != 0 || !second.HadCursor || second.Discontinuity {
 		t.Fatalf("resend = %+v", second)
 	}
-	third, err := ApplyCursorSample(d, n, key, "tcp", 12000, 100, 40)
+	third, err := ApplyCursorSample(d, n, key, "tcp", 12000, 130, 40)
 	if err != nil {
 		t.Fatal(err)
 	}

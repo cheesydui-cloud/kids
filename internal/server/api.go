@@ -346,8 +346,8 @@ func (s *Server) apiDashboard(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, "读取流量统计失败: "+err.Error())
 		return
 	}
-	// today/month raw are last-hop actual usage (no rate). Do not use
-	// node-day totals: those stack every hop on a path.
+	// today/month/hourly are last-hop actual usage (no rate). The curve reads
+	// traffic, not per-node totals: those stack every hop on a path.
 	todayRawBytes, err := db.TodayUserRawTrafficBytes(s.DB)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, "读取今日流量失败: "+err.Error())
@@ -3220,6 +3220,7 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 		BillingRate       float64 `json:"billing_rate"`
 		GroupID           int64   `json:"group_id"`
 		TrafficResetDays  int     `json:"traffic_reset_days"`
+		TrafficResetDay   int     `json:"traffic_reset_day"`
 		Unidirectional    bool    `json:"unidirectional"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
@@ -3265,12 +3266,16 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 	if resetDays < 0 {
 		resetDays = 0
 	}
+	resetDay := body.TrafficResetDay
+	if resetDay < 0 || resetDay > 31 {
+		resetDay = 0
+	}
 	uni := 0
 	if body.Unidirectional {
 		uni = 1
 	}
-	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=?, traffic_quota_bytes=?, billing_rate_milli=?, traffic_reset_days=?, unidirectional=? WHERE id=?`,
-		maxFwd, body.TrafficQuotaBytes, db.RateMilli(billingRate), resetDays, uni, id); err != nil {
+	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=?, traffic_quota_bytes=?, billing_rate_milli=?, traffic_reset_days=?, traffic_reset_day=?, unidirectional=? WHERE id=?`,
+		maxFwd, body.TrafficQuotaBytes, db.RateMilli(billingRate), resetDays, resetDay, uni, id); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -3539,6 +3544,7 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 		MaxForwards      int     `json:"max_forwards"`
 		TrafficQuotaGB   float64 `json:"traffic_quota_gb"`
 		TrafficResetDays int     `json:"traffic_reset_days"`
+		TrafficResetDay  int     `json:"traffic_reset_day"`
 		AdminNote        string  `json:"admin_note"`
 		BillingRate      float64 `json:"billing_rate"`
 		Unidirectional   *bool   `json:"unidirectional"`
@@ -3558,6 +3564,10 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.TrafficResetDays < 0 {
 		jsonErr(w, http.StatusBadRequest, "天数无效")
+		return
+	}
+	if body.TrafficResetDay < 0 || body.TrafficResetDay > 31 {
+		jsonErr(w, http.StatusBadRequest, "清零日无效")
 		return
 	}
 
@@ -3581,8 +3591,8 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 	if billingRate <= 0 {
 		billingRate = 1.0
 	}
-	q := `UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, admin_note=?, billing_rate_milli=?`
-	args := []any{expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, strings.TrimSpace(body.AdminNote), db.RateMilli(billingRate)}
+	q := `UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, traffic_reset_day=?, admin_note=?, billing_rate_milli=?`
+	args := []any{expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, body.TrafficResetDay, strings.TrimSpace(body.AdminNote), db.RateMilli(billingRate)}
 	auditExtra := ""
 	if body.Unidirectional != nil {
 		v := 0
@@ -4505,6 +4515,7 @@ func apiUserFullView(u *db.User) map[string]any {
 	// without an extra round-trip.
 	m["has_landing_source"] = hasLandingSource(u)
 	m["traffic_reset_days"] = u.TrafficResetDays
+	m["traffic_reset_day"] = u.TrafficResetDay
 	m["last_traffic_reset_at"] = u.LastTrafficResetAt
 	m["admin_note"] = u.AdminNote
 	m["billing_rate"] = u.BillingRate
@@ -4712,7 +4723,8 @@ func (s *Server) apiSetResetDays(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		TrafficResetDays int `json:"traffic_reset_days"`
+		TrafficResetDays int  `json:"traffic_reset_days"`
+		TrafficResetDay  *int `json:"traffic_reset_day"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -4722,7 +4734,19 @@ func (s *Server) apiSetResetDays(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "天数无效")
 		return
 	}
-	if _, err := s.DB.Exec(`UPDATE users SET traffic_reset_days=? WHERE id=?`, body.TrafficResetDays, id); err != nil {
+	q := `UPDATE users SET traffic_reset_days=?`
+	args := []any{body.TrafficResetDays}
+	if body.TrafficResetDay != nil {
+		if *body.TrafficResetDay < 0 || *body.TrafficResetDay > 31 {
+			jsonErr(w, http.StatusBadRequest, "清零日无效")
+			return
+		}
+		q += `, traffic_reset_day=?`
+		args = append(args, *body.TrafficResetDay)
+	}
+	q += ` WHERE id=?`
+	args = append(args, id)
+	if _, err := s.DB.Exec(q, args...); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -4757,6 +4781,7 @@ func (s *Server) apiTokenInfo(w http.ResponseWriter, r *http.Request) {
 		"traffic_used":          u.TrafficUsedBytes,
 		"traffic_quota":         u.TrafficQuotaBytes,
 		"traffic_reset_days":    u.TrafficResetDays,
+		"traffic_reset_day":     u.TrafficResetDay,
 		"last_traffic_reset_at": u.LastTrafficResetAt,
 		"expires_at":            expiresAt,
 		"rule_count":            ruleCount,

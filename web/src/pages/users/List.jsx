@@ -498,7 +498,7 @@ function genPassword(len = 16) {
   crypto.getRandomValues(arr)
   return [...arr].map(n => chars[n % chars.length]).join('')
 }
-const emptyForm = () => ({ username: '', password: CARD_INITIAL_PASSWORD, role: 'user', group_id: '0', max_forwards: '100', traffic_quota_gb: '0', traffic_reset_days: '0', expires_at: plusDaysStr(30), landing_sub_url: '', admin_note: '', billing_rate: '1', unidirectional: false })
+const emptyForm = () => ({ username: '', password: CARD_INITIAL_PASSWORD, role: 'user', group_id: '0', max_forwards: '100', traffic_quota_gb: '0', traffic_reset_days: '0', traffic_reset_day: '0', expires_at: plusDaysStr(30), landing_sub_url: '', admin_note: '', billing_rate: '1', unidirectional: false })
 
 function CreateUserModal({ folders = [], open, onClose, onDone }) {
   const [form, setForm] = useState(emptyForm)
@@ -566,6 +566,7 @@ function CreateUserModal({ folders = [], open, onClose, onDone }) {
           admin_note: form.admin_note.trim() || undefined,
           billing_rate: Math.max(0, Number(form.billing_rate) || 1),
           traffic_reset_days: Math.max(0, Math.round(Number(form.traffic_reset_days) || 0)),
+          traffic_reset_day: Math.min(31, Math.max(0, Math.round(Number(form.traffic_reset_day) || 0))),
           unidirectional: !!form.unidirectional,
         } : {}),
       })
@@ -611,8 +612,10 @@ function CreateUserModal({ folders = [], open, onClose, onDone }) {
                 <input className="input-field font-mono" type="number" min="0" step="0.1" value={form.billing_rate} onChange={e => set('billing_rate', e.target.value)} style={{ maxWidth: 120 }} title="已用量按 ×N 计入配额" />
                 <span className="text-xs text-ink-mut">×</span>
               </div>
-              <label className="fl">重置周期 <span className="text-ink-mut font-normal text-xs">(天，0 = 不重置)</span></label>
+              <label className="fl">重置周期 <span className="text-ink-mut font-normal text-xs">(天，0 = 不按天数重置)</span></label>
               <input className="input-field font-mono" type="number" min="0" step="1" value={form.traffic_reset_days} onChange={e => set('traffic_reset_days', e.target.value)} style={{ maxWidth: 160 }} />
+              <label className="fl">每月清零日 <span className="text-ink-mut font-normal text-xs">(0 = 沿用天数，1–28 该日，29–31 月末)</span></label>
+              <input className="input-field font-mono" type="number" min="0" max="31" step="1" value={form.traffic_reset_day} onChange={e => set('traffic_reset_day', e.target.value)} style={{ maxWidth: 160 }} />
               <label className="fl">到期时间</label>
               <div className="flex items-center gap-2 flex-wrap">
                 <DateInput value={form.expires_at} onChange={v => set('expires_at', v)} style={{ maxWidth: 250, width: 250 }} />

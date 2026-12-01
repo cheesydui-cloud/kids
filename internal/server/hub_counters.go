@@ -214,8 +214,9 @@ func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
 // has no hop_key is resolved by port and counted as a legacy fallback.
 // The ledger write is additive because the agent already sent a delta.
 func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) {
-	hour, ts := db.LedgerHour(time.Now())
-	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts}
+	now := time.Now()
+	hour, ts := db.LedgerHour(now)
+	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts, SampleTS: now.Unix()}
 	for _, s := range samples {
 		sample := db.LedgerSample{
 			HopKey: s.hopKey, Proto: s.proto, Port: s.port, Up: s.sumUp, Down: s.sumDown,
@@ -309,8 +310,9 @@ func (h *Hub) applyCounters(nodeID int64, samples []wsproto.CounterSample) {
 // transaction; the legacy write uses the delta observed before that advance.
 // A replay of the same totals therefore adds nothing on either path.
 func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
-	hour, ts := db.LedgerHour(time.Now())
-	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts, Cum: true}
+	now := time.Now()
+	hour, ts := db.LedgerHour(now)
+	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts, SampleTS: now.Unix(), Cum: true}
 	var legacy []accountedSample
 	for _, s := range samples {
 		in.Samples = append(in.Samples, db.LedgerSample{
@@ -599,16 +601,14 @@ func (h *Hub) recordSpeed(nodeID int64, samples []accountedSample, hopMap map[st
 	for _, s := range samples {
 		var ownerID, ruleID int64
 		hopPos := -1
-		if hopMap != nil {
-			if rh, ok := hopMap[s.proto+"/"+strconv.Itoa(s.port)]; ok {
-				if ruleMap != nil {
-					if r := ruleMap[rh.RuleID]; r != nil && r.OwnerID.Valid {
-						ownerID = r.OwnerID.Int64
-					}
+		if rh := hopForSpeed(hopMap, s); rh != nil {
+			if ruleMap != nil {
+				if r := ruleMap[rh.RuleID]; r != nil && r.OwnerID.Valid {
+					ownerID = r.OwnerID.Int64
 				}
-				ruleID = rh.RuleID
-				hopPos = rh.Position
 			}
+			ruleID = rh.RuleID
+			hopPos = rh.Position
 		}
 		deltas = append(deltas, counterDelta{
 			proto:         s.proto,
@@ -621,6 +621,24 @@ func (h *Hub) recordSpeed(nodeID int64, samples []accountedSample, hopMap map[st
 		})
 	}
 	h.speedCache.update(nodeID, deltas)
+}
+
+// hopForSpeed attributes a sample to the rule the dashboard live tile reads.
+// hop_key wins: a proto/port miss used to leave rule_id at 0, so the node
+// total moved while every rule and the overview tile stayed at 0. The port
+// key remains the fallback for an old agent that does not send hop_key.
+func hopForSpeed(hopMap map[string]*db.RuleHop, s accountedSample) *db.RuleHop {
+	if hopMap == nil {
+		return nil
+	}
+	if s.hopKey != "" {
+		for _, rh := range hopMap {
+			if rh != nil && rh.HopKey == s.hopKey {
+				return rh
+			}
+		}
+	}
+	return hopMap[s.proto+"/"+strconv.Itoa(s.port)]
 }
 
 func (h *Hub) loadCounterSnap(nodeID int64) (*counterSnap, error) {

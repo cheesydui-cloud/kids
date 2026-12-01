@@ -25,12 +25,14 @@ type CursorDelta struct {
 	HadCursor     bool
 }
 
-// DiffCursor computes the billable delta. A missing cursor treats the
-// reported total as the whole delta. A total below the cursor is a kernel
-// reset and contributes the new total, not a negative number.
+// DiffCursor computes the billable delta. A missing cursor anchors the
+// reported total and bills nothing: charging it would dump the kernel's
+// whole life into the quota on the first sample after an upgrade or a new
+// hop key. The next sample bills the difference. A total below an existing
+// cursor is a kernel reset and contributes the new total, not a negative number.
 func DiffCursor(prev *CounterCursor, cumUp, cumDown int64) CursorDelta {
 	if prev == nil {
-		return CursorDelta{Up: cumUp, Down: cumDown}
+		return CursorDelta{}
 	}
 	d := CursorDelta{HadCursor: true}
 	if cumUp >= prev.CumUp {

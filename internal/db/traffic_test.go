@@ -158,7 +158,14 @@ func TestCheckAndResetTrafficCycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An hour from the previous window stays in the lifetime direction sum.
-	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2020-01-01T00', ?, 0, 33, 44, 0)`, uid); err != nil {
+	// The migration lump and the summary hour must not join that sum.
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2020-01-01T00', ?, 7, 33, 44, 0)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2020-01-01T00', ?, 0, 800, 0, 0)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('1970-01-01T00', ?, 0, 900, 0, 900)`, uid); err != nil {
 		t.Fatal(err)
 	}
 	_ = AddUserTraffic(d, uid, 9999)
@@ -668,13 +675,28 @@ func TestMonthUserRawTrafficBytesIgnoresRateAndLastMonth(t *testing.T) {
 
 func TestLast24hRawTrafficFillsMissingHours(t *testing.T) {
 	d := openTestDB(t)
+	uid := createTestUser(t, d)
 	now := time.Now()
 	cur := hourKey(now)
 	prev := hourKey(now.Add(-2 * time.Hour))
-	if err := AddHourlyRawTraffic(d, 100); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,1,70,30,0)`, cur, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,0,?,0)`, prev, 50); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,1,50,0,0)`, prev, uid); err != nil {
+		t.Fatal(err)
+	}
+	// A day lump at the same hour stays on the curve so it still matches 今日.
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,7,0,0)`, cur, uid); err != nil {
+		t.Fatal(err)
+	}
+	// Physical rows stack hops. They must not be drawn.
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,1,9999,9999)`, cur); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,0,8888,0)`, prev); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES('1970-01-01T00',?,0,5000,0,5000)`, uid); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Last24hRawTraffic(d)
@@ -687,8 +709,8 @@ func TestLast24hRawTrafficFillsMissingHours(t *testing.T) {
 	if got[23].Hour != cur {
 		t.Fatalf("last hour=%s want %s", got[23].Hour, cur)
 	}
-	if got[23].Bytes != 100 {
-		t.Fatalf("current hour bytes=%d want 100", got[23].Bytes)
+	if got[23].Bytes != 107 {
+		t.Fatalf("current hour bytes=%d want 107", got[23].Bytes)
 	}
 	if got[21].Hour != prev || got[21].Bytes != 50 {
 		t.Fatalf("hour-2 = %+v want %s/50", got[21], prev)
@@ -700,8 +722,8 @@ func TestLast24hRawTrafficFillsMissingHours(t *testing.T) {
 	for _, p := range got {
 		sum += p.Bytes
 	}
-	if sum != 150 {
-		t.Fatalf("sum=%d want 150", sum)
+	if sum != 157 {
+		t.Fatalf("sum=%d want 157", sum)
 	}
 }
 

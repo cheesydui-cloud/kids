@@ -30,7 +30,13 @@ type RuleSpeedEntry struct {
 // deltas, so an idle listen port never reappears in a batch — without this
 // cutoff the last rate (e.g. ~300KB/s) would stick until the whole node went
 // silent for nodeStaleTTL, making every rule on a busy relay look active.
-const hopIdleTTL = 15 * time.Second
+// One poll is 5s. Twelve seconds covers a late poll, then the rate drops.
+const hopIdleTTL = 12 * time.Second
+
+// speedSampleWindow matches the agent counter poll. A non-zero sample's
+// bytes are one poll of traffic. The agent advances its cursor on idle polls
+// too, so the bytes are not "everything since the panel last saw this hop".
+const speedSampleWindow = 5 * time.Second
 
 // nodeStaleTTL drops a node from snapshots when no counter batch arrived.
 const nodeStaleTTL = 30 * time.Second
@@ -125,10 +131,13 @@ func (sc *speedCache) update(nodeID int64, samples []counterDelta) {
 		hs.ownerID = s.ownerID
 		hs.ruleID = s.ruleID
 		hs.hopPos = s.hopPos
-		elapsed := now.Sub(hs.lastTime).Seconds()
-		if elapsed > 0.5 {
-			hs.upBps = float64(s.bytesUp) / elapsed
-			hs.downBps = float64(s.bytesDown) / elapsed
+		// Cap the divisor at one poll. A burst followed by silence used to be
+		// divided by the whole gap, so the live number sat far below the
+		// transfer that just happened. Two polls folded into one batch can
+		// read high for a single update; the next sample corrects it.
+		if div := speedDivisor(now.Sub(hs.lastTime)); div > 0 {
+			hs.upBps = float64(s.bytesUp) / div
+			hs.downBps = float64(s.bytesDown) / div
 		}
 		hs.lastTime = now
 	}
@@ -158,6 +167,19 @@ func (sc *speedCache) snapshotRules() []RuleSpeedEntry {
 // snapshotRulesForUser is the per-rule view restricted to one owner's entry hops.
 func (sc *speedCache) snapshotRulesForUser(userID int64) []RuleSpeedEntry {
 	return sc.snapshotRulesFiltered(func(hs *hopState) bool { return hs.ownerID == userID })
+}
+
+// speedDivisor is the seconds a sample's bytes should be divided by.
+// The first sample has no interval, so it returns 0 and the caller keeps
+// the previous rate. Gaps longer than one poll are capped at the poll.
+func speedDivisor(elapsed time.Duration) float64 {
+	if elapsed <= 500*time.Millisecond {
+		return 0
+	}
+	if elapsed > speedSampleWindow {
+		elapsed = speedSampleWindow
+	}
+	return elapsed.Seconds()
 }
 
 // hopRate returns the hop's live bps, or zeros when the hop has gone idle

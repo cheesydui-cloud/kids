@@ -352,20 +352,44 @@ func FillRuleTraffic(d DBTX, rules []*Rule) error {
 	}
 	bytesByRule := map[int64]int64{}
 	billedByRule := map[int64]int64{}
+	upByRule := map[int64]int64{}
+	downByRule := map[int64]int64{}
+	cycleUpByRule := map[int64]int64{}
+	cycleDownByRule := map[int64]int64{}
 	for _, part := range chunkInt64s(ids, inClauseChunk) {
 		ph, args := placeholderList(part)
-		rows, err := d.Query(`SELECT rule_id, COALESCE(SUM(up+down),0), COALESCE(SUM(billed),0) FROM traffic WHERE rule_id IN (`+ph+`) GROUP BY rule_id`, args...)
+		rows, err := d.Query(`SELECT t.rule_id,
+			COALESCE(SUM(t.up+t.down),0),
+			COALESCE(SUM(t.billed),0),
+			COALESCE(SUM(CASE WHEN t.hour <> '1970-01-01T00' THEN t.up ELSE 0 END),0),
+			COALESCE(SUM(CASE WHEN t.hour <> '1970-01-01T00' THEN t.down ELSE 0 END),0),
+			COALESCE(SUM(CASE
+				WHEN t.hour <> '1970-01-01T00'
+				 AND t.hour >= strftime('%Y-%m-%dT%H', COALESCE(u.cycle_start, 0), 'unixepoch', '+8 hours')
+				THEN t.up ELSE 0 END),0),
+			COALESCE(SUM(CASE
+				WHEN t.hour <> '1970-01-01T00'
+				 AND t.hour >= strftime('%Y-%m-%dT%H', COALESCE(u.cycle_start, 0), 'unixepoch', '+8 hours')
+				THEN t.down ELSE 0 END),0)
+			FROM traffic t
+			LEFT JOIN rules r ON r.id = t.rule_id
+			LEFT JOIN users u ON u.id = r.owner_id
+			WHERE t.rule_id IN (`+ph+`) GROUP BY t.rule_id`, args...)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
-			var ruleID, bytes, billed int64
-			if err := rows.Scan(&ruleID, &bytes, &billed); err != nil {
+			var ruleID, bytes, billed, up, down, cycleUp, cycleDown int64
+			if err := rows.Scan(&ruleID, &bytes, &billed, &up, &down, &cycleUp, &cycleDown); err != nil {
 				rows.Close()
 				return err
 			}
 			bytesByRule[ruleID] = bytes
 			billedByRule[ruleID] = billed
+			upByRule[ruleID] = up
+			downByRule[ruleID] = down
+			cycleUpByRule[ruleID] = cycleUp
+			cycleDownByRule[ruleID] = cycleDown
 		}
 		err = rows.Err()
 		rows.Close()
@@ -377,6 +401,10 @@ func FillRuleTraffic(d DBTX, rules []*Rule) error {
 		r.TotalBytes = bytesByRule[r.ID]
 		r.BilledBytes = billedByRule[r.ID]
 		r.ExitBytes = bytesByRule[r.ID]
+		r.UpBytes = upByRule[r.ID]
+		r.DownBytes = downByRule[r.ID]
+		r.CycleUpBytes = cycleUpByRule[r.ID]
+		r.CycleDownBytes = cycleDownByRule[r.ID]
 	}
 	return nil
 }

@@ -3,6 +3,8 @@ package server
 import (
 	"testing"
 	"time"
+
+	"nft/internal/db"
 )
 
 // A node carries hops from several users. The node-total snapshot sums every
@@ -101,6 +103,63 @@ func entryByRule(entries []RuleSpeedEntry) map[int64]RuleSpeedEntry {
 		m[e.RuleID] = e
 	}
 	return m
+}
+
+func TestSpeedDivisorCapsIdleGap(t *testing.T) {
+	if got := speedDivisor(12 * time.Second); got != 5 {
+		t.Fatalf("idle gap divisor = %v, want 5", got)
+	}
+	if got := speedDivisor(2 * time.Second); got != 2 {
+		t.Fatalf("short gap divisor = %v, want 2", got)
+	}
+	if got := speedDivisor(400 * time.Millisecond); got != 0 {
+		t.Fatalf("first sample divisor = %v, want 0", got)
+	}
+}
+
+// A 5s poll's bytes must not be spread across the idle gap that followed.
+// Without the cap, 5000 bytes over an 11s receive gap reads about 454 B/s.
+func TestSpeedCacheBurstNotDiluted(t *testing.T) {
+	sc := newSpeedCache()
+	ago := time.Now().Add(-hopIdleTTL + time.Second)
+	sc.nodes[1] = &nodeSpeedState{
+		lastSeen: time.Now(),
+		hops: map[string]*hopState{
+			"tcp/1000": {lastTime: ago, ownerID: 1, ruleID: 10, hopPos: 0},
+		},
+	}
+	sc.update(1, []counterDelta{{
+		proto: "tcp", listenPortStr: "1000",
+		bytesUp: 5000, bytesDown: 2500,
+		ownerID: 1, ruleID: 10, hopPos: 0,
+	}})
+	got := entryByRule(sc.snapshotRules())[10]
+	if got.Up < 900 || got.Up > 1100 {
+		t.Fatalf("burst up = %d, want about 1000", got.Up)
+	}
+	if got.Down < 450 || got.Down > 550 {
+		t.Fatalf("burst down = %d, want about 500", got.Down)
+	}
+}
+
+func TestHopForSpeedPrefersHopKey(t *testing.T) {
+	hop := &db.RuleHop{RuleID: 9, Position: 1, HopKey: "abc", Proto: "tcp+udp", ListenPort: 1000}
+	hopMap := map[string]*db.RuleHop{
+		"tcp/1000":     hop,
+		"udp/1000":     hop,
+		"tcp+udp/1000": hop,
+	}
+	got := hopForSpeed(hopMap, accountedSample{proto: "tcp", port: 2000, hopKey: "abc"})
+	if got == nil || got.RuleID != 9 || got.Position != 1 {
+		t.Fatalf("hop key miss: %+v", got)
+	}
+	byPort := hopForSpeed(hopMap, accountedSample{proto: "udp", port: 1000})
+	if byPort == nil || byPort.RuleID != 9 {
+		t.Fatalf("port fallback miss: %+v", byPort)
+	}
+	if hopForSpeed(hopMap, accountedSample{proto: "tcp", port: 9}) != nil {
+		t.Fatal("unknown sample should not match")
+	}
 }
 
 // Idle hops must not keep their last bps just because another port on the same

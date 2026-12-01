@@ -2182,10 +2182,17 @@ html[data-skin="hud"] .sub-field-box {
 }
 
 .speed-band { display: none; }
+.speed-band-clip { display: none; }
 html[data-skin="hud"] .speed-readout {
   color: #3ef0ff;
   text-shadow: 0 0 10px rgba(62, 240, 255, 0.55);
+}
+html[data-skin="hud"] .speed-band-clip {
+  display: block;
+  position: absolute;
+  inset: 0;
   overflow: hidden;
+  pointer-events: none;
 }
 html[data-skin="hud"] .speed-band {
   display: block;

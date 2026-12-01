@@ -170,6 +170,9 @@ export function expiryBadge(unix) {
 /** Account reset cycle label. Window is anchored to created_at, same as the server. */
 export function resetCycleLabel(user) {
   if (user?.role === 'admin') return '管理员'
+  const day = Number(user?.traffic_reset_day) || 0
+  if (day >= 1 && day <= 28) return `每月 ${day} 日 0 点`
+  if (day >= 29 && day <= 31) return '每月最后一天 0 点'
   const days = Number(user?.traffic_reset_days) || 0
   if (days <= 0) return '不重置'
   const created = Number(user?.created_at) || 0

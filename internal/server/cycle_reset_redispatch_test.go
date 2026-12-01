@@ -11,6 +11,24 @@ import (
 // A per-grant quota overrun never disables the user, so the old reset path
 // (which only re-dispatched disabled users) left suppressed rules dead until
 // an unrelated push. The cycle rollover itself must trigger the re-push.
+func TestUserHasAutoResetIncludesMonthlyDay(t *testing.T) {
+	if userHasAutoReset(nil) {
+		t.Fatal("nil user")
+	}
+	if userHasAutoReset(&db.User{}) {
+		t.Fatal("no schedule")
+	}
+	if !userHasAutoReset(&db.User{TrafficResetDays: 30}) {
+		t.Fatal("rolling window")
+	}
+	if !userHasAutoReset(&db.User{TrafficResetDay: 1}) {
+		t.Fatal("monthly day with days left at 0")
+	}
+	if userHasAutoReset(&db.User{TrafficResetDay: 32}) {
+		t.Fatal("day out of range")
+	}
+}
+
 func TestCycleResetRedispatchesWithoutDisable(t *testing.T) {
 	d := openDB(t)
 	uid, _ := loginAsUser(t, d, 100)

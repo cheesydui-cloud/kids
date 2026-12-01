@@ -166,6 +166,39 @@ func TestVerifyTrafficRecomputesUserCountersOnly(t *testing.T) {
 	}
 }
 
+func TestVerifyCarryMismatchIsNotDrift(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	ts, _ := parseLedgerHour("2026-06-01T10")
+	if _, err := d.Exec(`UPDATE users SET billing_rate_milli=1000, cycle_start=?, cycle_billed=4, total_billed=4, cycle_carry=9 WHERE id=?`, ts, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2026-06-01T10', ?, 1, 4, 0, 4)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := VerifyTraffic(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.UserDrift() != 0 {
+		t.Fatalf("carry-only mismatch counted as drift: %+v", rep.Users)
+	}
+	if !rep.Users[0].CarryNote() {
+		t.Fatalf("carry note missing: %+v", rep.Users[0])
+	}
+	text := FormatTrafficVerify(rep)
+	if !strings.Contains(text, "carry 提示") {
+		t.Fatalf("report hid the carry note:\n%s", text)
+	}
+	n, err := FixUserTrafficCounters(d, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("fix rewrote %d users on a carry note", n)
+	}
+}
+
 func TestVerifyTrafficOneWayCarryUsesUplink(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)

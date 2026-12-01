@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"log"
 )
 
 // HopMapEntry is the frozen identity of one hop. Later edits of the live
@@ -108,6 +109,31 @@ func LookupHopMapByPort(d DBTX, nodeID int64, proto string, port int) (*HopMapEn
 	e.OneWay = oneWay == 1
 	e.SegFirst = segFirst == 1
 	return e, nil
+}
+
+// CountUnmappedHopKeys is how many live hop keys have no frozen row.
+func CountUnmappedHopKeys(d DBTX) (int, error) {
+	var n int
+	err := d.QueryRow(`SELECT COUNT(*) FROM rule_hops rh
+		WHERE rh.hop_key <> ''
+		  AND NOT EXISTS (
+		    SELECT 1 FROM hop_map hm
+		    WHERE hm.node_id = rh.node_id AND hm.hop_key = rh.hop_key
+		  )`).Scan(&n)
+	return n, err
+}
+
+// WarnUnmappedHopKeys logs when a live hop key has no frozen row. Those
+// counters cannot be billed until the rule is rebuilt or the backfill runs.
+func WarnUnmappedHopKeys(d *sql.DB) {
+	n, err := CountUnmappedHopKeys(d)
+	if err != nil {
+		log.Printf("hop_map: check unmapped hops: %v", err)
+		return
+	}
+	if n > 0 {
+		log.Printf("hop_map: %d rule hop(s) have no frozen row; those counters will not be billed until the rule is rebuilt", n)
+	}
 }
 
 // CountHopMap returns how many frozen rows a rule still has. Used to prove

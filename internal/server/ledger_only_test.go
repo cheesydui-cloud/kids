@@ -37,6 +37,9 @@ func TestLedgerOnlySkipsLegacyColumns(t *testing.T) {
 			notified.Add(1)
 		}
 	}
+	if err := db.UpsertCounterCursor(d, db.CounterCursor{NodeID: n.ID, HopKey: hopKey, Proto: "tcp", Port: port}); err != nil {
+		t.Fatal(err)
+	}
 	up, down := int64(100), int64(50)
 	hub.applyCounters(n.ID, []wsproto.CounterSample{{
 		Proto: "tcp", ListenPort: port, HopKey: hopKey, CumUp: &up, CumDown: &down,

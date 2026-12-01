@@ -79,16 +79,19 @@ func AddUnattributed(tx DBTX, hour string, nodeID int64, reason string, up, down
 // false. When Cum is true, Up/Down are kernel totals and this function
 // diffs them against counter_cursor and then advances the cursor.
 //
-// Account quota moves only for a last hop whose hour is at or after
-// cycle_start, and only by the user's frozen one-way flag. Line quota adds
-// the segment-first hop's own uplink and downlink to via_node_id. Exit
-// quota adds the last hop's uplink and downlink. A missing identity is
-// stored as unattributed and does not abort the rest of the batch.
+// Account quota moves only for a last hop received at or after cycle_start.
+// SampleTS is that receive time. When it is zero, HourTS is used so a caller
+// that only has the hour bucket keeps the old comparison. One-way billing
+// reads the user's current switch, not the flag frozen on hop_map. Line quota
+// adds the segment-first hop's own uplink and downlink to via_node_id. Exit
+// quota adds the last hop's uplink and downlink. A missing identity is stored
+// as unattributed and does not abort the rest of the batch.
 type ApplyLedgerInput struct {
-	NodeID  int64
-	Hour    string
-	HourTS  int64
-	Samples []LedgerSample
+	NodeID   int64
+	Hour     string
+	HourTS   int64
+	SampleTS int64
+	Samples  []LedgerSample
 	// Cum is true when Samples[].Up/Down are kernel totals.
 	Cum bool
 }
@@ -152,6 +155,20 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 			}
 		}
 		if reason != "" {
+			// A cumulative sample keeps a cursor even when its identity cannot
+			// be resolved yet. Without one, every batch counts the whole kernel
+			// total again: the unattributed ledger grows without bound and the
+			// live speed reads as total-per-second. The cursor is keyed only by
+			// hop_key, so it stays valid if hop_map catches up later.
+			if in.Cum && s.HopKey != "" {
+				delta, derr := ApplyCursorSample(tx, in.NodeID, s.HopKey, s.Proto, s.Port, up, down)
+				if derr != nil {
+					// A failed cursor write must not fall back to the raw total.
+					up, down = 0, 0
+				} else {
+					up, down = delta.Up, delta.Down
+				}
+			}
 			unattr = append(unattr, folded{up: up, down: down, reason: reason})
 			continue
 		}
@@ -186,6 +203,7 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 		loaded     bool
 		cycleStart int64
 		billed     int64
+		oneWay     bool
 	}
 	users := map[int64]*userAcc{}
 	nodeUp, nodeDown := int64(0), int64(0)
@@ -233,10 +251,6 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 		if !e.IsLast || e.UserID == 0 {
 			continue
 		}
-		chargeable := up + down
-		if e.OneWay {
-			chargeable = up
-		}
 		acc := users[e.UserID]
 		if acc == nil {
 			acc = &userAcc{rules: map[int64]*ruleAcc{}}
@@ -244,11 +258,12 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 		}
 		if !acc.loaded {
 			var milli, carry, cycleStart int64
-			err := tx.QueryRow(`SELECT billing_rate_milli, cycle_carry, cycle_start FROM users WHERE id=?`, e.UserID).
-				Scan(&milli, &carry, &cycleStart)
+			var uni int
+			err := tx.QueryRow(`SELECT billing_rate_milli, cycle_carry, cycle_start, unidirectional FROM users WHERE id=?`, e.UserID).
+				Scan(&milli, &carry, &cycleStart, &uni)
 			if err == sql.ErrNoRows {
 				// The user row is gone. The hop still names them, so the
-				// ledger keeps the bytes at the default rate.
+				// ledger keeps the bytes at the default rate and both directions.
 				milli, carry, cycleStart = 1000, 0, 0
 			} else if err != nil {
 				return res, err
@@ -259,7 +274,12 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 			acc.milli = milli
 			acc.carry = carry
 			acc.cycleStart = cycleStart
+			acc.oneWay = uni == 1
 			acc.loaded = true
+		}
+		chargeable := up + down
+		if acc.oneWay {
+			chargeable = up
 		}
 		billed, next := ChargeBilled(chargeable, acc.milli, acc.carry)
 		acc.carry = next
@@ -283,15 +303,11 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 
 	for _, u := range unattr {
 		up, down := u.up, u.down
-		if in.Cum {
-			// An unknown cumulative total has no cursor. The whole total is
-			// the delta, and we do not invent a cursor for a key we cannot own.
-			if up < 0 {
-				up = 0
-			}
-			if down < 0 {
-				down = 0
-			}
+		if up < 0 {
+			up = 0
+		}
+		if down < 0 {
+			down = 0
 		}
 		if err := AddUnattributed(tx, in.Hour, in.NodeID, u.reason, up, down); err != nil {
 			return res, err
@@ -309,7 +325,11 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 				return res, err
 			}
 		}
-		inCycle := in.HourTS >= acc.cycleStart
+		sampleTS := in.SampleTS
+		if sampleTS <= 0 {
+			sampleTS = in.HourTS
+		}
+		inCycle := sampleTS >= acc.cycleStart
 		cycleBilled := int64(0)
 		if inCycle {
 			cycleBilled = acc.billed

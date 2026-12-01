@@ -367,7 +367,7 @@ export default function NodeList() {
             <thead><tr>
               <th className="w-14">ID</th><th>名称</th><th>IP 栈</th><th>版本</th><th>最近同步</th><th>状态</th><th>到期 / 成本</th>
               <th aria-sort={sort.col === 'traffic' ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
-                title="按授权记账的当期用量：单向计费节点只计上行，随用户流量周期重置清零">
+                title="线路当期原始用量（上行+下行），随该用户的流量周期重置。不计倍率。">
                 <button type="button" onClick={() => cycleSort('traffic')} className="th-sort-btn">
                   流量<SortArrow col="traffic" sort={sort} />
                 </button>
@@ -887,7 +887,7 @@ function billedTrafficCell(node, nodeTraffic, nodeRawTraffic) {
   const billed = nodeTraffic[node.id] || 0
   const raw = nodeRawTraffic[node.id] || 0
   if (billed === 0 && raw > 0) {
-    return <span title="该节点只作为组合链路成员，计费流量记在组合节点上；这里显示原始流量">—</span>
+    return <span title="该节点只作为组合链路成员，线路用量记在组合节点上；这里是原始流量">—</span>
   }
   return fmtBytes(billed)
 }

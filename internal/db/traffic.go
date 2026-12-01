@@ -31,7 +31,7 @@ func ResetAllUserTraffic(d *sql.DB, userID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, total_billed = 0, cycle_carry = 0, cycle_start = strftime('%s','now') WHERE id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, total_billed = 0, cycle_carry = 0, cycle_start = strftime('%s','now'), cycle_boundary_hour = '', cycle_boundary_up = 0, cycle_boundary_down = 0, cycle_boundary_billed = 0 WHERE id=?`, userID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE user_nodes SET cycle_raw = 0 WHERE user_id=?`, userID); err != nil {
@@ -201,13 +201,22 @@ type HourlyTrafficPoint struct {
 
 // Last24hRawTraffic returns 24 consecutive Asia/Shanghai hour buckets ending
 // at the current hour. Missing rows are 0 so the chart always has a full day.
+// The series is last-hop traffic, the same ledger as 今日/本月. traffic_node
+// is physical and stacks every hop, so it must not feed this curve. The
+// reserved summary hour stays out; a migration day lump at T00 stays in, so
+// that day's 0:00 point and 今日 still add up.
 func Last24hRawTraffic(d *sql.DB) ([]HourlyTrafficPoint, error) {
 	now := time.Now().In(panelBusinessLocation)
 	start := now.Add(-23 * time.Hour)
 	start = time.Date(start.Year(), start.Month(), start.Day(), start.Hour(), 0, 0, 0, panelBusinessLocation)
 	endHour := hourKey(now)
 
-	rows, err := d.Query(`SELECT hour, SUM(up+down) FROM traffic_node WHERE hour>=? AND hour<=? AND hour<>? GROUP BY hour`,
+	rows, err := d.Query(`
+		SELECT t.hour, SUM(t.up + t.down)
+		FROM traffic t
+		JOIN users u ON u.id = t.user_id
+		WHERE t.hour >= ? AND t.hour <= ? AND t.hour <> ? AND u.username <> 'admin'
+		GROUP BY t.hour`,
 		hourKey(start), endHour, exitBytesSummaryHour)
 	if err != nil {
 		return nil, err
@@ -437,22 +446,27 @@ func SegmentFirstHops(d *sql.DB, ruleIDs []int64) (map[int64]map[int]int64, erro
 // kept so the next agent sample still computes a delta. Returns true if a
 // reset occurred.
 //
-// traffic_reset_days == 0 means the user is never auto-reset.
-// The window is anchored to the account creation date so the cycle boundary is
-// predictable (e.g. "every 30 days from account open date").
+// traffic_reset_day 1-28 resets at 00:00 Asia/Shanghai on that calendar day.
+// 29-31 resets at 00:00 on the last day of the month. 0 falls back to
+// traffic_reset_days, a window anchored to the account creation date.
+// traffic_reset_days == 0 with no monthly day means the user is never auto-reset.
 func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
-	if u.TrafficResetDays <= 0 {
+	now := time.Now().In(panelBusinessLocation)
+	nowTs := now.Unix()
+	var windowStart int64
+	if u.TrafficResetDay >= 1 && u.TrafficResetDay <= 31 {
+		windowStart = monthlyWindowStart(now, u.TrafficResetDay)
+	} else if u.TrafficResetDays > 0 {
+		period := int64(u.TrafficResetDays) * 86400
+		elapsed := nowTs - u.CreatedAt
+		if elapsed < 0 {
+			return false, nil
+		}
+		windowStart = u.CreatedAt + (elapsed/period)*period
+	} else {
 		return false, nil
 	}
-	nowTs := time.Now().Unix()
-	period := int64(u.TrafficResetDays) * 86400
-	createdAt := u.CreatedAt
-	elapsed := nowTs - createdAt
-	if elapsed < 0 {
-		return false, nil
-	}
-	cycleStart := createdAt + (elapsed/period)*period
-	if u.LastTrafficResetAt >= cycleStart {
+	if u.LastTrafficResetAt >= windowStart {
 		return false, nil
 	}
 	tx, err := d.Begin()
@@ -460,9 +474,14 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	// cycle_start moves to now so an hour bucket from the previous window
-	// stays in the ledger and does not refill the counters just cleared.
-	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ? WHERE id=?`, nowTs, nowTs, u.ID); err != nil {
+	hour, up, down, billed, err := cycleHourBaseline(tx, u.ID, now)
+	if err != nil {
+		return false, err
+	}
+	// cycle_start moves to now. The hour baseline keeps the earlier part of
+	// this hour out of the new cycle when the ledger is replayed.
+	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ?, cycle_boundary_hour = ?, cycle_boundary_up = ?, cycle_boundary_down = ?, cycle_boundary_billed = ? WHERE id=?`,
+		nowTs, nowTs, hour, up, down, billed, u.ID); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE user_nodes SET cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
@@ -479,6 +498,36 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 	u.TrafficUsedBytes = 0
 	u.LastTrafficResetAt = nowTs
 	return true, tx.Commit()
+}
+
+// monthlyWindowStart is the latest 00:00 Asia/Shanghai reset instant that is
+// not after now. Days 29-31 all mean the last day of the month.
+func monthlyWindowStart(now time.Time, day int) int64 {
+	now = now.In(panelBusinessLocation)
+	y, m, _ := now.Date()
+	anchor := monthlyAnchor(y, m, day, panelBusinessLocation)
+	if now.Unix() < anchor {
+		prev := time.Date(y, m, 1, 0, 0, 0, 0, panelBusinessLocation).AddDate(0, -1, 0)
+		anchor = monthlyAnchor(prev.Year(), prev.Month(), day, panelBusinessLocation)
+	}
+	return anchor
+}
+
+func monthlyAnchor(year int, month time.Month, day int, loc *time.Location) int64 {
+	if day >= 29 {
+		firstNext := time.Date(year, month+1, 1, 0, 0, 0, 0, loc)
+		return firstNext.AddDate(0, 0, -1).Unix()
+	}
+	return time.Date(year, month, day, 0, 0, 0, 0, loc).Unix()
+}
+
+// cycleHourBaseline is the ledger already stored in the receive hour. A reset
+// subtracts it when replaying that hour so pre-reset bytes stay out of the
+// new cycle.
+func cycleHourBaseline(tx DBTX, userID int64, now time.Time) (hour string, up, down, billed int64, err error) {
+	hour, _ = LedgerHour(now)
+	err = tx.QueryRow(`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0), COALESCE(SUM(billed),0) FROM traffic WHERE user_id=? AND hour=?`, userID, hour).Scan(&up, &down, &billed)
+	return
 }
 
 // NodesExceedingQuota returns the IDs of nodes where the user's per-grant
@@ -509,9 +558,11 @@ func RulesAffectedByNode(d *sql.DB, userID, nodeID int64) ([]int64, error) {
 		userID, nodeID, nodeID, nodeID)
 }
 
-// attachTrafficDisplay fills directional byte fields from the hourly ledger.
+// attachTrafficDisplay fills directional byte fields from real hourly rows.
 // Cycle figures count an hour only when that hour starts at or after
-// cycle_start. The lifetime sum includes the reserved summary hour.
+// cycle_start. The migration day lump (rule_id 0) and the reserved summary
+// hour stay in the billed counters. They are not uplink or downlink: those
+// two columns start with post-upgrade rule rows.
 func attachTrafficDisplay(d *sql.DB, users []*User) error {
 	if d == nil || len(users) == 0 {
 		return nil
@@ -532,7 +583,8 @@ func attachTrafficDisplay(d *sql.DB, users []*User) error {
 		return nil
 	}
 	ph := strings.Repeat("?,", len(args)-1) + "?"
-	rows, err := d.Query(`SELECT user_id, hour, SUM(up), SUM(down) FROM traffic WHERE user_id IN (`+ph+`) GROUP BY user_id, hour`, args...)
+	qargs := append(append([]any{}, args...), exitBytesSummaryHour)
+	rows, err := d.Query(`SELECT user_id, hour, SUM(up), SUM(down) FROM traffic WHERE user_id IN (`+ph+`) AND rule_id <> 0 AND hour <> ? GROUP BY user_id, hour`, qargs...)
 	if err != nil {
 		return err
 	}

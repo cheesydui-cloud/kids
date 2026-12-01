@@ -82,11 +82,15 @@ type UserCounterCheck struct {
 	RecomputedCycleCarry  int64
 }
 
-// Drift is true when any of the three user counters disagree.
+// Drift is true when cycle_billed or total_billed disagree. Carry is advisory.
 func (u UserCounterCheck) Drift() bool {
 	return u.StoredCycleBilled != u.RecomputedCycleBilled ||
-		u.StoredTotalBilled != u.RecomputedTotalBilled ||
-		u.StoredCycleCarry != u.RecomputedCycleCarry
+		u.StoredTotalBilled != u.RecomputedTotalBilled
+}
+
+// CarryNote is true when the replayed remainder disagrees with the stored one.
+func (u UserCounterCheck) CarryNote() bool {
+	return u.StoredCycleCarry != u.RecomputedCycleCarry
 }
 
 // StoredRawNote is a line or exit counter that verify lists and does not recompute.
@@ -111,7 +115,10 @@ type TrafficVerifyReport struct {
 	Exits []StoredRawNote
 }
 
-// UserDrift is how many accounts disagree on cycle_billed, total_billed, or cycle_carry.
+// UserDrift is how many accounts disagree on cycle_billed or total_billed.
+// cycle_carry is reported beside them and is not drift: a replay uses the
+// current rate and the current one-way switch, while the stored remainder
+// was frozen at write time.
 func (r TrafficVerifyReport) UserDrift() int {
 	n := 0
 	for _, u := range r.Users {
@@ -122,18 +129,20 @@ func (r TrafficVerifyReport) UserDrift() int {
 	return n
 }
 
-// VerifyTraffic replays traffic into the three user counters.
-// cycle_billed and total_billed sum the stored billed column. cycle_carry is
-// replayed with ChargeBilled from carry 0, using the user's current rate and
-// current one-way flag, and only hours at or after cycle_start. The frozen
-// one-way flag is not on the traffic row, so carry can disagree for that
-// reason. Hours that do not parse, and the exit-bytes summary hour, stay in
-// the lifetime total and out of the cycle.
+// VerifyTraffic replays traffic into the user counters.
+// cycle_billed and total_billed sum the stored billed column. The hour that
+// contains cycle_start subtracts the baseline captured at reset, so bytes
+// written before the reset stay out of the new cycle. cycle_carry is replayed
+// with ChargeBilled from carry 0, using the user's current rate and current
+// one-way flag. A carry mismatch is a note, not drift. Hours that do not
+// parse, and the exit-bytes summary hour, stay in the lifetime total and out
+// of the cycle.
 func VerifyTraffic(d *sql.DB) (TrafficVerifyReport, error) {
 	var rep TrafficVerifyReport
 	users, err := d.Query(`
 		SELECT u.id, u.username, u.unidirectional, u.billing_rate_milli, u.cycle_start,
-		       u.cycle_billed, u.total_billed, u.cycle_carry
+		       u.cycle_billed, u.total_billed, u.cycle_carry,
+		       u.cycle_boundary_hour, u.cycle_boundary_up, u.cycle_boundary_down, u.cycle_boundary_billed
 		FROM users u
 		WHERE u.cycle_billed != 0 OR u.total_billed != 0 OR u.cycle_carry != 0
 		   OR u.id IN (SELECT user_id FROM traffic)
@@ -146,12 +155,14 @@ func VerifyTraffic(d *sql.DB) (TrafficVerifyReport, error) {
 		id, milli, cycleStart, cycleBilled, totalBilled, carry int64
 		name                                                   string
 		oneWay                                                 bool
+		boundaryHour                                           string
+		boundaryUp, boundaryDown, boundaryBilled               int64
 	}
 	var list []userRow
 	for users.Next() {
 		var u userRow
 		var uni int
-		if err := users.Scan(&u.id, &u.name, &uni, &u.milli, &u.cycleStart, &u.cycleBilled, &u.totalBilled, &u.carry); err != nil {
+		if err := users.Scan(&u.id, &u.name, &uni, &u.milli, &u.cycleStart, &u.cycleBilled, &u.totalBilled, &u.carry, &u.boundaryHour, &u.boundaryUp, &u.boundaryDown, &u.boundaryBilled); err != nil {
 			return rep, err
 		}
 		u.oneWay = uni == 1
@@ -198,13 +209,34 @@ func VerifyTraffic(d *sql.DB) (TrafficVerifyReport, error) {
 		for _, h := range byUser[u.id] {
 			check.RecomputedTotalBilled += h.billed
 			ts, ok := parseLedgerHour(h.hour)
-			if !ok || ts < u.cycleStart {
+			if !ok {
 				continue
 			}
-			check.RecomputedCycleBilled += h.billed
-			chargeable := h.up + h.down
+			up, down, billed := h.up, h.down, h.billed
+			if h.hour == u.boundaryHour {
+				up -= u.boundaryUp
+				down -= u.boundaryDown
+				billed -= u.boundaryBilled
+				if up < 0 {
+					up = 0
+				}
+				if down < 0 {
+					down = 0
+				}
+				if billed < 0 {
+					billed = 0
+				}
+			}
+			// An hour that ended at or before cycle_start is the previous window.
+			// The boundary hour itself overlaps the reset and is included after
+			// the baseline subtraction above.
+			if ts+3600 <= u.cycleStart {
+				continue
+			}
+			check.RecomputedCycleBilled += billed
+			chargeable := up + down
 			if u.oneWay {
-				chargeable = h.up
+				chargeable = up
 			}
 			_, carry = ChargeBilled(chargeable, u.milli, carry)
 		}
@@ -306,6 +338,20 @@ func FormatTrafficVerify(rep TrafficVerifyReport) string {
 			u.StoredCycleBilled, u.RecomputedCycleBilled,
 			u.StoredTotalBilled, u.RecomputedTotalBilled,
 			u.StoredCycleCarry, u.RecomputedCycleCarry)
+	}
+	notes := 0
+	for _, u := range rep.Users {
+		if u.CarryNote() {
+			notes++
+		}
+	}
+	fmt.Fprintf(&b, "carry 提示（不计入漂移） %d\n", notes)
+	for _, u := range rep.Users {
+		if !u.CarryNote() || u.Drift() {
+			continue
+		}
+		fmt.Fprintf(&b, "用户 %d %s cycle_carry %d→%d（当前倍率与单向重放，仅提示）\n",
+			u.UserID, u.Username, u.StoredCycleCarry, u.RecomputedCycleCarry)
 	}
 	fmt.Fprintf(&b, "线路（未重算，不计入漂移） %d\n", len(rep.Lines))
 	for _, n := range rep.Lines {

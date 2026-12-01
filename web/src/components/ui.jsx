@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback, useMemo, createContext, useContext } from 'react'
 import { createPortal } from 'react-dom'
 import { copyToClipboard } from '../lib/clipboard'
+import { fmtBytes } from '../lib/fmt'
 import { HealthDot } from './HealthDot'
 
 /* ---------- Modal ---------- */
@@ -259,6 +260,19 @@ export function ProtoBadge({ proto }) {
   if (p === 'tcp') return <span className="tag-tcp">TCP</span>
   if (p === 'udp') return <span className="tag-udp">UDP</span>
   return <span className="tag-tcpudp">TCP+UDP</span>
+}
+
+export function RuleTrafficLines({ rule }) {
+  const up = rule?.up_bytes || 0
+  const down = rule?.down_bytes || 0
+  const cup = rule?.cycle_up_bytes || 0
+  const cdown = rule?.cycle_down_bytes || 0
+  return (
+    <div className="font-mono text-[11px] leading-tight text-ink-mut" title="累计是这条规则的上下行。本期从当前流量周期所在小时起算，含重置那一小时的整段记录。">
+      <div>累计 ↑{fmtBytes(up)} ↓{fmtBytes(down)}</div>
+      <div>本期 ↑{fmtBytes(cup)} ↓{fmtBytes(cdown)}</div>
+    </div>
+  )
 }
 
 /* ---------- ModeBadge ---------- */

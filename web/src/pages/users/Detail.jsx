@@ -3,7 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom'
 import { api } from '../../lib/api'
 import { fmtBytes, fmtTrafficGB, pct, fmtDate, fmtTime, expiryBadge, nullStr, expiryRemainLabel, resetCycleLabel, toLocalDateTimeValue } from '../../lib/fmt'
 import { Layout, useToast, useBlur, useCopyFmt } from '../../components/Layout'
-import { Loading, Empty, Badge, Modal, useConfirm, ProbeChainButton, SensText } from '../../components/ui'
+import { Loading, Empty, Badge, Modal, useConfirm, ProbeChainButton, SensText, RuleTrafficLines } from '../../components/ui'
 import { IdentityBar, DetailTabs, StatTile, SectionCard, TableBox } from '../../components/page'
 import { copyToClipboard } from '../../lib/clipboard'
 import { useRuleSpeed, fmtSpeed } from '../../lib/useSpeed'
@@ -362,7 +362,7 @@ export default function UserDetail() {
                       <th className="w-[20%]">节点</th>
                       <th className="w-[22%]">落地</th>
                       <th className="w-[20%]">实时</th>
-                      <th className="w-[16%] text-right">用量</th>
+                      <th className="w-[16%] text-right">上下行</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -387,7 +387,7 @@ export default function UserDetail() {
                               <span className="inline-block w-3" />
                               <span className="text-emerald-600">↓{fmtSpeed(sp.down)}</span>
                             </td>
-                            <td className="text-right font-mono text-[13px]">{fmtBytes(r.exit_bytes || 0)}</td>
+                            <td className="text-right"><RuleTrafficLines rule={r} /></td>
                           </tr>
                         )
                       })}
@@ -421,6 +421,7 @@ export default function UserDetail() {
               maxForwards={user.max_forwards}
               quotaBytes={user.traffic_quota_bytes}
               resetDays={user.traffic_reset_days}
+              resetDay={user.traffic_reset_day}
               adminNote={user.admin_note || ''}
               billingRate={user.billing_rate}
               unidirectional={!!user.unidirectional}
@@ -481,7 +482,7 @@ export default function UserDetail() {
                 <thead>
                   <tr>
                     <th>ID</th><th>名称</th><th>节点</th><th>落地 IP</th><th>网速</th>
-                    <th className="text-right">用量</th>
+                    <th className="text-right">上下行</th>
                     <th className="text-right">操作</th>
                   </tr>
                 </thead>
@@ -563,7 +564,7 @@ export default function UserDetail() {
                             <span className="text-emerald-600">↓{fmtSpeed(sp.down)}</span>
                           </span>
                         </td>
-                        <td className="text-right font-mono text-xs">{fmtBytes(r.exit_bytes || 0)}</td>
+                        <td className="text-right"><RuleTrafficLines rule={r} /></td>
                         <td className="text-right">
                           <div className="inline-flex items-center gap-2.5 flex-wrap justify-end">
                             <ProbeChainButton

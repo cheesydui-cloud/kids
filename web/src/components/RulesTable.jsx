@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react'
 import { Link } from 'react-router-dom'
-import { Badge, ProtoBadge, SensText, CopyText, Tooltip, ExitKindBadge, Spinner, NodeTypeIcon, activateProps } from './ui'
+import { Badge, ProtoBadge, SensText, CopyText, Tooltip, ExitKindBadge, Spinner, NodeTypeIcon, activateProps, RuleTrafficLines } from './ui'
 import { useCopyFmt, useToast } from './Layout'
 import { fmtBytes, fmtDate, isExpired, expiryBadge } from '../lib/fmt'
 import { buildRelayDisplayName } from '../lib/landing'
@@ -182,7 +182,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
           )}
           <th>备注</th>
           {isAdmin && <th className="whitespace-nowrap">网速</th>}
-          <SortableTh col="traffic" sort={sort} cycleSort={cycleSort} align="right">流量</SortableTh>
+          <SortableTh col="traffic" sort={sort} cycleSort={cycleSort} align="right">上下行</SortableTh>
           <th className="text-right">操作</th>
         </tr>
       </thead>
@@ -294,7 +294,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
                 <RuleSpeedCell ruleId={r.id} />
               </td>
               )}
-              <td className="text-right font-mono text-xs text-ink-mut">{fmtBytes(r.exit_bytes || 0)}</td>
+              <td className="text-right"><RuleTrafficLines rule={r} /></td>
               <td className="text-right whitespace-nowrap">
                 <div className="inline-flex gap-2 justify-end items-center" onClick={e => e.stopPropagation()}>
                   <ProbeIconButton ruleId={r.id} seed={probeSeeds[r.id]} />
@@ -349,7 +349,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
                 </>
               )}
               <span className="text-ink-mut">·</span>
-              <span className="font-mono text-ink-mut">{fmtBytes(r.exit_bytes || 0)}</span>
+              <RuleTrafficLines rule={r} />
             </div>
             {isAdmin && (
             <div className="text-xs text-ink-mut truncate">

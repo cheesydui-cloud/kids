@@ -4,12 +4,13 @@ import { fmtDateInput, toLocalDateTimeValue, unixFromDateInput } from '../../lib
 import { useToast } from '../../components/Layout'
 import { DateInput } from '../../components/ui'
 
-export default function UserConfigCard({ userId, expiresAt, maxForwards, quotaBytes, resetDays, adminNote, billingRate, unidirectional, onDone }) {
+export default function UserConfigCard({ userId, expiresAt, maxForwards, quotaBytes, resetDays, resetDay, adminNote, billingRate, unidirectional, onDone }) {
   const [form, setForm] = useState({
     expiresAt: expiresAt ? fmtDateInput(expiresAt) : '',
     maxForwards: String(maxForwards || 0),
     quotaGB: String(Number(((quotaBytes || 0) / 1073741824).toFixed(2))),
     resetDays: String(resetDays || 0),
+    resetDay: String(resetDay || 0),
     adminNote: adminNote,
     billingRate: String(billingRate ?? 1),
     unidirectional: !!unidirectional,
@@ -35,6 +36,7 @@ export default function UserConfigCard({ userId, expiresAt, maxForwards, quotaBy
         max_forwards: Math.max(0, Math.round(Number(form.maxForwards) || 0)),
         traffic_quota_gb: Math.max(0, Number(form.quotaGB) || 0),
         traffic_reset_days: Math.max(0, Math.round(Number(form.resetDays) || 0)),
+        traffic_reset_day: Math.min(31, Math.max(0, Math.round(Number(form.resetDay) || 0))),
         admin_note: form.adminNote,
         billing_rate: Math.max(0, Number(form.billingRate) || 1),
         unidirectional: !!form.unidirectional,
@@ -73,8 +75,17 @@ export default function UserConfigCard({ userId, expiresAt, maxForwards, quotaBy
 
         <label className="fl">重置周期</label>
         <div className="flex items-center gap-1.5">
-          <input className="input-field font-mono flex-1" type="number" min="0" step="1" value={form.resetDays} onChange={set('resetDays')} title="0 = 永不重置" />
+          <input className="input-field font-mono flex-1" type="number" min="0" step="1" value={form.resetDays} onChange={set('resetDays')} title="0 = 永不按天数重置" />
           <span className="text-xs text-ink-mut">天</span>
+        </div>
+
+        <label className="fl">每月清零日</label>
+        <div>
+          <div className="flex items-center gap-1.5">
+            <input className="input-field font-mono flex-1" type="number" min="0" max="31" step="1" value={form.resetDay} onChange={set('resetDay')} title="0 = 沿用上面的天数；1-28 = 每月该日；29-31 = 每月最后一天" />
+            <span className="text-xs text-ink-mut">日</span>
+          </div>
+          <p className="mt-1.5 mb-0 text-[11px] text-ink-mut leading-relaxed">0 沿用每 N 天。1–28 是每月该日 0 点。29–31 都是每月最后一天 0 点。时间按北京时间。</p>
         </div>
 
         <label className="fl">计费方向</label>
@@ -83,7 +94,7 @@ export default function UserConfigCard({ userId, expiresAt, maxForwards, quotaBy
             className={`inline-flex items-center gap-1.5 px-3.5 py-[7px] rounded-[8px] text-[13px] font-semibold border-[1.5px] cursor-pointer transition-all hover:-translate-y-px ${form.unidirectional ? 'bg-surface text-[#9a6b1f] border-[#d4b07a] hover:border-[#9a6b1f]' : 'bg-surface text-[#3d6b45] border-[#7d9a7a] hover:border-[#3d6b45]'}`}>
             {form.unidirectional ? '单向计费（仅出站）' : '双向计费（出站+入站）'}
           </button>
-          <p className="mt-1.5 mb-0 text-[11px] text-ink-mut leading-relaxed">单向只把出站计入配额。双向计入出站和入站。最后一跳节点如果是单向，这一跳仍只计出站。</p>
+          <p className="mt-1.5 mb-0 text-[11px] text-ink-mut leading-relaxed">单向只把出站计入配额。双向计入出站和入站。只认这个用户的开关，保存后下一笔流量就按新方向计。</p>
         </div>
 
         <label className="fl">计费倍率</label>

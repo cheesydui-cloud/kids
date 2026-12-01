@@ -93,6 +93,7 @@ func runServer(args []string) int {
 		log.Fatalf("open db: %v", err)
 	}
 	defer d.Close()
+	db.WarnUnmappedHopKeys(d)
 	if err := bootstrap(d, dbPath, bootstrapPw); err != nil {
 		log.Fatalf("bootstrap: %v", err)
 	}

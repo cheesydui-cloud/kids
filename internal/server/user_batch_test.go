@@ -16,13 +16,14 @@ func TestCreateUserDuplicateNameAndResetDays(t *testing.T) {
 	s := newServer(t, d)
 	admin := loginAsAdmin(t, d)
 
-	post := func(username string, days int) *httptest.ResponseRecorder {
+	post := func(username string, days, day int) *httptest.ResponseRecorder {
 		t.Helper()
 		body, _ := json.Marshal(map[string]any{
 			"username":           username,
 			"password":           "pw",
 			"role":               "user",
 			"traffic_reset_days": days,
+			"traffic_reset_day":  day,
 		})
 		req := newTestRequest("POST", "/api/users", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -32,7 +33,7 @@ func TestCreateUserDuplicateNameAndResetDays(t *testing.T) {
 		return rec
 	}
 
-	rec := post("dup-user", 30)
+	rec := post("dup-user", 30, 15)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create: %d %s", rec.Code, rec.Body.String())
 	}
@@ -42,11 +43,11 @@ func TestCreateUserDuplicateNameAndResetDays(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 		t.Fatal(err)
 	}
-	if created.User.TrafficResetDays != 30 {
-		t.Fatalf("traffic_reset_days = %d, want 30", created.User.TrafficResetDays)
+	if created.User.TrafficResetDays != 30 || created.User.TrafficResetDay != 15 {
+		t.Fatalf("reset schedule days=%d day=%d", created.User.TrafficResetDays, created.User.TrafficResetDay)
 	}
 
-	rec = post("dup-user", 0)
+	rec = post("dup-user", 0, 0)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("duplicate: %d %s", rec.Code, rec.Body.String())
 	}

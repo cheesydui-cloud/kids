@@ -150,6 +150,18 @@ func (s *Server) expiryEnforcer() {
 	}
 }
 
+// userHasAutoReset is true when the account has a monthly day or a rolling
+// window. A monthly day with traffic_reset_days left at 0 still resets.
+func userHasAutoReset(u *db.User) bool {
+	if u == nil {
+		return false
+	}
+	if u.TrafficResetDay >= 1 && u.TrafficResetDay <= 31 {
+		return true
+	}
+	return u.TrafficResetDays > 0
+}
+
 // cycleResetEnforcer periodically checks every user's traffic reset window.
 // When the window rolls over it re-enables any user who was disabled for
 // exceeding quota and re-dispatches their nodes, restoring their rules to
@@ -177,7 +189,7 @@ func (s *Server) cycleResetEnforcer() {
 				continue
 			}
 			for _, u := range users {
-				if u.TrafficResetDays <= 0 {
+				if !userHasAutoReset(u) {
 					continue
 				}
 				reset, err := db.CheckAndResetTrafficCycle(s.DB, u)

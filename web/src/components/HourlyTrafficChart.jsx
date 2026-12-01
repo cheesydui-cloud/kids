@@ -111,15 +111,19 @@ export function HourlyTrafficChart({ series = [] }) {
   }
 
   const active = hover != null ? coords[hover] : null
-  const tipLeft = active ? Math.min(86, Math.max(14, (active.x / width) * 100)) : 50
+  const tipLeft = active ? Math.min(82, Math.max(18, (active.x / width) * 100)) : 50
+  const labelEvery = Math.max(1, Math.ceil(36 / Math.max(step, 1)))
 
   return (
     <div className="card mb-5 overflow-hidden">
       <div className="card-header">
-        <h3 className="text-[15px] font-bold flex items-center gap-2">
-          <span className="w-2 h-2 rounded-full" style={{ background: CURVE }} />
-          24小时流量统计
-        </h3>
+        <div className="min-w-0">
+          <h3 className="text-[15px] font-bold flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full" style={{ background: CURVE }} />
+            24小时流量统计
+          </h3>
+          <p className="mt-0.5 text-[12px] text-ink-mut">末跳实际流量，同一条链路不按跳数翻倍。和「今日」同一本账；升级前没有小时明细的用量记在当天 0 点。</p>
+        </div>
       </div>
       <div ref={wrapRef} className="relative px-0 pb-3 pt-1">
         <svg
@@ -158,9 +162,11 @@ export function HourlyTrafficChart({ series = [] }) {
           {coords.map((p, i) => (
             <g key={p.hour || i}>
               <line x1={p.x} x2={p.x} y1={axisY} y2={axisY + 4} stroke={AXIS} strokeWidth="1.2" />
-              <text x={p.x} y={H - 8} textAnchor="middle" fontSize="10" fill="var(--color-ink-mut)">
-                {hourLabel(p.hour)}
-              </text>
+              {i % labelEvery === 0 && (
+                <text x={p.x} y={H - 8} textAnchor="middle" fontSize="10" fill="var(--color-ink-mut)">
+                  {hourLabel(p.hour)}
+                </text>
+              )}
             </g>
           ))}
           <defs>
@@ -197,7 +203,7 @@ export function HourlyTrafficChart({ series = [] }) {
         </svg>
         {active && (
           <div
-            className="pointer-events-none absolute top-[28%] -translate-x-full rounded-xl border-[1.5px] border-line bg-surface px-3 py-2 text-[12.5px] shadow-sm"
+            className="pointer-events-none absolute top-[28%] -translate-x-1/2 rounded-xl border-[1.5px] border-line bg-surface px-3 py-2 text-[12.5px] shadow-sm"
             style={{ left: `${tipLeft}%` }}
           >
             <div className="text-ink font-semibold">时间: {hourLabel(active.hour)}</div>

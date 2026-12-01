@@ -33,6 +33,14 @@ func TestApplyLedgerLastHopAndLine(t *testing.T) {
 	}
 
 	hour, ts := LedgerHour(time.Now())
+	// Cursors already sit at zero, so this sample is a real delta rather than
+	// the first-sighting anchor.
+	if err := UpsertCounterCursor(d, CounterCursor{NodeID: entry, HopKey: "entrykeyentrykey", Proto: "tcp", Port: 10000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertCounterCursor(d, CounterCursor{NodeID: exit, HopKey: "exitkeyexitkeyex", Proto: "tcp", Port: 10001}); err != nil {
+		t.Fatal(err)
+	}
 	res, err := ApplyLedger(d, ApplyLedgerInput{
 		NodeID: entry, Hour: hour, HourTS: ts, Cum: true,
 		Samples: []LedgerSample{{HopKey: "entrykeyentrykey", Proto: "tcp", Port: 10000, Up: 100, Down: 50}},
@@ -125,15 +133,37 @@ func TestApplyLedgerUnknownKeyAndLateCycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.UnattributedUp != 10 || res.UnattributedDown != 1 || res.AcceptedUp != 10 {
-		t.Fatalf("result = %+v", res)
+	// First sighting anchors. The empty hop key still has no cursor identity.
+	if res.UnattributedUp != 3 || res.UnattributedDown != 0 || res.AcceptedUp != 0 {
+		t.Fatalf("result = %+v, want empty-key 3 and anchors at 0", res)
 	}
 	u, _ := GetUserByID(d, uid)
 	if u.CycleBilled != 0 {
 		t.Fatalf("late batch entered the new cycle: %d", u.CycleBilled)
 	}
-	if u.TotalBilled != 10 {
-		t.Fatalf("total_billed = %d, want 10", u.TotalBilled)
+	if u.TotalBilled != 0 {
+		t.Fatalf("total_billed = %d, want 0 on the anchor", u.TotalBilled)
+	}
+	// The same kernel total must not be counted again.
+	again, err := ApplyLedger(d, ApplyLedgerInput{
+		NodeID: node, Hour: hour, HourTS: ts, Cum: true,
+		Samples: []LedgerSample{{HopKey: "missingmissingmis", Up: 7, Down: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.UnattributedUp != 0 || again.UnattributedDown != 0 {
+		t.Fatalf("replay of unknown cumulative = %+v, want zeros", again)
+	}
+	grown, err := ApplyLedger(d, ApplyLedgerInput{
+		NodeID: node, Hour: hour, HourTS: ts, Cum: true,
+		Samples: []LedgerSample{{HopKey: "missingmissingmis", Up: 10, Down: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if grown.UnattributedUp != 3 || grown.UnattributedDown != 0 {
+		t.Fatalf("unknown growth = %+v, want up 3", grown)
 	}
 }
 
@@ -141,9 +171,12 @@ func TestApplyLedgerOneWayIsUplinkOnly(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
 	node := createTestNode(t, d, "n")
+	if _, err := d.Exec(`UPDATE users SET unidirectional=1 WHERE id=?`, uid); err != nil {
+		t.Fatal(err)
+	}
 	if err := InsertHopMap(d, HopMapEntry{
 		NodeID: node, HopKey: "onewayonewayonew", Proto: "tcp", Port: 1,
-		HopID: 1, RuleID: 4, UserID: uid, IsLast: true, OneWay: true, Position: 0,
+		HopID: 1, RuleID: 4, UserID: uid, IsLast: true, OneWay: false, Position: 0,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -164,5 +197,80 @@ func TestApplyLedgerOneWayIsUplinkOnly(t *testing.T) {
 	}
 	if up != 30 || down != 70 {
 		t.Fatalf("raw ledger up=%d down=%d", up, down)
+	}
+}
+
+func TestApplyLedgerFirstCumulativeAnchors(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	node := createTestNode(t, d, "n")
+	if err := InsertHopMap(d, HopMapEntry{
+		NodeID: node, HopKey: "freshkeyfreshkey", Proto: "tcp", Port: 9,
+		HopID: 1, RuleID: 8, UserID: uid, IsLast: true, Position: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hour, hourTS := LedgerHour(time.Now())
+	first, err := ApplyLedger(d, ApplyLedgerInput{
+		NodeID: node, Hour: hour, HourTS: hourTS, SampleTS: hourTS + 1800, Cum: true,
+		Samples: []LedgerSample{{HopKey: "freshkeyfreshkey", Up: 1_000_000, Down: 2_000_000}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.AcceptedUp != 0 || first.AcceptedDown != 0 {
+		t.Fatalf("anchor billed %+v", first)
+	}
+	u, _ := GetUserByID(d, uid)
+	if u.CycleBilled != 0 || u.TotalBilled != 0 {
+		t.Fatalf("anchor moved counters cycle=%d total=%d", u.CycleBilled, u.TotalBilled)
+	}
+	second, err := ApplyLedger(d, ApplyLedgerInput{
+		NodeID: node, Hour: hour, HourTS: hourTS, SampleTS: hourTS + 1800, Cum: true,
+		Samples: []LedgerSample{{HopKey: "freshkeyfreshkey", Up: 1_000_040, Down: 2_000_010}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.AcceptedUp != 40 || second.AcceptedDown != 10 {
+		t.Fatalf("delta = %+v", second)
+	}
+	u, _ = GetUserByID(d, uid)
+	if u.CycleBilled != 50 || u.TotalBilled != 50 {
+		t.Fatalf("billed cycle=%d total=%d", u.CycleBilled, u.TotalBilled)
+	}
+}
+
+func TestApplyLedgerSampleTimeEntersNewCycle(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	node := createTestNode(t, d, "n")
+	if err := InsertHopMap(d, HopMapEntry{
+		NodeID: node, HopKey: "cycletimecycleti", Proto: "tcp", Port: 9,
+		HopID: 1, RuleID: 9, UserID: uid, IsLast: true, Position: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hour, hourTS := LedgerHour(time.Now())
+	cycleStart := hourTS + 1800
+	if _, err := d.Exec(`UPDATE users SET cycle_start=? WHERE id=?`, cycleStart, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertCounterCursor(d, CounterCursor{NodeID: node, HopKey: "cycletimecycleti", Proto: "tcp", Port: 9}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ApplyLedger(d, ApplyLedgerInput{
+		NodeID: node, Hour: hour, HourTS: hourTS, SampleTS: cycleStart + 10,
+		Samples: []LedgerSample{{HopKey: "cycletimecycleti", Up: 20, Down: 5}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.AcceptedUp != 20 {
+		t.Fatalf("accepted %+v", res)
+	}
+	u, _ := GetUserByID(d, uid)
+	if u.CycleBilled != 25 || u.TotalBilled != 25 {
+		t.Fatalf("cycle=%d total=%d, want the sample after cycle_start", u.CycleBilled, u.TotalBilled)
 	}
 }
