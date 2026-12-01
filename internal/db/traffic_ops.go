@@ -106,13 +106,24 @@ type StoredRawNote struct {
 	Note     string
 }
 
+// UnattributedTotal is one reason's sum from traffic_unattributed.
+// It is listed so a missing hop identity is visible. It is not drift and
+// --fix does not write it.
+type UnattributedTotal struct {
+	Reason   string
+	Up, Down int64
+}
+
 // TrafficVerifyReport is the drift report. UserDrift counts only the three
-// user counters. Lines and exits are listed so an operator can see them, and
-// they are never drift and never written by --fix.
+// user counters. Lines, exits, and unattributed bytes are listed so an
+// operator can see them, and they are never drift and never written by --fix.
 type TrafficVerifyReport struct {
-	Users []UserCounterCheck
-	Lines []StoredRawNote
-	Exits []StoredRawNote
+	Users            []UserCounterCheck
+	Lines            []StoredRawNote
+	Exits            []StoredRawNote
+	UnattributedUp   int64
+	UnattributedDown int64
+	Unattributed     []UnattributedTotal
 }
 
 // UserDrift is how many accounts disagree on cycle_billed or total_billed.
@@ -246,6 +257,9 @@ func VerifyTraffic(d *sql.DB) (TrafficVerifyReport, error) {
 	if rep.Users == nil {
 		rep.Users = []UserCounterCheck{}
 	}
+	if err := loadUnattributed(&rep, d); err != nil {
+		return rep, err
+	}
 
 	lines, err := d.Query(`
 		SELECT un.user_id, u.username, un.node_id, n.name, un.cycle_raw
@@ -363,7 +377,36 @@ func FormatTrafficVerify(rep TrafficVerifyReport) string {
 		fmt.Fprintf(&b, "出口 用户 %d %s %s:%d cycle_raw %d %s\n",
 			n.UserID, n.Username, n.Host, n.Port, n.CycleRaw, n.Note)
 	}
+	fmt.Fprintf(&b, "未归属流量 up=%d down=%d（不计入漂移）\n", rep.UnattributedUp, rep.UnattributedDown)
+	for _, row := range rep.Unattributed {
+		if row.Up == 0 && row.Down == 0 {
+			continue
+		}
+		fmt.Fprintf(&b, "未归属 %s up=%d down=%d\n", row.Reason, row.Up, row.Down)
+	}
+	fmt.Fprintf(&b, "边界小时说明：重置那一小时用重置时的快照扣掉重置前已入账的部分。若一批的采样时间在重置之前、写入在快照之后，重放可能和配额差一截，不一定是账本坏了。\n")
 	return b.String()
+}
+
+func loadUnattributed(rep *TrafficVerifyReport, d *sql.DB) error {
+	rows, err := d.Query(`SELECT reason, COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_unattributed GROUP BY reason ORDER BY reason`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row UnattributedTotal
+		if err := rows.Scan(&row.Reason, &row.Up, &row.Down); err != nil {
+			return err
+		}
+		rep.UnattributedUp += row.Up
+		rep.UnattributedDown += row.Down
+		rep.Unattributed = append(rep.Unattributed, row)
+	}
+	if rep.Unattributed == nil {
+		rep.Unattributed = []UnattributedTotal{}
+	}
+	return rows.Err()
 }
 
 // parseLedgerHour returns the unix start of a panel hour in Asia/Shanghai.

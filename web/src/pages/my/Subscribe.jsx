@@ -331,7 +331,7 @@ export default function MySubscribe() {
               <strong className="font-mono">
                 {fmtTrafficGB(used, quota)}
                 {quota > 0 && <span className="text-ink-mut font-sans font-medium"> · {pct(used, quota)}%</span>}
-                <span className="block text-[12px] text-ink-mut font-sans font-medium mt-1">
+                <span className="block text-[12px] text-ink-mut font-sans font-medium mt-1" title="本期上下行是原始字节。重置落在小时中间时，已扣掉该小时重置前的部分。">
                   {account.unidirectional ? '单向' : '双向'} · 本期 ↑{fmtBytes(account.traffic_up_bytes || 0)} ↓{fmtBytes(account.traffic_down_bytes || 0)}
                   {' · '}累计 ↑{fmtBytes(account.total_traffic_up_bytes || 0)} ↓{fmtBytes(account.total_traffic_down_bytes || 0)}
                 </span>

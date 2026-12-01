@@ -268,7 +268,7 @@ export function RuleTrafficLines({ rule }) {
   const cup = rule?.cycle_up_bytes || 0
   const cdown = rule?.cycle_down_bytes || 0
   return (
-    <div className="font-mono text-[11px] leading-tight text-ink-mut" title="累计是这条规则的上下行。本期从当前流量周期所在小时起算，含重置那一小时的整段记录。">
+    <div className="font-mono text-[11px] leading-tight text-ink-mut" title="累计是这条规则的上下行。本期按整小时，从当前周期所在小时起算，含重置那一小时重置前的流量。账户本期上下行会扣掉这部分，所以规则本期可能更高。">
       <div>累计 ↑{fmtBytes(up)} ↓{fmtBytes(down)}</div>
       <div>本期 ↑{fmtBytes(cup)} ↓{fmtBytes(cdown)}</div>
     </div>

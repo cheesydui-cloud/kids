@@ -188,3 +188,59 @@ func TestFillRuleTrafficCycleDirections(t *testing.T) {
 		t.Fatalf("cycle up=%d down=%d, want the boundary hour 4/5", r.CycleUpBytes, r.CycleDownBytes)
 	}
 }
+
+func TestAttachTrafficDisplaySubtractsBoundaryHour(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	cycleStart := time.Date(2026, 6, 1, 10, 30, 0, 0, panelBusinessLocation).Unix()
+	if _, err := d.Exec(`UPDATE users SET cycle_start=?, cycle_boundary_hour=?, cycle_boundary_up=10, cycle_boundary_down=20 WHERE id=?`, cycleStart, "2026-06-01T10", uid); err != nil {
+		t.Fatal(err)
+	}
+	rows := []struct {
+		hour string
+		up   int
+		down int
+	}{
+		{"2026-06-01T09", 1, 2},
+		{"2026-06-01T10", 14, 25},
+		{"2026-06-01T11", 3, 4},
+		{"1970-01-01T00", 9, 9},
+	}
+	for _, row := range rows {
+		if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES (?,?,1,?,?,0)`, row.hour, uid, row.up, row.down); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, err := GetUserByID(d, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.TrafficUpBytes != 7 || u.TrafficDownBytes != 9 {
+		t.Fatalf("cycle up=%d down=%d, want 7/9 after subtracting the snapshot", u.TrafficUpBytes, u.TrafficDownBytes)
+	}
+	if u.TotalTrafficUpBytes != 18 || u.TotalTrafficDownBytes != 31 {
+		t.Fatalf("lifetime up=%d down=%d, want 18/31", u.TotalTrafficUpBytes, u.TotalTrafficDownBytes)
+	}
+}
+
+func TestAttachTrafficDisplayKeepsOverlappingHourOutWithoutSnapshot(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	cycleStart := time.Date(2026, 6, 1, 10, 30, 0, 0, panelBusinessLocation).Unix()
+	if _, err := d.Exec(`UPDATE users SET cycle_start=?, cycle_boundary_hour='' WHERE id=?`, cycleStart, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2026-06-01T10', ?, 1, 14, 25, 0)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2026-06-01T11', ?, 1, 3, 4, 0)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	u, err := GetUserByID(d, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.TrafficUpBytes != 3 || u.TrafficDownBytes != 4 {
+		t.Fatalf("cycle up=%d down=%d, want only the later hour 3/4", u.TrafficUpBytes, u.TrafficDownBytes)
+	}
+}

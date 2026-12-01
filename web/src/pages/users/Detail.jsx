@@ -269,8 +269,8 @@ export default function UserDetail() {
         <div className="mb-4">
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             {[
-              ['本期上行', cycleUp, '本周期出站，随重置清零'],
-              ['本期下行', cycleDown, '本周期入站，随重置清零'],
+              ['本期上行', cycleUp, '本周期出站。重置落在小时中间时，扣掉该小时重置前已入账的部分'],
+              ['本期下行', cycleDown, '本周期入站。重置落在小时中间时，扣掉该小时重置前已入账的部分'],
               ['累计上行', lifeUp, '升级后的出站累计，管理员重置才清零'],
               ['累计下行', lifeDown, '升级后的入站累计，管理员重置才清零'],
             ].map(([label, bytes, hint]) => (
@@ -280,7 +280,7 @@ export default function UserDetail() {
               </div>
             ))}
           </div>
-          <p className="mt-2 mb-0 text-[11px] text-ink-mut leading-relaxed">上行、下行是原始字节，从本次升级之后开始累计，不含升级前的已用。配额按{user.unidirectional ? '单向（仅出站）' : '双向（出站+入站）'}计算，只认这个用户自己的开关。精确到小时的统计从迁移日开始，更早的只有总额。</p>
+          <p className="mt-2 mb-0 text-[11px] text-ink-mut leading-relaxed">上行、下行是原始字节，从本次升级之后开始累计，不含升级前的已用。重置落在小时中间时，本期扣掉该小时重置前已入账的部分。规则列表里的本期按整小时，可能高于这里的数字。配额按{user.unidirectional ? '单向（仅出站）' : '双向（出站+入站）'}计算，只认这个用户自己的开关。精确到小时的统计从迁移日开始，更早的只有总额。</p>
         </div>
       )}
 

@@ -558,11 +558,38 @@ func RulesAffectedByNode(d *sql.DB, userID, nodeID int64) ([]int64, error) {
 		userID, nodeID, nodeID, nodeID)
 }
 
+// cycleHourBytes is the part of one ledger hour that belongs in the displayed
+// quota window. An hour that ended at or before cycleStart is out. A later
+// hour is in. An hour that overlaps cycleStart is in only when it is the
+// reset snapshot hour; the snapshot is subtracted so bytes already stored at
+// reset stay out. Without that snapshot the whole hour stays out, because
+// the hourly row cannot be split.
+func cycleHourBytes(hour string, hourStart, cycleStart int64, boundaryHour string, boundaryUp, boundaryDown, up, down int64) (int64, int64, bool) {
+	if cycleStart > 0 && hourStart+3600 <= cycleStart {
+		return 0, 0, false
+	}
+	if cycleStart > 0 && hourStart < cycleStart {
+		if boundaryHour == "" || hour != boundaryHour {
+			return 0, 0, false
+		}
+		up -= boundaryUp
+		down -= boundaryDown
+		if up < 0 {
+			up = 0
+		}
+		if down < 0 {
+			down = 0
+		}
+	}
+	return up, down, true
+}
+
 // attachTrafficDisplay fills directional byte fields from real hourly rows.
-// Cycle figures count an hour only when that hour starts at or after
-// cycle_start. The migration day lump (rule_id 0) and the reserved summary
-// hour stay in the billed counters. They are not uplink or downlink: those
-// two columns start with post-upgrade rule rows.
+// When a reset snapshot exists, the overlapping hour contributes only the
+// bytes above that snapshot, matching the quota window. Without a snapshot
+// the overlapping hour stays out. The migration day lump (rule_id 0) and the
+// reserved summary hour stay in the billed counters. They are not uplink or
+// downlink: those two columns start with post-upgrade rule rows.
 func attachTrafficDisplay(d *sql.DB, users []*User) error {
 	if d == nil || len(users) == 0 {
 		return nil
@@ -583,6 +610,29 @@ func attachTrafficDisplay(d *sql.DB, users []*User) error {
 		return nil
 	}
 	ph := strings.Repeat("?,", len(args)-1) + "?"
+	type boundary struct {
+		hour     string
+		up, down int64
+	}
+	bounds := map[int64]boundary{}
+	brows, err := d.Query(`SELECT id, cycle_boundary_hour, cycle_boundary_up, cycle_boundary_down FROM users WHERE id IN (`+ph+`)`, args...)
+	if err != nil {
+		return err
+	}
+	for brows.Next() {
+		var id, up, down int64
+		var hour string
+		if err := brows.Scan(&id, &hour, &up, &down); err != nil {
+			brows.Close()
+			return err
+		}
+		bounds[id] = boundary{hour: hour, up: up, down: down}
+	}
+	if err := brows.Err(); err != nil {
+		brows.Close()
+		return err
+	}
+	brows.Close()
 	qargs := append(append([]any{}, args...), exitBytesSummaryHour)
 	rows, err := d.Query(`SELECT user_id, hour, SUM(up), SUM(down) FROM traffic WHERE user_id IN (`+ph+`) AND rule_id <> 0 AND hour <> ? GROUP BY user_id, hour`, qargs...)
 	if err != nil {
@@ -606,9 +656,13 @@ func attachTrafficDisplay(d *sql.DB, users []*User) error {
 		a.lDown += down
 		ts, ok := parseLedgerHour(hour)
 		u := byID[uid]
-		if ok && u != nil && ts >= u.CycleStart {
-			a.cUp += up
-			a.cDown += down
+		if !ok || u == nil {
+			continue
+		}
+		b := bounds[uid]
+		if cUp, cDown, in := cycleHourBytes(hour, ts, u.CycleStart, b.hour, b.up, b.down, up, down); in {
+			a.cUp += cUp
+			a.cDown += cDown
 		}
 	}
 	if err := rows.Err(); err != nil {

@@ -298,6 +298,41 @@ func TestShadowUsersUseRawTimesRate(t *testing.T) {
 	}
 }
 
+func TestVerifyReportsUnattributedWithoutDrift(t *testing.T) {
+	d := openTestDB(t)
+	if _, err := d.Exec(`INSERT INTO traffic_unattributed(hour, node_id, reason, up, down) VALUES ('2026-06-01T10', 1, 'unknown_key', 12, 0), ('2026-06-01T11', 2, 'no_hop_key', 1, 4)`); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := VerifyTraffic(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.UserDrift() != 0 {
+		t.Fatalf("unattributed counted as drift: %+v", rep.Users)
+	}
+	if rep.UnattributedUp != 13 || rep.UnattributedDown != 4 || len(rep.Unattributed) != 2 {
+		t.Fatalf("unattributed = %d/%d %+v", rep.UnattributedUp, rep.UnattributedDown, rep.Unattributed)
+	}
+	text := FormatTrafficVerify(rep)
+	if !strings.Contains(text, "未归属流量 up=13 down=4") || !strings.Contains(text, "未归属 unknown_key up=12 down=0") || !strings.Contains(text, "边界小时说明") {
+		t.Fatalf("report hid unattributed or the boundary note:\n%s", text)
+	}
+	n, err := FixUserTrafficCounters(d, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("fix rewrote %d users", n)
+	}
+	var up int64
+	if err := d.QueryRow(`SELECT COALESCE(SUM(up),0) FROM traffic_unattributed`).Scan(&up); err != nil {
+		t.Fatal(err)
+	}
+	if up != 13 {
+		t.Fatalf("fix cleared unattributed up to %d", up)
+	}
+}
+
 func TestTrafficLedgerOnlyDefaultsOff(t *testing.T) {
 	d := openTestDB(t)
 	if TrafficLedgerOnly(d) {

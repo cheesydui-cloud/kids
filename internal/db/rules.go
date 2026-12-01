@@ -338,10 +338,13 @@ func ListAllRules(d *sql.DB) ([]*Rule, error) {
 	return listRulesWhere(d, "")
 }
 
-// FillRuleTraffic sets each rule's TotalBytes and BilledBytes from its entry
-// hop (position=0). A composite chain carries the same bytes through every hop
-// but is billed once at the entrance, so the entry hop's counter is the rule's
-// traffic; summing all hops would multiply it by the hop count.
+// FillRuleTraffic sets each rule's byte fields from its ledger rows. The
+// ledger stores the last hop once, so the sum is the rule's traffic.
+// Lifetime up and down skip the reserved summary hour. Cycle up and down
+// start at the hour that contains cycle_start and include that whole hour,
+// including bytes stored before the reset. The account display subtracts
+// the reset snapshot; this per-rule figure cannot, because the snapshot is
+// not split by rule.
 func FillRuleTraffic(d DBTX, rules []*Rule) error {
 	if len(rules) == 0 {
 		return nil

@@ -393,7 +393,7 @@ function directionLine(user) {
   const lifeDown = user.total_traffic_down_bytes || 0
   return {
     text: `${directionText(user)} · 本期 ↑${fmtBytes(up)} ↓${fmtBytes(down)}`,
-    title: `累计上行 ${fmtBytes(lifeUp)}，累计下行 ${fmtBytes(lifeDown)}。从本次升级后开始记录，不含升级前已用。`,
+    title: `累计上行 ${fmtBytes(lifeUp)}，累计下行 ${fmtBytes(lifeDown)}。从本次升级后开始记录，不含升级前已用。重置落在小时中间时，已扣掉该小时重置前的部分。`,
   }
 }
 
