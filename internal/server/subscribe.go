@@ -621,6 +621,7 @@ func (s *Server) apiMySubscribe(w http.ResponseWriter, r *http.Request) {
 			"max_forwards":             u.MaxForwards,
 			"traffic_quota_bytes":      u.TrafficQuotaBytes,
 			"traffic_used_bytes":       u.TrafficUsedBytes,
+			"cycle_billed":             u.CycleBilled,
 			"total_traffic_used_bytes": u.TotalTrafficUsedBytes,
 			"unidirectional":           u.Unidirectional,
 			"traffic_up_bytes":         u.TrafficUpBytes,

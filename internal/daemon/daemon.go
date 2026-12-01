@@ -553,6 +553,7 @@ func (d *Daemon) newPanelDialer() *Dialer {
 		OnMigrated:      d.clearTuiSegment,
 		CountersFn:      d.counterSamples,
 		CountersReadd:   d.reAddCounters,
+		SnapshotFn:      d.snapshotCounters,
 		OnConfigUpdate: func(poolSize int, lease time.Duration) {
 			if lease > 0 {
 				d.panelLease = lease

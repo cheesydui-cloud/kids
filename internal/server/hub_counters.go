@@ -147,12 +147,19 @@ func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
 			deltas = append(deltas, s)
 		}
 	}
+	ledgerOnly := db.TrafficLedgerOnly(h.DB)
 	if len(cums) > 0 {
 		h.applyCumulative(nodeID, cums)
 	}
 	if len(deltas) > 0 {
 		h.dualWriteLegacy(nodeID, deltas)
-		h.applyAccounted(nodeID, deltas)
+		// The ledger write above already ran. Legacy columns stay in step
+		// only while the switch is off. Speed and quota still run either way.
+		if ledgerOnly {
+			h.accountSamples(nodeID, deltas, false)
+		} else {
+			h.applyAccounted(nodeID, deltas)
+		}
 	}
 }
 
@@ -179,6 +186,7 @@ func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) {
 	if res.LegacyFallback > 0 {
 		log.Printf("hub: node %d legacy port fallback on %d sample(s)", nodeID, res.LegacyFallback)
 	}
+	h.logShadow(nodeID, samples, res.LegacyFallback)
 }
 
 func counterSlotKey(s wsproto.CounterSample) string {
@@ -284,15 +292,68 @@ func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
 	if res.UnattributedUp > 0 || res.UnattributedDown > 0 {
 		log.Printf("hub: node %d unattributed up=%d down=%d", nodeID, res.UnattributedUp, res.UnattributedDown)
 	}
+	// Peeked deltas keep the old columns comparable. When the ledger is the
+	// only writer, those columns are left alone, but the same deltas still
+	// feed the speed cache and quota checks.
 	if len(legacy) > 0 {
-		h.applyAccounted(nodeID, legacy)
+		if db.TrafficLedgerOnly(h.DB) {
+			h.accountSamples(nodeID, legacy, false)
+		} else {
+			h.applyAccounted(nodeID, legacy)
+		}
 	}
+	h.logShadow(nodeID, samples, 0)
 }
 
-// applyAccounted bills a batch. A failed structural lookup still commits the
-// node's raw/daily/hourly totals and skips hop and user billing, so a blip
-// cannot advance rule_hops while leaving the user ledger behind.
+func hopKeysOf(samples []accountedSample) []string {
+	seen := map[string]bool{}
+	var keys []string
+	for _, s := range samples {
+		if s.hopKey == "" || seen[s.hopKey] {
+			continue
+		}
+		seen[s.hopKey] = true
+		keys = append(keys, s.hopKey)
+	}
+	return keys
+}
+
+// logShadow prints the old column figure beside cycle_billed for users this
+// batch could name by hop key. The two are not required to match: node
+// one-way billing and rounding still differ. legacy_fallback is its own
+// line so it is not treated as part of that gap. A batch with no hop key
+// does not invent a comparison.
+func (h *Hub) logShadow(nodeID int64, samples []accountedSample, legacyFallback int) {
+	keys := hopKeysOf(samples)
+	if len(keys) == 0 && legacyFallback == 0 {
+		return
+	}
+	if len(keys) > 0 {
+		rows, err := db.ShadowUsersForHops(h.DB, nodeID, keys)
+		if err != nil {
+			log.Printf("hub: node %d shadow: %v", nodeID, err)
+		} else {
+			for _, row := range rows {
+				log.Printf("hub: node %d shadow user %d legacy=%d cycle_billed=%d", nodeID, row.UserID, row.Legacy, row.CycleBilled)
+			}
+		}
+	}
+	log.Printf("hub: node %d shadow legacy_fallback=%d", nodeID, legacyFallback)
+}
+
+// applyAccounted bills a batch and writes the legacy columns.
 func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
+	h.accountSamples(nodeID, samples, true)
+}
+
+// accountSamples bills a batch. writeLegacy controls the old columns
+// (traffic_used_bytes, rule_hops totals, exit_bytes, node raw, daily and
+// hourly raw, landing used_bytes). The speed cache and quota callback run
+// either way, so turning those columns off does not stop enforcement.
+// A failed structural lookup still commits raw totals when legacy writes
+// are on, and skips hop and user billing, so a blip cannot advance
+// rule_hops while leaving the user ledger behind.
+func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegacy bool) {
 	var rawAdd int64
 	for _, s := range samples {
 		rawAdd += s.sumUp + s.sumDown
@@ -301,7 +362,9 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 	snap, err := h.loadCounterSnap(nodeID)
 	if err != nil {
 		log.Printf("hub: node %d counters lookup failed, recording raw traffic only: %v", nodeID, err)
-		h.flushRawTraffic(nodeID, rawAdd)
+		if writeLegacy {
+			h.flushRawTraffic(nodeID, rawAdd)
+		}
 		h.recordSpeed(nodeID, samples, nil, nil)
 		return
 	}
@@ -469,7 +532,7 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 		ledgers = append(ledgers, db.LandingExitTrafficUpdate{UserID: k.UserID, Host: k.Host, Port: k.Port, Delta: delta})
 	}
 
-	if len(hops) > 0 || len(grants) > 0 || len(users) > 0 || len(exits) > 0 || len(ledgers) > 0 || rawAdd > 0 {
+	if writeLegacy && (len(hops) > 0 || len(grants) > 0 || len(users) > 0 || len(exits) > 0 || len(ledgers) > 0 || rawAdd > 0) {
 		if tx, err := h.DB.Begin(); err != nil {
 			log.Printf("hub: node %d counters tx begin: %v", nodeID, err)
 		} else {

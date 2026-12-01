@@ -413,7 +413,7 @@ func (h *Hub) readerLoop(parent context.Context, ac *agentConn) {
 			}
 			ackP, _ := json.Marshal(ack)
 			ac.enqueueWrite(wsproto.Envelope{Type: wsproto.TypeRuleCmdAck, ID: env.ID, Payload: ackP})
-		case wsproto.TypeApplyAck, wsproto.TypeHelloAck, wsproto.TypeUpgradeAck, wsproto.TypeProbeAck, wsproto.TypeLogs:
+		case wsproto.TypeApplyAck, wsproto.TypeHelloAck, wsproto.TypeUpgradeAck, wsproto.TypeProbeAck, wsproto.TypeLogs, wsproto.TypeCounterSnapshotAck:
 			ac.dispatchAck(env)
 		default:
 			log.Printf("hub: node %d unknown frame type %q", ac.nodeID, env.Type)
@@ -550,6 +550,47 @@ func (h *Hub) SendProbeMode(nodeID int64, target, mode string) (wsproto.ProbeAck
 		return wsproto.ProbeAck{}, errors.New("probe timeout")
 	case <-ac.closed:
 		return wsproto.ProbeAck{}, errors.New("connection closed")
+	}
+}
+
+// PullCounterSnapshot asks the connected agent for kernel totals and hop
+// keys. It does not change counter_cursor. The request is its own frame,
+// not a probe and not a log pull.
+func (h *Hub) PullCounterSnapshot(nodeID int64) (wsproto.CounterSnapshot, error) {
+	h.mu.RLock()
+	ac, ok := h.conns[nodeID]
+	h.mu.RUnlock()
+	if !ok {
+		return wsproto.CounterSnapshot{}, fmt.Errorf("节点未连接")
+	}
+	id := ac.nextID()
+	ch := make(chan json.RawMessage, 1)
+	ac.pendMu.Lock()
+	ac.pending[id] = ch
+	ac.pendMu.Unlock()
+	defer func() {
+		ac.pendMu.Lock()
+		delete(ac.pending, id)
+		ac.pendMu.Unlock()
+	}()
+	ac.enqueueWrite(wsproto.Envelope{Type: wsproto.TypeCounterSnapshot, ID: id})
+	select {
+	case raw := <-ch:
+		var snap wsproto.CounterSnapshot
+		if err := json.Unmarshal(raw, &snap); err != nil {
+			return wsproto.CounterSnapshot{}, fmt.Errorf("malformed counter snapshot: %w", err)
+		}
+		if snap.Error != "" {
+			return wsproto.CounterSnapshot{}, errors.New(snap.Error)
+		}
+		if snap.Samples == nil {
+			snap.Samples = []wsproto.CounterSample{}
+		}
+		return snap, nil
+	case <-time.After(10 * time.Second):
+		return wsproto.CounterSnapshot{}, errors.New("拉取计数器超时")
+	case <-ac.closed:
+		return wsproto.CounterSnapshot{}, errors.New("节点未连接")
 	}
 }
 

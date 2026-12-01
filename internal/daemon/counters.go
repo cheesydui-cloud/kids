@@ -103,6 +103,44 @@ func (d *Daemon) sampleDeltas() ([]wsproto.CounterSample, error) {
 	return out, nil
 }
 
+// snapshotCounters reads kernel totals and the applied hop keys without
+// moving lastCounters. A billing sample is the only thing that advances
+// that cursor; a reconcile pull must be able to repeat.
+func (d *Daemon) snapshotCounters() (wsproto.CounterSnapshot, error) {
+	cur, err := d.dp.Counters()
+	if err != nil {
+		return wsproto.CounterSnapshot{Error: err.Error()}, err
+	}
+	d.countersMu.Lock()
+	defer d.countersMu.Unlock()
+	keys := map[string]string{}
+	for k, v := range d.hopKeys {
+		keys[k] = v
+	}
+	samples := make([]wsproto.CounterSample, 0, len(cur))
+	for _, c := range cur {
+		up, down := c.BytesUp, c.BytesDown
+		key := c.Proto + "/" + strconv.Itoa(c.ListenPort)
+		hopKey := keys[key]
+		// An empty hop key is not an identity. Leaving it out keeps a
+		// reconcile from treating an untagged counter as its own hop.
+		if hopKey == "" {
+			continue
+		}
+		samples = append(samples, wsproto.CounterSample{
+			ListenPort: c.ListenPort,
+			Proto:      c.Proto,
+			HopKey:     hopKey,
+			CumUp:      &up,
+			CumDown:    &down,
+		})
+	}
+	if keys == nil {
+		keys = map[string]string{}
+	}
+	return wsproto.CounterSnapshot{Samples: samples, HopKeys: keys}, nil
+}
+
 // hopKeyFor returns the applied identity for a "proto/port" key. The caller
 // holds countersMu. A missing entry is empty on purpose: the panel must not
 // guess an identity from the port.

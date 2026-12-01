@@ -127,6 +127,11 @@ type DialerConfig struct {
 	// silently lost (which would systematically undercount quota/billing).
 	CountersReadd func([]wsproto.CounterSample)
 
+	// SnapshotFn reads kernel totals and hop keys without moving the billing
+	// cursor. nil answers the pull with an error so a missing reader is not
+	// reported as an empty counters table.
+	SnapshotFn func() (wsproto.CounterSnapshot, error)
+
 	// OnConfigUpdate is called when the panel pushes pool_size and/or
 	// panel lease, either via HelloAck on connect or via a config_update
 	// frame at runtime. lease==0 means leave the current lease alone.
@@ -736,6 +741,30 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 					select {
 					case d.cmdCh <- wsproto.Envelope{Type: wsproto.TypeProbeAck, ID: id, Payload: raw}:
 					default:
+					}
+				})
+			case wsproto.TypeCounterSnapshot:
+				id := env.ID
+				safeGo(func() {
+					var snap wsproto.CounterSnapshot
+					var err error
+					if d.cfg.SnapshotFn == nil {
+						snap.Error = "snapshot unavailable"
+					} else {
+						snap, err = d.cfg.SnapshotFn()
+						if err != nil && snap.Error == "" {
+							snap.Error = err.Error()
+						}
+					}
+					raw, merr := json.Marshal(snap)
+					if merr != nil {
+						log.Printf("dialer: marshal %s: %v", wsproto.TypeCounterSnapshotAck, merr)
+						return
+					}
+					select {
+					case d.cmdCh <- wsproto.Envelope{Type: wsproto.TypeCounterSnapshotAck, ID: id, Payload: raw}:
+					default:
+						log.Printf("dialer: counter snapshot reply dropped")
 					}
 				})
 			case wsproto.TypePullLogs:

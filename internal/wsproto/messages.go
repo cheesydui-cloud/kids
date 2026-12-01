@@ -14,27 +14,29 @@ import (
 // Type constants. Strings (not iota) so the wire is self-describing
 // when debugging with `wscat`/`websocat`.
 const (
-	TypeHello        = "hello"
-	TypeHelloAck     = "hello_ack"
-	TypeApplyRuleset = "apply_ruleset"
-	TypeApplyAck     = "apply_ack"
-	TypeCounters     = "counters"
-	TypeRuleHopEdit  = "rule_hop_edit"
-	TypeRuleDelete   = "rule_delete"
-	TypeRuleCmdAck   = "rule_cmd_ack"
-	TypeRuleCreate   = "rule_create"
-	TypeRuleUpdate   = "rule_update"
-	TypeMigrateRules = "migrate_rules"
-	TypeUpgrade      = "upgrade"
-	TypeUpgradeAck   = "upgrade_ack"
-	TypeProbe        = "probe"
-	TypeProbeAck     = "probe_ack"
-	TypePullLogs     = "pull_logs"
-	TypeLogs         = "logs"
-	TypePing         = "ping"
-	TypePong         = "pong"
-	TypeError        = "error"
-	TypeConfigUpdate = "config_update"
+	TypeHello              = "hello"
+	TypeHelloAck           = "hello_ack"
+	TypeApplyRuleset       = "apply_ruleset"
+	TypeApplyAck           = "apply_ack"
+	TypeCounters           = "counters"
+	TypeRuleHopEdit        = "rule_hop_edit"
+	TypeRuleDelete         = "rule_delete"
+	TypeRuleCmdAck         = "rule_cmd_ack"
+	TypeRuleCreate         = "rule_create"
+	TypeRuleUpdate         = "rule_update"
+	TypeMigrateRules       = "migrate_rules"
+	TypeUpgrade            = "upgrade"
+	TypeUpgradeAck         = "upgrade_ack"
+	TypeProbe              = "probe"
+	TypeProbeAck           = "probe_ack"
+	TypePullLogs           = "pull_logs"
+	TypeLogs               = "logs"
+	TypeCounterSnapshot    = "counter_snapshot"
+	TypeCounterSnapshotAck = "counter_snapshot_ack"
+	TypePing               = "ping"
+	TypePong               = "pong"
+	TypeError              = "error"
+	TypeConfigUpdate       = "config_update"
 )
 
 // Envelope wraps every frame. ID is required for req/resp pairs
@@ -182,6 +184,16 @@ func (s CounterSample) Cumulative() bool {
 
 type Counters struct {
 	Samples []CounterSample `json:"samples"`
+}
+
+// CounterSnapshot is a read-only picture of kernel totals and the agent's
+// hop identity map. It does not advance the agent's sample cursor. Error is
+// set when the dataplane could not be read; Samples is then empty and must
+// not be treated as a zeroed kernel.
+type CounterSnapshot struct {
+	Samples []CounterSample   `json:"samples"`
+	HopKeys map[string]string `json:"hop_keys,omitempty"`
+	Error   string            `json:"error,omitempty"`
 }
 
 // RuleHopEdit carries a node's edit to its single hop in a relay rule.

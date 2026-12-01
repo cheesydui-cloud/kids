@@ -2117,6 +2117,7 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		"panel_url": panelURL, "panel_name": panelName,
 		"logo_url":          logoURLFor(logoName),
 		"show_rate_to_user": showRate == "1", "pool_size": poolSize,
+		"traffic_ledger_only":       db.TrafficLedgerOnly(s.DB),
 		"panel_lease_hours":         panelLeaseHoursFromDB(s.DB),
 		"monitor_url":               s.monitorURL(),
 		"panel_skin":                s.panelSkin(),
@@ -2136,13 +2137,14 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	var body struct {
-		PanelURL        string  `json:"panel_url"`
-		PanelName       *string `json:"panel_name"`
-		ShowRateToUser  *bool   `json:"show_rate_to_user"`
-		PoolSize        *int    `json:"pool_size"`
-		PanelLeaseHours *int    `json:"panel_lease_hours"`
-		MonitorURL      *string `json:"monitor_url"`
-		PanelSkin       *string `json:"panel_skin"`
+		PanelURL          string  `json:"panel_url"`
+		PanelName         *string `json:"panel_name"`
+		ShowRateToUser    *bool   `json:"show_rate_to_user"`
+		TrafficLedgerOnly *bool   `json:"traffic_ledger_only"`
+		PoolSize          *int    `json:"pool_size"`
+		PanelLeaseHours   *int    `json:"panel_lease_hours"`
+		MonitorURL        *string `json:"monitor_url"`
+		PanelSkin         *string `json:"panel_skin"`
 		// Cloudflare: empty token string means "leave unchanged"; explicit clear via cf_clear_token.
 		CFAPIToken          *string `json:"cf_api_token"`
 		CFClearToken        bool    `json:"cf_clear_token"`
@@ -2186,6 +2188,17 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+	}
+	if body.TrafficLedgerOnly != nil {
+		val := ""
+		if *body.TrafficLedgerOnly {
+			val = "1"
+		}
+		if err := db.SetSetting(s.DB, "traffic_ledger_only", val); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		db.WriteAudit(s.DB, u.ID, "settings.traffic_ledger_only", val, "")
 	}
 	if body.PoolSize != nil {
 		ps := *body.PoolSize

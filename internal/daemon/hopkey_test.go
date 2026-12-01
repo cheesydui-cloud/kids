@@ -9,6 +9,36 @@ import (
 	"nft/internal/nft"
 )
 
+func TestSnapshotCountersDoesNotAdvanceCursor(t *testing.T) {
+	fake := &fakeDataplane{}
+	d := newTestDaemon(t)
+	d.dp = fake
+	d.installHopKeys(map[string]string{"tcp/1": "abcabcabcabcabca"})
+	d.lastCounters = map[string][2]int64{"tcp/1": {3, 1}}
+	fake.counters = []forward.Counter{{Proto: "tcp", ListenPort: 1, BytesUp: 10, BytesDown: 4}}
+
+	snap, err := d.snapshotCounters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.lastCounters["tcp/1"] != [2]int64{3, 1} {
+		t.Fatalf("snapshot moved the cursor to %v", d.lastCounters["tcp/1"])
+	}
+	if len(snap.Samples) != 1 || snap.Samples[0].HopKey != "abcabcabcabcabca" || snap.Samples[0].CumUp == nil || *snap.Samples[0].CumUp != 10 || *snap.Samples[0].CumDown != 4 {
+		t.Fatalf("snapshot = %+v", snap.Samples)
+	}
+	if snap.Samples[0].BytesUp != 0 || snap.Samples[0].BytesDown != 0 {
+		t.Fatalf("snapshot carried a delta: %+v", snap.Samples[0])
+	}
+	again, err := d.snapshotCounters()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.lastCounters["tcp/1"] != [2]int64{3, 1} || again.Samples[0].CumUp == nil || *again.Samples[0].CumUp != 10 {
+		t.Fatalf("second snapshot cursor=%v sample=%+v", d.lastCounters["tcp/1"], again.Samples)
+	}
+}
+
 func TestPreFlushSampleKeepsOldHopKey(t *testing.T) {
 	fake := &fakeDataplane{}
 	d := newTestDaemon(t)

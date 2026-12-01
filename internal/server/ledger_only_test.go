@@ -1,0 +1,87 @@
+package server
+
+import (
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"nft/internal/db"
+	"nft/internal/wsproto"
+)
+
+// With the ledger switch on, a sample still moves cycle_billed and still
+// notifies quota enforcement. The old raw columns stay where they were.
+func TestLedgerOnlySkipsLegacyColumns(t *testing.T) {
+	d := openDB(t)
+	if err := db.SetSetting(d, "traffic_ledger_only", "true"); err != nil {
+		t.Fatal(err)
+	}
+	uid, _ := loginAsUser(t, d, 10)
+	n, _ := db.CreateNode(d, "e", "", "")
+	_ = db.UpdateNodeRelayHost(d, n.ID, "1.1.1.1")
+	_ = db.GrantNode(d, uid, n.ID, 5, 0)
+	ruleID := createTestRuleDirectNode(t, d, uid, n.ID)
+	port := getHopPort(t, d, ruleID, n.ID)
+	var hopKey string
+	if err := d.QueryRow(`SELECT hop_key FROM rule_hops WHERE rule_id=?`, ruleID).Scan(&hopKey); err != nil {
+		t.Fatal(err)
+	}
+	if hopKey == "" {
+		t.Fatal("rule hop has no hop_key")
+	}
+
+	var notified atomic.Int32
+	hub := NewHub(d)
+	hub.OnTrafficUpdate = func(userID, nodeID int64) {
+		if userID == uid {
+			notified.Add(1)
+		}
+	}
+	up, down := int64(100), int64(50)
+	hub.applyCounters(n.ID, []wsproto.CounterSample{{
+		Proto: "tcp", ListenPort: port, HopKey: hopKey, CumUp: &up, CumDown: &down,
+	}})
+
+	u, err := db.GetUserByID(d, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.TrafficUsedBytes != 0 || u.TrafficUpBytes != 0 || u.TrafficDownBytes != 0 {
+		t.Fatalf("legacy user columns moved: used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
+	}
+	if u.CycleBilled != 150 || u.TotalBilled != 150 {
+		t.Fatalf("cycle_billed=%d total_billed=%d, want 150", u.CycleBilled, u.TotalBilled)
+	}
+	raw, err := db.NodeRawTraffic(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[n.ID] != 0 {
+		t.Fatalf("node raw = %d", raw[n.ID])
+	}
+	var exitBytes int64
+	if err := d.QueryRow(`SELECT exit_bytes FROM rules WHERE id=?`, ruleID).Scan(&exitBytes); err != nil {
+		t.Fatal(err)
+	}
+	if exitBytes != 0 {
+		t.Fatalf("exit_bytes = %d", exitBytes)
+	}
+	deadline := time.Now().Add(time.Second)
+	for notified.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if notified.Load() == 0 {
+		t.Fatal("quota callback did not run")
+	}
+
+	hub.applyCounters(n.ID, []wsproto.CounterSample{{
+		Proto: "tcp", ListenPort: port, HopKey: hopKey, CumUp: &up, CumDown: &down,
+	}})
+	u, err = db.GetUserByID(d, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u.CycleBilled != 150 || u.TrafficUsedBytes != 0 {
+		t.Fatalf("replay cycle=%d used=%d", u.CycleBilled, u.TrafficUsedBytes)
+	}
+}
