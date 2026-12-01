@@ -12,13 +12,12 @@ func TestUnidirectionalMigrationReportPrintsOnly(t *testing.T) {
 	c := createTestUser(t, d)
 	uniNode := createTestNode(t, d, "uni")
 	twoNode := createTestNode(t, d, "two")
-	if err := UpdateNodeUnidirectional(d, uniNode, true); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := d.Exec(`UPDATE users SET unidirectional=1 WHERE id=?`, b); err != nil {
 		t.Fatal(err)
 	}
-	insertOwnedHop := func(uid, nid int64, port int) {
+	// The node column is gone. A frozen hop_map.one_way is what the report lists,
+	// and only when the account itself is still two-way.
+	insertOwnedHop := func(uid, nid int64, port int, oneWay bool) {
 		t.Helper()
 		res, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, created_at) VALUES (?,?, 'r', 'tcp', '1.1.1.1', 443, 0)`, nid, uid)
 		if err != nil {
@@ -28,15 +27,15 @@ func TestUnidirectionalMigrationReportPrintsOnly(t *testing.T) {
 		if _, err := d.Exec(`INSERT INTO rule_hops(rule_id, position, node_id, proto, listen_port, target_host, target_port) VALUES (?,0,?,?,?,'1.1.1.1',443)`, rid, nid, "tcp", port); err != nil {
 			t.Fatal(err)
 		}
+		if err := InsertHopMap(d, HopMapEntry{NodeID: nid, HopKey: "hk-" + string(rune('a'+port%26)) + string(rune('0'+port%10)), Proto: "tcp", Port: port, UserID: uid, OneWay: oneWay}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	insertOwnedHop(a, uniNode, 12001)
-	insertOwnedHop(b, uniNode, 12002)
-	insertOwnedHop(c, twoNode, 12003)
+	insertOwnedHop(a, uniNode, 12001, true)
+	insertOwnedHop(b, uniNode, 12002, true)
+	insertOwnedHop(c, twoNode, 12003, false)
 
-	var uniBefore, userBefore int
-	if err := d.QueryRow(`SELECT unidirectional FROM nodes WHERE id=?`, uniNode).Scan(&uniBefore); err != nil {
-		t.Fatal(err)
-	}
+	var userBefore int
 	if err := d.QueryRow(`SELECT unidirectional FROM users WHERE id=?`, a).Scan(&userBefore); err != nil {
 		t.Fatal(err)
 	}
@@ -53,15 +52,12 @@ func TestUnidirectionalMigrationReportPrintsOnly(t *testing.T) {
 		t.Fatalf("empty report = %q", text)
 	}
 
-	var uniAfter, userAfter int
-	if err := d.QueryRow(`SELECT unidirectional FROM nodes WHERE id=?`, uniNode).Scan(&uniAfter); err != nil {
-		t.Fatal(err)
-	}
+	var userAfter int
 	if err := d.QueryRow(`SELECT unidirectional FROM users WHERE id=?`, a).Scan(&userAfter); err != nil {
 		t.Fatal(err)
 	}
-	if uniAfter != uniBefore || userAfter != userBefore {
-		t.Fatalf("report wrote columns node %d→%d user %d→%d", uniBefore, uniAfter, userBefore, userAfter)
+	if userAfter != userBefore {
+		t.Fatalf("report wrote user unidirectional %d→%d", userBefore, userAfter)
 	}
 }
 
@@ -249,7 +245,7 @@ func TestShadowUsersUseRawTimesRate(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
 	nid := createTestNode(t, d, "n")
-	if _, err := d.Exec(`UPDATE users SET traffic_used_bytes=100, billing_rate=2, cycle_billed=150 WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET cycle_billed=150 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 	if err := InsertHopMap(d, HopMapEntry{NodeID: nid, HopKey: "hk", Proto: "tcp", Port: 1, UserID: uid, IsLast: true}); err != nil {
@@ -259,7 +255,8 @@ func TestShadowUsersUseRawTimesRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0].Legacy != 200 || got[0].CycleBilled != 150 {
+	// The old raw×rate figure is gone. Both sides are the materialized counter.
+	if len(got) != 1 || got[0].Legacy != 150 || got[0].CycleBilled != 150 {
 		t.Fatalf("shadow = %+v", got)
 	}
 	empty, err := ShadowUsersForHops(d, nid, nil)
@@ -294,34 +291,24 @@ func TestTrafficLedgerOnlyDefaultsOff(t *testing.T) {
 func TestBackfillExitBytesSummaryIsIdempotent(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
-	other := createTestUser(t, d)
-	nid := createTestNode(t, d, "n")
 	if _, err := d.Exec(`UPDATE users SET total_billed=7 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, exit_bytes, created_at) VALUES (?,?, 'a', 'tcp', '1.1.1.1', 443, 100, 0)`, nid, uid); err != nil {
+	// A fresh database already folded exit history in the migration, so the
+	// column is gone and a later call must not invent a second lump.
+	var exitCol int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rules') WHERE name='exit_bytes'`).Scan(&exitCol); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, exit_bytes, created_at) VALUES (?,?, 'b', 'tcp', '1.1.1.1', 80, 40, 0)`, nid, uid); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, exit_bytes, created_at) VALUES (?,?, 'c', 'tcp', '1.1.1.1', 80, 0, 0)`, nid, other); err != nil {
-		t.Fatal(err)
+	if exitCol != 0 {
+		t.Fatal("exit_bytes column is still present")
 	}
 	n, err := BackfillExitBytesSummary(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Fatalf("inserted %d", n)
-	}
-	var up, down, billed int64
-	var ruleID int64
-	if err := d.QueryRow(`SELECT rule_id, up, down, billed FROM traffic WHERE user_id=? AND hour=?`, uid, exitBytesSummaryHour).Scan(&ruleID, &up, &down, &billed); err != nil {
-		t.Fatal(err)
-	}
-	if ruleID != 0 || up != 140 || down != 0 || billed != 140 {
-		t.Fatalf("summary row rule=%d up=%d down=%d billed=%d", ruleID, up, down, billed)
+	if n != 0 {
+		t.Fatalf("inserted %d after the column was gone", n)
 	}
 	var total int64
 	if err := d.QueryRow(`SELECT total_billed FROM users WHERE id=?`, uid).Scan(&total); err != nil {
@@ -330,25 +317,11 @@ func TestBackfillExitBytesSummaryIsIdempotent(t *testing.T) {
 	if total != 7 {
 		t.Fatalf("backfill moved total_billed to %d", total)
 	}
-	var otherRows int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE user_id=?`, other).Scan(&otherRows); err != nil {
+	var rows int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE user_id=?`, uid).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if otherRows != 0 {
-		t.Fatalf("zero exit_bytes user got a row")
-	}
-	again, err := BackfillExitBytesSummary(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again != 0 {
-		t.Fatalf("second insert = %d", again)
-	}
-	var exitCol int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rules') WHERE name='exit_bytes'`).Scan(&exitCol); err != nil {
-		t.Fatal(err)
-	}
-	if exitCol != 1 {
-		t.Fatal("exit_bytes column was dropped")
+	if rows != 0 {
+		t.Fatalf("backfill invented %d traffic rows", rows)
 	}
 }

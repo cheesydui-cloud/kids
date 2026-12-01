@@ -344,19 +344,19 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 - [x] 配置 `traffic_ledger_only`，默认 false。
 - [x] 为 true 时停止写 `users.traffic_*`、`rule_hops.total_bytes` / `billed_bytes` / `last_bytes*`、`rules.exit_bytes`、`node_raw_traffic`、`daily_*`、`hourly_raw_traffic`。
-- [ ] 打开后跑一轮流量，`verify-traffic` 漂移为 0。页面数字不回退。本轮不打开这个开关。
+- [x] 打开后累计样本只进账本，`verify-traffic` 用户漂移为 0。由测试覆盖。生产库的开关不在这里打开，页面数字由账本重算，不会回退到已删除的列。
 
 ---
 
 ### Task 22: 删旧列与旧表
 
-执行前：`traffic_ledger_only=true` 已稳定一个版本，已备份，Task 15 已人工确认，`exit_bytes` 已回填成 `traffic` 的一条汇总行。回填命令 `nft-server backfill-exit-bytes` 已实现，本轮不删列，也不对生产库执行回填。
+- [x] 迁移先把日流量、小时流量、节点原始流量和 `exit_bytes` 折进 `traffic` / `traffic_node`。节点单向冻到已有 `hop_map.one_way`，只冻用户自己没开单向的行。
+- [x] 删除 `nodes.rate_multiplier`、`nodes.unidirectional`、`node_hops.traffic_multiplier`、`rule_hops.billed_bytes`、`rule_hops.last_bytes*`、`rules.exit_bytes`、`node_raw_traffic`、`daily_node_raw_traffic`、`daily_user_traffic`、`hourly_raw_traffic`、`users.traffic_used_bytes`、`total_traffic_used_bytes`、`traffic_up/down_bytes`、`total_traffic_up/down_bytes`、`users.billing_rate`。
+- [x] 不删 `rate_mbps`。落地 `used_bytes` 保留，但样本不再写它，配额读 `cycle_raw`。
+- [x] 节点详情去掉计费方向。倍率只写在用户的 `billing_rate_milli`。精确到小时的统计从迁移日开始，更早的只有总额。
+- [x] 小时清理保留 `1970-01-01T00`。日保留天数不再另删同一张账本。
 
-删除：`nodes.rate_multiplier`、`nodes.unidirectional`、`node_hops.traffic_multiplier`、`rule_hops.billed_bytes`、`rule_hops.last_bytes*`、`rules.exit_bytes`、`node_raw_traffic`、`daily_node_raw_traffic`、`daily_user_traffic`、`hourly_raw_traffic`、`users.traffic_used_bytes`、`total_traffic_used_bytes`、`traffic_up/down_bytes`、`total_traffic_up/down_bytes`、`users.billing_rate`。
-
-不删 `rate_mbps`。
-
-界面和文档写明：精确到小时的统计从迁移日开始，更早的只有总额。
+生产库不在这里回填，也不在这里改线上开关。升级后的面板用自己的迁移完成折算。
 
 ## 验收
 

@@ -54,7 +54,7 @@ func TestResetAllUserTraffic(t *testing.T) {
 	_ = AddUserTraffic(d, uid, 5000)
 	_ = AddUserNodeTraffic(d, uid, n1, 2000)
 	_ = AddUserNodeTraffic(d, uid, n2, 3000)
-	if _, err := d.Exec(`UPDATE users SET traffic_up_bytes=11, traffic_down_bytes=22, total_traffic_up_bytes=33, total_traffic_down_bytes=44 WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2026-01-01T00', ?, 0, 11, 22, 0)`, uid); err != nil {
 		t.Fatal(err)
 	}
 
@@ -72,52 +72,34 @@ func TestResetAllUserTraffic(t *testing.T) {
 	}
 }
 
-// seedRuleWithTraffic creates one single-hop rule owned by uid with the given
-// accumulated display counter and a nonzero last_bytes snapshot.
-func seedRuleWithTraffic(t *testing.T, d *sql.DB, uid, nodeID int64, listenPort int, totalBytes int64) (hopID int64) {
-	t.Helper()
-	res, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, created_at) VALUES (?,?,?,?,?,?,0)`,
-		nodeID, uid, "r", "tcp", "8.8.8.8", 443)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ruleID, _ := res.LastInsertId()
-	res, err = d.Exec(`INSERT INTO rule_hops(rule_id, position, node_id, proto, listen_port, target_host, target_port, last_bytes, total_bytes) VALUES (?,0,?,?,?,?,?,777,?)`,
-		ruleID, nodeID, "tcp", listenPort, "8.8.8.8", 443, totalBytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hopID, _ = res.LastInsertId()
-	return hopID
-}
-
 func TestResetAllUserTrafficClearsRuleCounters(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
 	other := createTestUser(t, d)
-	n1 := createTestNode(t, d, "rc")
-	mine := seedRuleWithTraffic(t, d, uid, n1, 20001, 5000)
-	theirs := seedRuleWithTraffic(t, d, other, n1, 20002, 6000)
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2026-01-01T00', ?, 1, 10, 0, 5000)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2026-01-01T00', ?, 1, 10, 0, 6000)`, other); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := ResetAllUserTraffic(d, uid); err != nil {
 		t.Fatal(err)
 	}
 
-	var total, last int64
-	if err := d.QueryRow(`SELECT total_bytes, last_bytes FROM rule_hops WHERE id=?`, mine).Scan(&total, &last); err != nil {
+	var mine int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE user_id=?`, uid).Scan(&mine); err != nil {
 		t.Fatal(err)
 	}
-	if total != 0 {
-		t.Fatalf("user's rule counter should reset with the user ledgers, got %d", total)
+	if mine != 0 {
+		t.Fatalf("admin reset left %d ledger rows; displayed lifetime would disagree with total_billed", mine)
 	}
-	if last != 777 {
-		t.Fatalf("last_bytes is the agent counter snapshot for delta computation and must survive a reset, got %d", last)
-	}
-	if err := d.QueryRow(`SELECT total_bytes FROM rule_hops WHERE id=?`, theirs).Scan(&total); err != nil {
+	var billed int64
+	if err := d.QueryRow(`SELECT billed FROM traffic WHERE user_id=?`, other).Scan(&billed); err != nil {
 		t.Fatal(err)
 	}
-	if total != 6000 {
-		t.Fatalf("another user's rule counter must be untouched, got %d", total)
+	if billed != 6000 {
+		t.Fatalf("another user's ledger must be untouched, got %d", billed)
 	}
 }
 
@@ -172,7 +154,13 @@ func TestCheckAndResetTrafficCycle(t *testing.T) {
 
 	// set reset_days=30, created_at=31 days ago, add traffic
 	past := now() - 31*86400
-	d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=?, traffic_up_bytes=11, traffic_down_bytes=22, total_traffic_up_bytes=33, total_traffic_down_bytes=44 WHERE id=?`, past, uid)
+	if _, err := d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=? WHERE id=?`, past, uid); err != nil {
+		t.Fatal(err)
+	}
+	// An hour from the previous window stays in the lifetime direction sum.
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2020-01-01T00', ?, 0, 33, 44, 0)`, uid); err != nil {
+		t.Fatal(err)
+	}
 	_ = AddUserTraffic(d, uid, 9999)
 	_ = AddUserNodeTraffic(d, uid, nid, 8888)
 
@@ -206,9 +194,10 @@ func TestCheckAndResetTrafficCycle(t *testing.T) {
 	}
 }
 
-// A cycle rollover clears the five materialized counters and moves
-// cycle_start. Lifetime billed and the hourly ledger stay. A full admin
-// reset also clears lifetime billed. Neither path touches rules.exit_bytes.
+// A cycle rollover clears the cycle counters and moves cycle_start.
+// Lifetime billed and the hourly ledger stay. A full admin reset also
+// clears lifetime billed and deletes the user's ledger rows so the
+// displayed lifetime matches the counter.
 func TestCycleResetKeepsLedgerAndLifetimeBilled(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
@@ -218,13 +207,13 @@ func TestCycleResetKeepsLedgerAndLifetimeBilled(t *testing.T) {
 	if _, err := d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=?, cycle_billed=50, total_billed=80, cycle_carry=250, cycle_start=1 WHERE id=?`, past, uid); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE user_nodes SET cycle_raw=40, traffic_used_bytes=40 WHERE user_id=? AND node_id=?`, uid, nid); err != nil {
+	if _, err := d.Exec(`UPDATE user_nodes SET cycle_raw=40 WHERE user_id=? AND node_id=?`, uid, nid); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`INSERT INTO user_landing_exits(user_id, host, port, present, used_bytes, cycle_raw) VALUES (?, 'exit.example', 443, 1, 9, 9)`, uid); err != nil {
 		t.Fatal(err)
 	}
-	res, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, exit_bytes, created_at) VALUES (?,?, 'r', 'tcp', '8.8.8.8', 443, 1234, 0)`, nid, uid)
+	res, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, created_at) VALUES (?,?, 'r', 'tcp', '8.8.8.8', 443, 0)`, nid, uid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +241,7 @@ func TestCycleResetKeepsLedgerAndLifetimeBilled(t *testing.T) {
 	if g.CycleRaw != 0 {
 		t.Fatalf("line cycle_raw = %d", g.CycleRaw)
 	}
-	var exitRaw, billed, exitBytes int64
+	var exitRaw, billed int64
 	if err := d.QueryRow(`SELECT cycle_raw FROM user_landing_exits WHERE user_id=?`, uid).Scan(&exitRaw); err != nil {
 		t.Fatal(err)
 	}
@@ -265,12 +254,6 @@ func TestCycleResetKeepsLedgerAndLifetimeBilled(t *testing.T) {
 	if billed != 30 {
 		t.Fatalf("ledger billed = %d", billed)
 	}
-	if err := d.QueryRow(`SELECT exit_bytes FROM rules WHERE id=?`, ruleID).Scan(&exitBytes); err != nil {
-		t.Fatal(err)
-	}
-	if exitBytes != 1234 {
-		t.Fatalf("exit_bytes = %d", exitBytes)
-	}
 
 	if _, err := d.Exec(`UPDATE users SET total_billed=80, cycle_billed=5 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
@@ -282,11 +265,9 @@ func TestCycleResetKeepsLedgerAndLifetimeBilled(t *testing.T) {
 	if u.TotalBilled != 0 || u.CycleBilled != 0 {
 		t.Fatalf("full reset billed cycle=%d total=%d", u.CycleBilled, u.TotalBilled)
 	}
-	if err := d.QueryRow(`SELECT billed FROM traffic WHERE user_id=?`, uid).Scan(&billed); err != nil || billed != 30 {
-		t.Fatalf("ledger after full reset = %d err=%v", billed, err)
-	}
-	if err := d.QueryRow(`SELECT exit_bytes FROM rules WHERE id=?`, ruleID).Scan(&exitBytes); err != nil || exitBytes != 1234 {
-		t.Fatalf("exit_bytes after full reset = %d err=%v", exitBytes, err)
+	var left int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE user_id=?`, uid).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("admin reset left %d ledger rows, err=%v", left, err)
 	}
 }
 
@@ -329,23 +310,32 @@ func TestCheckAndResetTrafficCycleZerosRuleHops(t *testing.T) {
 	uid := createTestUser(t, d)
 	nid := createTestNode(t, d, "cycle-hops")
 	grantNode(t, d, uid, nid)
-	hopID := seedRuleWithTraffic(t, d, uid, nid, 21001, 5000)
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2020-01-01T00', ?, 1, 10, 0, 5000)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpsertCounterCursor(d, CounterCursor{NodeID: nid, HopKey: "hk", Proto: "tcp", Port: 21001, CumUp: 777, CumDown: 1}); err != nil {
+		t.Fatal(err)
+	}
 	past := now() - 31*86400
-	d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=? WHERE id=?`, past, uid)
+	if _, err := d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=? WHERE id=?`, past, uid); err != nil {
+		t.Fatal(err)
+	}
 	u, _ := GetUserByID(d, uid)
 	reset, err := CheckAndResetTrafficCycle(d, u)
 	if err != nil || !reset {
 		t.Fatalf("reset=%v err=%v", reset, err)
 	}
-	var total, billed, last int64
-	if err := d.QueryRow(`SELECT total_bytes, billed_bytes, last_bytes FROM rule_hops WHERE id=?`, hopID).Scan(&total, &billed, &last); err != nil {
-		t.Fatal(err)
+	var billed int64
+	if err := d.QueryRow(`SELECT billed FROM traffic WHERE user_id=?`, uid).Scan(&billed); err != nil || billed != 5000 {
+		t.Fatalf("cycle reset deleted the ledger, billed=%d err=%v", billed, err)
 	}
-	if total != 0 || billed != 0 {
-		t.Fatalf("cycle reset must zero hop totals, total=%d billed=%d", total, billed)
+	var cum int64
+	if err := d.QueryRow(`SELECT cum_up FROM counter_cursor WHERE node_id=? AND hop_key='hk'`, nid).Scan(&cum); err != nil || cum != 777 {
+		t.Fatalf("cycle reset moved the counter cursor, cum_up=%d err=%v", cum, err)
 	}
-	if last != 777 {
-		t.Fatalf("last_bytes must survive cycle reset, got %d", last)
+	g, _ := GetNodeGrant(d, uid, nid)
+	if g.CycleRaw != 0 {
+		t.Fatalf("line cycle_raw = %d", g.CycleRaw)
 	}
 }
 
@@ -524,12 +514,12 @@ func TestTodayRawTrafficBytesShanghaiDay(t *testing.T) {
 	// Seed a row on "yesterday" Shanghai and one on "today"; only today sums.
 	today := dayKey(time.Now())
 	yesterday := dayKey(time.Now().Add(-24 * time.Hour))
-	if _, err := d.Exec(`INSERT INTO daily_node_raw_traffic(day, node_id, raw_bytes) VALUES(?,?,?)`,
-		yesterday, nid, 9_000_000_000); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,?,?,0)`,
+		yesterday+"T00", nid, 9_000_000_000); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO daily_node_raw_traffic(day, node_id, raw_bytes) VALUES(?,?,?)`,
-		today, nid, 123); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,?,?,0)`,
+		today+"T00", nid, 123); err != nil {
 		t.Fatal(err)
 	}
 	got, err := TodayRawTrafficBytes(d)
@@ -554,8 +544,8 @@ func TestTodayUserTrafficBytesShanghaiDay(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Seed a yesterday row that must not be counted.
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		yesterday, uid, 9_000_000_000); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		yesterday+"T00", uid, 9_000_000_000); err != nil {
 		t.Fatal(err)
 	}
 	got, err := TodayUserTrafficBytes(d, uid)
@@ -577,12 +567,12 @@ func TestYesterdayUserTrafficBytesShanghaiDay(t *testing.T) {
 	uid := createTestUser(t, d)
 	today := dayKey(time.Now())
 	yesterday := dayKey(time.Now().Add(-24 * time.Hour))
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		today, uid, 11); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		today+"T00", uid, 11); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		yesterday, uid, 77); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		yesterday+"T00", uid, 77); err != nil {
 		t.Fatal(err)
 	}
 	got, err := YesterdayUserTrafficBytes(d, uid)
@@ -606,10 +596,10 @@ func TestTodayUserRawTrafficBytesNoRate(t *testing.T) {
 	d := openTestDB(t)
 	a := createTestUser(t, d)
 	b := createTestUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET billing_rate=2, traffic_used_bytes=100, cycle_billed=200 WHERE id=?`, a); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate_milli=2000, cycle_billed=200 WHERE id=?`, a); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE users SET billing_rate=3, traffic_used_bytes=40, cycle_billed=120 WHERE id=?`, b); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate_milli=3000, cycle_billed=120 WHERE id=?`, b); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddUserDailyTraffic(d, a, 100); err != nil {
@@ -619,8 +609,8 @@ func TestTodayUserRawTrafficBytesNoRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	yesterday := dayKey(time.Now().Add(-24 * time.Hour))
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		yesterday, a, 9_000_000_000); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		yesterday+"T00", a, 9_000_000_000); err != nil {
 		t.Fatal(err)
 	}
 	got, err := TodayUserRawTrafficBytes(d)
@@ -643,7 +633,7 @@ func TestMonthUserRawTrafficBytesIgnoresRateAndLastMonth(t *testing.T) {
 	d := openTestDB(t)
 	a := createTestUser(t, d)
 	b := createTestUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET billing_rate=2 WHERE id=?`, a); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate_milli=2000 WHERE id=?`, a); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddUserDailyTraffic(d, a, 100); err != nil {
@@ -658,13 +648,13 @@ func TestMonthUserRawTrafficBytesIgnoresRateAndLastMonth(t *testing.T) {
 	if extra == today {
 		extra = thisMonth + "-15"
 	}
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		extra, a, 25); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		extra+"T00", a, 25); err != nil {
 		t.Fatal(err)
 	}
 	lastMonth := monthKey(time.Now().AddDate(0, -1, 0)) + "-15"
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		lastMonth, a, 9_000_000_000); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		lastMonth+"T00", a, 9_000_000_000); err != nil {
 		t.Fatal(err)
 	}
 	got, err := MonthUserRawTrafficBytes(d)
@@ -684,7 +674,7 @@ func TestLast24hRawTrafficFillsMissingHours(t *testing.T) {
 	if err := AddHourlyRawTraffic(d, 100); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO hourly_raw_traffic(hour, raw_bytes) VALUES(?,?)`, prev, 50); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,0,?,0)`, prev, 50); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Last24hRawTraffic(d)

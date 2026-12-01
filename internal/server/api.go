@@ -576,12 +576,6 @@ func (s *Server) apiCreateNode(w http.ResponseWriter, r *http.Request) {
 		// absent JSON field decodes to 0 too. So 0 keeps the default 1.0 here;
 		// configuring a node as free (0) is done afterward via the dedicated
 		// rate-multiplier endpoint, which alone treats 0 as the free marker.
-		if body.RateMultiplier > 0 && body.RateMultiplier != 1.0 {
-			if err := db.UpdateNodeRateMultiplier(tx, n.ID, body.RateMultiplier); err != nil {
-				jsonErr(w, http.StatusInternalServerError, err.Error())
-				return
-			}
-		}
 		if err := s.grantInitialUsers(tx, n.ID, body.UserIDs); err != nil {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -631,18 +625,6 @@ func (s *Server) apiCreateNode(w http.ResponseWriter, r *http.Request) {
 	plaintextSecret := n.Secret
 	// Absent field and explicit 0 are indistinguishable on create, so 0 keeps
 	// the default 1.0; free (0) is set later via the dedicated endpoint.
-	if body.RateMultiplier > 0 && body.RateMultiplier != 1.0 {
-		if err := db.UpdateNodeRateMultiplier(tx, n.ID, body.RateMultiplier); err != nil {
-			jsonErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
-	if body.Unidirectional {
-		if err := db.UpdateNodeUnidirectional(tx, n.ID, true); err != nil {
-			jsonErr(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-	}
 	if body.PortRange != "" {
 		if err := db.UpdateNodePortRange(tx, n.ID, strings.TrimSpace(body.PortRange)); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
@@ -1586,7 +1568,6 @@ func (s *Server) apiUpdateNodePortRange(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) apiSetNodeRateMultiplier(w http.ResponseWriter, r *http.Request) {
-	u := userFromCtx(r.Context())
 	id, err := urlParamInt64(r, "id")
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, "bad id")
@@ -1611,16 +1592,10 @@ func (s *Server) apiSetNodeRateMultiplier(w http.ResponseWriter, r *http.Request
 	if body.RateMultiplier < 0 {
 		body.RateMultiplier = 1.0
 	}
-	if err := db.UpdateNodeRateMultiplier(s.DB, id, body.RateMultiplier); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	db.WriteAudit(s.DB, u.ID, "node.set_rate_multiplier", strconv.FormatInt(id, 10), fmt.Sprintf("%.2f", body.RateMultiplier))
-	jsonOK(w, map[string]any{"ok": true})
+	jsonErr(w, http.StatusBadRequest, "节点计费倍率已取消，倍率只在用户上")
 }
 
 func (s *Server) apiSetNodeUnidirectional(w http.ResponseWriter, r *http.Request) {
-	u := userFromCtx(r.Context())
 	id, err := urlParamInt64(r, "id")
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, "bad id")
@@ -1637,16 +1612,7 @@ func (s *Server) apiSetNodeUnidirectional(w http.ResponseWriter, r *http.Request
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if err := db.UpdateNodeUnidirectional(s.DB, id, body.Unidirectional); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	label := "双向"
-	if body.Unidirectional {
-		label = "单向"
-	}
-	db.WriteAudit(s.DB, u.ID, "node.set_unidirectional", strconv.FormatInt(id, 10), label)
-	jsonOK(w, map[string]any{"ok": true})
+	jsonErr(w, http.StatusBadRequest, "节点单向已取消，单向只在用户上")
 }
 
 // Existing rules are left untouched on purpose: the flag gates chain
@@ -3303,8 +3269,8 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 	if body.Unidirectional {
 		uni = 1
 	}
-	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=?, traffic_quota_bytes=?, billing_rate=?, traffic_reset_days=?, unidirectional=? WHERE id=?`,
-		maxFwd, body.TrafficQuotaBytes, billingRate, resetDays, uni, id); err != nil {
+	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=?, traffic_quota_bytes=?, billing_rate_milli=?, traffic_reset_days=?, unidirectional=? WHERE id=?`,
+		maxFwd, body.TrafficQuotaBytes, db.RateMilli(billingRate), resetDays, uni, id); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -3615,8 +3581,8 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 	if billingRate <= 0 {
 		billingRate = 1.0
 	}
-	q := `UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, admin_note=?, billing_rate=?`
-	args := []any{expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, strings.TrimSpace(body.AdminNote), billingRate}
+	q := `UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, admin_note=?, billing_rate_milli=?`
+	args := []any{expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, strings.TrimSpace(body.AdminNote), db.RateMilli(billingRate)}
 	auditExtra := ""
 	if body.Unidirectional != nil {
 		v := 0
@@ -4514,8 +4480,10 @@ func apiUserFullView(u *db.User) map[string]any {
 	m["disabled"] = u.Disabled
 	m["max_forwards"] = u.MaxForwards
 	m["traffic_quota_bytes"] = u.TrafficQuotaBytes
-	m["traffic_used_bytes"] = u.TrafficUsedBytes
-	m["total_traffic_used_bytes"] = u.TotalTrafficUsedBytes
+	m["traffic_used_bytes"] = u.CycleBilled
+	m["total_traffic_used_bytes"] = u.TotalBilled
+	m["cycle_billed"] = u.CycleBilled
+	m["total_billed"] = u.TotalBilled
 	m["unidirectional"] = u.Unidirectional
 	m["traffic_up_bytes"] = u.TrafficUpBytes
 	m["traffic_down_bytes"] = u.TrafficDownBytes
@@ -4772,12 +4740,10 @@ func (s *Server) apiTokenInfo(w http.ResponseWriter, r *http.Request) {
 		g := grants[i]
 		nRules, _ := db.CountRulesForUserNode(s.DB, u.ID, n.ID)
 		nodeViews = append(nodeViews, map[string]any{
-			"name":            n.Name,
-			"rule_count":      nRules,
-			"rate_multiplier": n.RateMultiplier,
-			"unidirectional":  n.Unidirectional,
-			"traffic_used":    g.TrafficUsedBytes,
-			"traffic_quota":   g.TrafficQuotaBytes,
+			"name":          n.Name,
+			"rule_count":    nRules,
+			"traffic_used":  g.CycleRaw,
+			"traffic_quota": g.TrafficQuotaBytes,
 		})
 	}
 

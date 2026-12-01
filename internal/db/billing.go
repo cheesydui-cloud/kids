@@ -26,3 +26,19 @@ func ChargeBilled(chargeable, rateMilli, carry int64) (billed, nextCarry int64) 
 	}
 	return billed, nextCarry
 }
+
+// RateMilli stores a user billing rate as thousandths. A missing or
+// non-positive rate is the neutral 1x, matching ChargeBilled.
+func RateMilli(rate float64) int64 {
+	if rate <= 0 {
+		return 1000
+	}
+	milli := int64(rate*1000 + 0.5)
+	if rate < 0 {
+		milli = int64(rate*1000 - 0.5)
+	}
+	if milli <= 0 {
+		return 1000
+	}
+	return milli
+}

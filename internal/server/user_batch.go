@@ -140,7 +140,7 @@ func (s *Server) apiBatchUsers(w http.ResponseWriter, r *http.Request) {
 				skipped++
 				continue
 			}
-			if _, err := s.DB.Exec(`UPDATE users SET billing_rate=? WHERE id=?`, body.BillingRate, id); err != nil {
+			if _, err := s.DB.Exec(`UPDATE users SET billing_rate_milli=? WHERE id=?`, db.RateMilli(body.BillingRate), id); err != nil {
 				skipped++
 				continue
 			}

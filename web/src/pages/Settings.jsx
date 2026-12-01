@@ -621,7 +621,7 @@ export default function Settings() {
                     onClick={() => set('traffic_ledger_only', !form.traffic_ledger_only)}>
                     <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.traffic_ledger_only ? 'translate-x-6' : 'translate-x-1'}`} />
                   </button>
-                  <span className="text-[13px] text-ink-mut">停止写入旧流量列。页面配额已经是本期已计费，打开后那些数字不会因此改掉。默认关闭。</span>
+                  <span className="text-[13px] text-ink-mut">流量只写账本。旧列已经删除，这个开关不再改变配额。精确到小时的统计从迁移日开始，更早的只有总额。</span>
                 </div>
                 <div className="flex items-center gap-6 mb-[22px]">
                   <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">TCP 连接池</label>

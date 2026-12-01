@@ -223,18 +223,14 @@ func TestHubCountersUpdatesRuleHopBytes(t *testing.T) {
 	syncByPing(t, c)
 
 	// The reader only queues counter frames. Poll until the worker commits.
-	// Separate applies and one coalesced batch both land at total 1536 with
-	// the newest sample (256+256) as last_bytes.
-	key := "tcp/" + strconv.Itoa(listenPort)
+	// Hop display counters are gone; the node ledger keeps 512+512 and 256+256.
 	deadline := time.Now().Add(2 * time.Second)
-	var got *db.RuleHop
+	var raw int64
 	for {
-		hopMap, err := db.RuleHopMapByNode(hub.DB, n.ID)
-		if err != nil {
+		if err := hub.DB.QueryRow(`SELECT COALESCE(SUM(up+down),0) FROM traffic_node WHERE node_id=?`, n.ID).Scan(&raw); err != nil {
 			t.Fatal(err)
 		}
-		got = hopMap[key]
-		if got != nil && got.TotalBytes == 1536 && got.LastBytes == 512 {
+		if raw == 1536 {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -242,10 +238,7 @@ func TestHubCountersUpdatesRuleHopBytes(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got == nil {
-		t.Fatalf("rule hop not found for %s", key)
-	}
-	t.Fatalf("hop bytes = total %d last %d, want total 1536 last 512", got.TotalBytes, got.LastBytes)
+	t.Fatalf("node ledger raw = %d, want 1536", raw)
 }
 
 func TestHubCountersAccumulatesUserTrafficAndNotifies(t *testing.T) {
@@ -283,8 +276,8 @@ func TestHubCountersAccumulatesUserTrafficAndNotifies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotUser.TrafficUsedBytes != delta {
-		t.Fatalf("user traffic_used_bytes = %d, want %d", gotUser.TrafficUsedBytes, delta)
+	if gotUser.CycleBilled != delta || gotUser.TrafficUsedBytes != delta {
+		t.Fatalf("user cycle_billed = %d, want %d", gotUser.CycleBilled, delta)
 	}
 	select {
 	case got := <-notified:
@@ -377,8 +370,8 @@ func TestEnforceUserQuotaUsesBillingRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	// raw×rate would be 400, under the cap. cycle_billed is already over it.
-	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, traffic_used_bytes=?, cycle_billed=?, billing_rate=? WHERE id=?`,
-		1000, 400, 1200, 1.0, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, cycle_billed=?, billing_rate_milli=? WHERE id=?`,
+		1000, 1200, 1000, uid); err != nil {
 		t.Fatal(err)
 	}
 	s.enforceUserQuota(uid)
@@ -401,8 +394,8 @@ func TestEnforceUserQuotaBillingRateUnderCapStaysEnabled(t *testing.T) {
 	}
 	// raw×rate would be 1200 and would disable the user. cycle_billed is under
 	// the cap, so enforcement must leave the account enabled.
-	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, traffic_used_bytes=?, cycle_billed=?, billing_rate=? WHERE id=?`,
-		1000, 600, 800, 2.0, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, cycle_billed=?, billing_rate_milli=? WHERE id=?`,
+		1000, 800, 2000, uid); err != nil {
 		t.Fatal(err)
 	}
 	s.enforceUserQuota(uid)

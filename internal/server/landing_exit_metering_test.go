@@ -12,7 +12,7 @@ import (
 func exitUsed(t *testing.T, d *sql.DB, uid int64) int64 {
 	t.Helper()
 	var used int64
-	if err := d.QueryRow(`SELECT used_bytes FROM user_landing_exits WHERE user_id=?`, uid).Scan(&used); err != nil {
+	if err := d.QueryRow(`SELECT cycle_raw FROM user_landing_exits WHERE user_id=?`, uid).Scan(&used); err != nil {
 		t.Fatal(err)
 	}
 	return used
@@ -82,7 +82,9 @@ func TestExitLedgerUnidirectionalAndTouch(t *testing.T) {
 	uid, _ := loginAsUser(t, d, 100)
 	n1, _ := db.CreateNode(d, "m5", "", "")
 	db.UpdateNodeRelayHost(d, n1.ID, "1.1.1.1")
-	d.Exec(`UPDATE nodes SET unidirectional=1 WHERE id=?`, n1.ID)
+	if _, err := d.Exec(`UPDATE users SET unidirectional=1 WHERE id=?`, uid); err != nil {
+		t.Fatal(err)
+	}
 	db.GrantNode(d, uid, n1.ID, 10, 0)
 	ruleID := createTestRuleDirectNode(t, d, uid, n1.ID)
 	seedLandingExit(t, d, uid, "8.8.8.8", 443, 0, 0)

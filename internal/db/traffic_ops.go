@@ -3,7 +3,6 @@ package db
 import (
 	"database/sql"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,13 +30,12 @@ type UniMigrationRow struct {
 func UnidirectionalMigrationReport(d *sql.DB) ([]UniMigrationRow, error) {
 	rows, err := d.Query(`
 		SELECT DISTINCT u.id, u.username, n.id, n.name
-		FROM rules r
-		JOIN rule_hops rh ON rh.rule_id = r.id
-		JOIN nodes n ON (n.id = rh.node_id OR n.id = rh.via_node_id)
-		JOIN users u ON u.id = r.owner_id
-		WHERE n.unidirectional = 1
+		FROM hop_map h
+		JOIN nodes n ON n.id = h.node_id
+		JOIN users u ON u.id = h.user_id
+		WHERE h.one_way = 1
 		  AND COALESCE(u.unidirectional, 0) = 0
-		  AND r.owner_id IS NOT NULL
+		  AND h.user_id != 0
 		ORDER BY u.id, n.id`)
 	if err != nil {
 		return nil, err
@@ -523,7 +521,7 @@ func ShadowUsersForHops(d *sql.DB, nodeID int64, hopKeys []string) ([]ShadowUser
 		return nil, nil
 	}
 	q := `
-		SELECT DISTINCT u.id, u.traffic_used_bytes, u.billing_rate, u.cycle_billed
+		SELECT DISTINCT u.id, u.cycle_billed
 		FROM hop_map h
 		JOIN users u ON u.id = h.user_id
 		WHERE h.node_id=? AND h.user_id != 0 AND h.hop_key IN (`
@@ -545,15 +543,10 @@ func ShadowUsersForHops(d *sql.DB, nodeID int64, hopKeys []string) ([]ShadowUser
 	var out []ShadowUser
 	for rows.Next() {
 		var u ShadowUser
-		var used int64
-		var rate float64
-		if err := rows.Scan(&u.UserID, &used, &rate, &u.CycleBilled); err != nil {
+		if err := rows.Scan(&u.UserID, &u.CycleBilled); err != nil {
 			return nil, err
 		}
-		if rate <= 0 {
-			rate = 1
-		}
-		u.Legacy = int64(math.Round(float64(used) * rate))
+		u.Legacy = u.CycleBilled
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -583,6 +576,15 @@ func TrafficLedgerOnly(d *sql.DB) bool {
 // later. This does not drop exit_bytes or any other column, and it does not
 // run on startup.
 func BackfillExitBytesSummary(d *sql.DB) (int, error) {
+	// The summary row is written by the migration that removes exit_bytes.
+	// Calling this after that migration has nothing left to fold.
+	var cols int
+	if err := d.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('rules') WHERE name='exit_bytes'`).Scan(&cols); err != nil {
+		return 0, err
+	}
+	if cols == 0 {
+		return 0, nil
+	}
 	rows, err := d.Query(`
 		SELECT owner_id, COALESCE(SUM(exit_bytes), 0)
 		FROM rules

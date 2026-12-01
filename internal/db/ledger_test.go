@@ -8,7 +8,7 @@ import (
 func TestApplyLedgerLastHopAndLine(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET billing_rate=2, billing_rate_milli=2000, unidirectional=0, cycle_start=0 WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate_milli=2000, unidirectional=0, cycle_start=0 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 	entry := createTestNode(t, d, "entry")

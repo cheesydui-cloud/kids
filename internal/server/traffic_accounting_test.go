@@ -102,8 +102,6 @@ func TestBillingEntryOnlyAndRawGrantBytes(t *testing.T) {
 	_ = db.UpdateNodeRelayHost(d, entry.ID, "1.1.1.1")
 	_ = db.UpdateNodeRelayHost(d, m1.ID, "2.2.2.2")
 	_ = db.UpdateNodeRelayHost(d, m2.ID, "3.3.3.3")
-	_ = db.UpdateNodeRateMultiplier(d, entry.ID, 2.0)
-	_ = db.UpdateNodeRateMultiplier(d, m1.ID, 3.0)
 	mid := makeComposite(t, d, "layer", m1.ID, m2.ID)
 
 	uid, _ := loginAsUser(t, d, 10)
@@ -146,19 +144,22 @@ func TestBillingEntryOnlyAndRawGrantBytes(t *testing.T) {
 	if ge.TrafficUsedBytes != 1000 || gm.TrafficUsedBytes != 1000 {
 		t.Fatalf("grant raw bytes want 1000/1000, got %d/%d", ge.TrafficUsedBytes, gm.TrafficUsedBytes)
 	}
-	// rule landing traffic: the final hop's raw bytes.
-	rl, _ := db.GetRule(d, id)
-	if rl.ExitBytes != 1000 {
-		t.Fatalf("rule exit_bytes want 1000, got %d", rl.ExitBytes)
+	// Rule display traffic is the ledger sum for that rule, filled on read.
+	rules, err := db.ListRulesByUser(d, uid)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// hop totals: total_bytes is always raw; billed_bytes carries the legacy
-	// entry-based metric (raw × entry node multiplier) on the entry hop only.
-	hops, _ = db.ListRuleHops(d, id)
-	if hops[0].TotalBytes != 1000 || hops[1].TotalBytes != 1000 || hops[2].TotalBytes != 1000 {
-		t.Fatalf("hop raw totals: %d/%d/%d", hops[0].TotalBytes, hops[1].TotalBytes, hops[2].TotalBytes)
+	if err := db.FillRuleTraffic(d, rules); err != nil {
+		t.Fatal(err)
 	}
-	if hops[0].BilledBytes != 2000 || hops[1].BilledBytes != 0 || hops[2].BilledBytes != 0 {
-		t.Fatalf("hop billed totals: %d/%d/%d", hops[0].BilledBytes, hops[1].BilledBytes, hops[2].BilledBytes)
+	var rl *db.Rule
+	for _, r := range rules {
+		if r.ID == id {
+			rl = r
+		}
+	}
+	if rl == nil || rl.ExitBytes != 1000 || rl.BilledBytes != 1000 {
+		t.Fatalf("rule traffic = %+v, want exit 1000 billed 1000", rl)
 	}
 }
 
@@ -176,8 +177,6 @@ func TestApplyCountersMultiplier(t *testing.T) {
 	n2, _ := db.CreateNode(d, "relay", "", "")
 	db.UpdateNodeRelayHost(d, n2.ID, "2.2.2.2")
 	comp := makeComposite(t, d, "comp", n1.ID, n2.ID)
-	// The composite's own column holds the baked billing multiplier (1.0 + 0.5).
-	_ = db.UpdateNodeRateMultiplier(d, comp.ID, 1.5)
 
 	db.GrantNode(d, uid, comp.ID, 10, 0)
 	db.GrantNode(d, uid, n1.ID, 10, 0)
@@ -241,7 +240,6 @@ func TestApplyCountersZeroMultiplierIsFree(t *testing.T) {
 	n1, _ := db.CreateNode(d, "free-relay", "", "")
 	db.UpdateNodeRelayHost(d, n1.ID, "3.3.3.3")
 	comp := makeComposite(t, d, "comp-free", n1.ID)
-	_ = db.UpdateNodeRateMultiplier(d, comp.ID, 0.0) // free entry marker, ignored for user billing
 
 	db.GrantNode(d, uid, comp.ID, 10, 0)
 	db.GrantNode(d, uid, n1.ID, 10, 0)
@@ -278,13 +276,15 @@ func TestApplyCountersZeroMultiplierIsFree(t *testing.T) {
 	if gc.TrafficUsedBytes != 5000 {
 		t.Fatalf("free entry per-grant quota want raw 5000, got %d", gc.TrafficUsedBytes)
 	}
-	hops, _ = db.ListRuleHops(d, ruleID)
-	// total_bytes is raw; billed_bytes is the legacy entry-based metric, 0 under a free multiplier
-	if hops[0].TotalBytes != 5000 {
-		t.Fatalf("free entry hop total_bytes (raw) want 5000, got %d", hops[0].TotalBytes)
+	rules, err := db.ListRulesByUser(d, uid)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if hops[0].BilledBytes != 0 {
-		t.Fatalf("free entry hop billed_bytes want 0, got %d", hops[0].BilledBytes)
+	if err := db.FillRuleTraffic(d, rules); err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 || rules[0].TotalBytes != 5000 || rules[0].BilledBytes != 5000 {
+		t.Fatalf("rule traffic = %+v, want raw 5000 billed 5000", rules)
 	}
 }
 
@@ -298,9 +298,6 @@ func TestApplyCountersNegativeMultiplierBillsAtUnit(t *testing.T) {
 	n1, _ := db.CreateNode(d, "neg-relay", "", "")
 	db.UpdateNodeRelayHost(d, n1.ID, "4.4.4.4")
 	comp := makeComposite(t, d, "comp-neg", n1.ID)
-	if _, err := d.Exec(`UPDATE nodes SET rate_multiplier = -2.0 WHERE id=?`, comp.ID); err != nil {
-		t.Fatal(err)
-	}
 
 	db.GrantNode(d, uid, comp.ID, 10, 0)
 	db.GrantNode(d, uid, n1.ID, 10, 0)
@@ -343,15 +340,13 @@ func TestApplyCountersNegativeMultiplierBillsAtUnit(t *testing.T) {
 // switch is on. Daily and directional ledgers still keep both directions.
 func TestQuotaDirectionUserOrNode(t *testing.T) {
 	cases := []struct {
-		name             string
-		userUni, nodeUni bool
-		wantUsed         int64
-		wantGrant        int64
+		name      string
+		userUni   bool
+		wantUsed  int64
+		wantGrant int64
 	}{
-		{name: "both two-way", wantUsed: 1000, wantGrant: 1000},
-		{name: "user one-way", userUni: true, wantUsed: 600, wantGrant: 600},
-		{name: "node one-way", nodeUni: true, wantUsed: 600, wantGrant: 600},
-		{name: "both one-way", userUni: true, nodeUni: true, wantUsed: 600, wantGrant: 600},
+		{name: "two-way", userUni: false, wantUsed: 1000, wantGrant: 1000},
+		{name: "user one-way", userUni: true, wantUsed: 600, wantGrant: 1000},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -362,11 +357,6 @@ func TestQuotaDirectionUserOrNode(t *testing.T) {
 			_ = db.GrantNode(d, uid, n.ID, 5, 0)
 			if tc.userUni {
 				if _, err := d.Exec(`UPDATE users SET unidirectional=1 WHERE id=?`, uid); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tc.nodeUni {
-				if err := db.UpdateNodeUnidirectional(d, n.ID, true); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -389,8 +379,8 @@ func TestQuotaDirectionUserOrNode(t *testing.T) {
 			if g.TrafficUsedBytes != tc.wantGrant {
 				t.Fatalf("grant used=%d, want %d", g.TrafficUsedBytes, tc.wantGrant)
 			}
-			var daily int64
-			if err := d.QueryRow(`SELECT COALESCE(raw_bytes,0) FROM daily_user_traffic WHERE user_id=?`, uid).Scan(&daily); err != nil {
+			daily, err := db.TodayUserTrafficBytes(d, uid)
+			if err != nil {
 				t.Fatal(err)
 			}
 			if daily != 1000 {

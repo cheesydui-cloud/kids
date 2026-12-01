@@ -328,7 +328,9 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 		}
 	}
 	for _, ex := range exitAdds {
-		if _, err := tx.Exec(`UPDATE user_landing_exits SET cycle_raw = cycle_raw + ? WHERE user_id=? AND host=? AND port=?`,
+		// present=0 means the exit was removed from the subscription. Its
+		// quota must not move, or a dead row would still fill up.
+		if _, err := tx.Exec(`UPDATE user_landing_exits SET cycle_raw = cycle_raw + ? WHERE user_id=? AND host=? AND port=? AND present=1`,
 			ex.raw, ex.userID, ex.host, ex.port); err != nil {
 			return res, err
 		}

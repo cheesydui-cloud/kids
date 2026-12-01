@@ -8,15 +8,14 @@ import (
 
 // AddUserNodeTraffic increments the per-grant traffic counter for a user/node pair.
 func AddUserNodeTraffic(d *sql.DB, userID, nodeID, delta int64) error {
-	_, err := d.Exec(`UPDATE user_nodes SET traffic_used_bytes = traffic_used_bytes + ? WHERE user_id=? AND node_id=?`,
+	_, err := d.Exec(`UPDATE user_nodes SET cycle_raw = cycle_raw + ? WHERE user_id=? AND node_id=?`,
 		delta, userID, nodeID)
 	return err
 }
 
-// ResetUserNodeTraffic zeroes one grant's line counters. The line quota reads
-// cycle_raw; traffic_used_bytes stays in step until that shadow column goes.
+// ResetUserNodeTraffic zeroes one grant's line counter.
 func ResetUserNodeTraffic(d *sql.DB, userID, nodeID int64) error {
-	_, err := d.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0, cycle_raw = 0 WHERE user_id=? AND node_id=?`, userID, nodeID)
+	_, err := d.Exec(`UPDATE user_nodes SET cycle_raw = 0 WHERE user_id=? AND node_id=?`, userID, nodeID)
 	return err
 }
 
@@ -32,25 +31,26 @@ func ResetAllUserTraffic(d *sql.DB, userID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, total_traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0, total_traffic_up_bytes = 0, total_traffic_down_bytes = 0,
-		cycle_billed = 0, total_billed = 0, cycle_carry = 0, cycle_start = strftime('%s','now') WHERE id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, total_billed = 0, cycle_carry = 0, cycle_start = strftime('%s','now') WHERE id=?`, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_nodes SET cycle_raw = 0 WHERE user_id=?`, userID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE user_landing_exits SET used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE rule_hops SET total_bytes = 0, billed_bytes = 0 WHERE rule_id IN (SELECT id FROM rules WHERE owner_id = ?)`, userID); err != nil {
+	// The displayed lifetime is the ledger sum. Deleting the user's rows keeps
+	// that sum equal to total_billed after an admin reset.
+	if _, err := tx.Exec(`DELETE FROM traffic WHERE user_id=?`, userID); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// NodeTrafficSums returns total traffic_used_bytes per node across all users.
+// NodeTrafficSums returns each node's line usage (cycle_raw) across grants.
 func NodeTrafficSums(d *sql.DB) (map[int64]int64, error) {
-	rows, err := d.Query(`SELECT node_id, SUM(traffic_used_bytes) FROM user_nodes GROUP BY node_id`)
+	rows, err := d.Query(`SELECT node_id, SUM(cycle_raw) FROM user_nodes GROUP BY node_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -71,9 +71,13 @@ func NodeTrafficSums(d *sql.DB) (map[int64]int64, error) {
 // apart from billing counters so multipliers, unidirectional billing and user
 // resets never distort them.
 func AddNodeRawTraffic(d DBTX, nodeID, delta int64) error {
-	_, err := d.Exec(`INSERT INTO node_raw_traffic(node_id, raw_bytes) VALUES(?,?)
-		ON CONFLICT(node_id) DO UPDATE SET raw_bytes = raw_bytes + excluded.raw_bytes`,
-		nodeID, delta)
+	if delta == 0 {
+		return nil
+	}
+	hour := hourKey(time.Now())
+	_, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,?,?,0)
+		ON CONFLICT(hour, node_id) DO UPDATE SET up = up + excluded.up`,
+		hour, nodeID, delta)
 	return err
 }
 
@@ -150,9 +154,10 @@ func AddNodeDailyRawTraffic(d DBTX, nodeID, delta int64) error {
 		return nil
 	}
 	day := dayKey(time.Now())
-	_, err := d.Exec(`INSERT INTO daily_node_raw_traffic(day, node_id, raw_bytes) VALUES(?,?,?)
-		ON CONFLICT(day, node_id) DO UPDATE SET raw_bytes = raw_bytes + excluded.raw_bytes`,
-		day, nodeID, delta)
+	hour := day + "T00"
+	_, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,?,?,0)
+		ON CONFLICT(hour, node_id) DO UPDATE SET up = up + excluded.up`,
+		hour, nodeID, delta)
 	return err
 }
 
@@ -160,8 +165,8 @@ func AddNodeDailyRawTraffic(d DBTX, nodeID, delta int64) error {
 // "Today" is the Asia/Shanghai calendar day (北京时间 0 点切日).
 func TodayRawTrafficBytes(d *sql.DB) (int64, error) {
 	var total int64
-	err := d.QueryRow(`SELECT COALESCE(SUM(raw_bytes),0) FROM daily_node_raw_traffic WHERE day=?`,
-		dayKey(time.Now())).Scan(&total)
+	err := d.QueryRow(`SELECT COALESCE(SUM(up+down),0) FROM traffic_node WHERE substr(hour,1,10)=? AND hour<>?`,
+		dayKey(time.Now()), exitBytesSummaryHour).Scan(&total)
 	return total, err
 }
 
@@ -182,8 +187,8 @@ func AddHourlyRawTraffic(d DBTX, delta int64) error {
 		return nil
 	}
 	hour := hourKey(time.Now())
-	_, err := d.Exec(`INSERT INTO hourly_raw_traffic(hour, raw_bytes) VALUES(?,?)
-		ON CONFLICT(hour) DO UPDATE SET raw_bytes = raw_bytes + excluded.raw_bytes`,
+	_, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES(?,0,?,0)
+		ON CONFLICT(hour, node_id) DO UPDATE SET up = up + excluded.up`,
 		hour, delta)
 	return err
 }
@@ -202,8 +207,8 @@ func Last24hRawTraffic(d *sql.DB) ([]HourlyTrafficPoint, error) {
 	start = time.Date(start.Year(), start.Month(), start.Day(), start.Hour(), 0, 0, 0, panelBusinessLocation)
 	endHour := hourKey(now)
 
-	rows, err := d.Query(`SELECT hour, raw_bytes FROM hourly_raw_traffic WHERE hour>=? AND hour<=?`,
-		hourKey(start), endHour)
+	rows, err := d.Query(`SELECT hour, SUM(up+down) FROM traffic_node WHERE hour>=? AND hour<=? AND hour<>? GROUP BY hour`,
+		hourKey(start), endHour, exitBytesSummaryHour)
 	if err != nil {
 		return nil, err
 	}
@@ -238,9 +243,10 @@ func AddUserDailyTraffic(d DBTX, userID, delta int64) error {
 		return nil
 	}
 	day := dayKey(time.Now())
-	_, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)
-		ON CONFLICT(day, user_id) DO UPDATE SET raw_bytes = raw_bytes + excluded.raw_bytes`,
-		day, userID, delta)
+	hour := day + "T00"
+	_, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)
+		ON CONFLICT(hour, user_id, rule_id) DO UPDATE SET up = traffic.up + excluded.up`,
+		hour, userID, delta)
 	return err
 }
 
@@ -248,8 +254,8 @@ func AddUserDailyTraffic(d DBTX, userID, delta int64) error {
 // Asia/Shanghai YYYY-MM-DD day key. Missing rows are 0.
 func UserTrafficBytesOnDay(d *sql.DB, userID int64, day string) (int64, error) {
 	var total int64
-	err := d.QueryRow(`SELECT COALESCE(raw_bytes,0) FROM daily_user_traffic WHERE day=? AND user_id=?`,
-		day, userID).Scan(&total)
+	err := d.QueryRow(`SELECT COALESCE(SUM(up+down),0) FROM traffic WHERE user_id=? AND substr(hour,1,10)=? AND hour<>?`,
+		userID, day, exitBytesSummaryHour).Scan(&total)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -278,10 +284,10 @@ func MonthKeyNow() string {
 func TodayUserRawTrafficBytes(d *sql.DB) (int64, error) {
 	var total int64
 	err := d.QueryRow(`
-		SELECT COALESCE(SUM(d.raw_bytes), 0)
-		FROM daily_user_traffic d
-		JOIN users u ON u.id = d.user_id
-			WHERE d.day = ? AND u.username <> 'admin'`, dayKey(time.Now())).Scan(&total)
+		SELECT COALESCE(SUM(t.up + t.down), 0)
+		FROM traffic t
+		JOIN users u ON u.id = t.user_id
+			WHERE substr(t.hour, 1, 10) = ? AND t.hour <> ? AND u.username <> 'admin'`, dayKey(time.Now()), exitBytesSummaryHour).Scan(&total)
 	return total, err
 }
 
@@ -291,10 +297,10 @@ func TodayUserRawTrafficBytes(d *sql.DB) (int64, error) {
 func MonthUserRawTrafficBytes(d *sql.DB) (int64, error) {
 	var total int64
 	err := d.QueryRow(`
-			SELECT COALESCE(SUM(d.raw_bytes), 0)
-			FROM daily_user_traffic d
-			JOIN users u ON u.id = d.user_id
-			WHERE d.day LIKE ? AND u.username <> 'admin'`, MonthKeyNow()+"%").Scan(&total)
+			SELECT COALESCE(SUM(t.up + t.down), 0)
+			FROM traffic t
+			JOIN users u ON u.id = t.user_id
+			WHERE t.hour LIKE ? AND t.hour <> ? AND u.username <> 'admin'`, MonthKeyNow()+"%", exitBytesSummaryHour).Scan(&total)
 	return total, err
 }
 
@@ -330,8 +336,8 @@ func UserTrafficLastDays(d *sql.DB, userID int64, n int) ([]DayTraffic, error) {
 		index[day] = i
 	}
 	rows, err := d.Query(
-		`SELECT day, raw_bytes FROM daily_user_traffic WHERE user_id=? AND day>=? AND day<=?`,
-		userID, out[0].Day, out[n-1].Day)
+		`SELECT substr(hour,1,10), SUM(up+down) FROM traffic WHERE user_id=? AND substr(hour,1,10)>=? AND substr(hour,1,10)<=? AND hour<>? GROUP BY substr(hour,1,10)`,
+		userID, out[0].Day, out[n-1].Day, exitBytesSummaryHour)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +369,7 @@ func DayKeyYesterday() string {
 // NodeRawTraffic returns every node's cumulative raw bytes keyed by id. Nodes
 // that never reported a counter batch have no row and are absent from the map.
 func NodeRawTraffic(d *sql.DB) (map[int64]int64, error) {
-	rows, err := d.Query(`SELECT node_id, raw_bytes FROM node_raw_traffic`)
+	rows, err := d.Query(`SELECT node_id, SUM(up+down) FROM traffic_node WHERE node_id<>0 GROUP BY node_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -386,21 +392,7 @@ func NodeRawTraffic(d *sql.DB) (map[int64]int64, error) {
 // deliberate free marker and is returned as-is; billing treats it as free (no
 // global usage) and falls back to 1.0 only for a negative or absent value.
 func NodeRateMultipliers(d *sql.DB) (map[int64]float64, error) {
-	rows, err := d.Query(`SELECT id, rate_multiplier FROM nodes`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	m := map[int64]float64{}
-	for rows.Next() {
-		var id int64
-		var mult float64
-		if err := rows.Scan(&id, &mult); err != nil {
-			return nil, err
-		}
-		m[id] = mult
-	}
-	return m, rows.Err()
+	return map[int64]float64{}, nil
 }
 
 // SegmentFirstHops maps each rule's segment-first hop positions to the
@@ -470,19 +462,22 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 	defer tx.Rollback()
 	// cycle_start moves to now so an hour bucket from the previous window
 	// stays in the ledger and does not refill the counters just cleared.
-	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0,
-		cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ? WHERE id=?`, nowTs, nowTs, u.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ? WHERE id=?`, nowTs, nowTs, u.ID); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_nodes SET cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE user_landing_exits SET used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`UPDATE rule_hops SET total_bytes = 0, billed_bytes = 0 WHERE rule_id IN (SELECT id FROM rules WHERE owner_id = ?)`, u.ID); err != nil {
-		return false, err
-	}
+	u.CycleBilled = 0
+	u.CycleCarry = 0
+	u.CycleStart = nowTs
+	u.TrafficUpBytes = 0
+	u.TrafficDownBytes = 0
+	u.TrafficUsedBytes = 0
+	u.LastTrafficResetAt = nowTs
 	return true, tx.Commit()
 }
 
@@ -512,4 +507,70 @@ func RulesAffectedByNode(d *sql.DB, userID, nodeID int64) ([]int64, error) {
 		WHERE r.owner_id = ?
 		  AND (rh.via_node_id = ? OR rh.node_id = ? OR r.node_id = ?)`,
 		userID, nodeID, nodeID, nodeID)
+}
+
+// attachTrafficDisplay fills directional byte fields from the hourly ledger.
+// Cycle figures count an hour only when that hour starts at or after
+// cycle_start. The lifetime sum includes the reserved summary hour.
+func attachTrafficDisplay(d *sql.DB, users []*User) error {
+	if d == nil || len(users) == 0 {
+		return nil
+	}
+	byID := map[int64]*User{}
+	args := make([]any, 0, len(users))
+	for _, u := range users {
+		if u == nil {
+			continue
+		}
+		if _, ok := byID[u.ID]; ok {
+			continue
+		}
+		byID[u.ID] = u
+		args = append(args, u.ID)
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	ph := strings.Repeat("?,", len(args)-1) + "?"
+	rows, err := d.Query(`SELECT user_id, hour, SUM(up), SUM(down) FROM traffic WHERE user_id IN (`+ph+`) GROUP BY user_id, hour`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type dir struct{ cUp, cDown, lUp, lDown int64 }
+	got := map[int64]*dir{}
+	for rows.Next() {
+		var uid, up, down int64
+		var hour string
+		if err := rows.Scan(&uid, &hour, &up, &down); err != nil {
+			return err
+		}
+		a := got[uid]
+		if a == nil {
+			a = &dir{}
+			got[uid] = a
+		}
+		a.lUp += up
+		a.lDown += down
+		ts, ok := parseLedgerHour(hour)
+		u := byID[uid]
+		if ok && u != nil && ts >= u.CycleStart {
+			a.cUp += up
+			a.cDown += down
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, u := range byID {
+		a := got[id]
+		if a == nil {
+			continue
+		}
+		u.TrafficUpBytes = a.cUp
+		u.TrafficDownBytes = a.cDown
+		u.TotalTrafficUpBytes = a.lUp
+		u.TotalTrafficDownBytes = a.lDown
+	}
+	return nil
 }

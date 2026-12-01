@@ -31,7 +31,7 @@ func TestResetTrafficReEnablesQuotaDisabledUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Simulate an over-quota auto-disable.
-	if _, err := d.Exec(`UPDATE users SET traffic_used_bytes=500, disabled=1, disable_reason='流量超额' WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET cycle_billed=500, disabled=1, disable_reason='流量超额' WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 
@@ -59,7 +59,7 @@ func TestResetTrafficKeepsAdminDisabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE users SET traffic_used_bytes=500, disabled=1, disable_reason='管理员手动禁用' WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET cycle_billed=500, disabled=1, disable_reason='管理员手动禁用' WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 

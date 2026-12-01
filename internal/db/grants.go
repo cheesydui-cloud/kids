@@ -31,12 +31,8 @@ type UserNode struct {
 // CreateNodeHops inserts ordered hops for a composite node.
 func CreateNodeHops(d DBTX, nodeID int64, hops []NodeHop) error {
 	for _, h := range hops {
-		mult := h.TrafficMultiplier
-		if mult < 0 {
-			mult = 0
-		}
-		if _, err := d.Exec(`INSERT INTO node_hops(node_id, position, hop_node_id, mode, traffic_multiplier) VALUES (?,?,?,?,?)`,
-			nodeID, h.Position, h.HopNodeID, h.Mode, mult); err != nil {
+		if _, err := d.Exec(`INSERT INTO node_hops(node_id, position, hop_node_id, mode) VALUES (?,?,?,?)`,
+			nodeID, h.Position, h.HopNodeID, h.Mode); err != nil {
 			return err
 		}
 	}
@@ -45,20 +41,20 @@ func CreateNodeHops(d DBTX, nodeID int64, hops []NodeHop) error {
 
 func scanNodeHop(r rowScanner) (*NodeHop, error) {
 	h := &NodeHop{}
-	if err := r.Scan(&h.NodeID, &h.Position, &h.HopNodeID, &h.Mode, &h.TrafficMultiplier); err != nil {
+	if err := r.Scan(&h.NodeID, &h.Position, &h.HopNodeID, &h.Mode); err != nil {
 		return nil, err
 	}
 	return h, nil
 }
 
 func ListNodeHops(d *sql.DB, nodeID int64) ([]*NodeHop, error) {
-	return queryAll(d, `SELECT node_id, position, hop_node_id, mode, traffic_multiplier FROM node_hops WHERE node_id=? ORDER BY position`, scanNodeHop, nodeID)
+	return queryAll(d, `SELECT node_id, position, hop_node_id, mode FROM node_hops WHERE node_id=? ORDER BY position`, scanNodeHop, nodeID)
 }
 
 // ListAllNodeHops returns every composite node's hops in one query, ordered so
 // callers can group by node_id without an N+1 fan-out.
 func ListAllNodeHops(d *sql.DB) ([]*NodeHop, error) {
-	return queryAll(d, `SELECT node_id, position, hop_node_id, mode, traffic_multiplier FROM node_hops ORDER BY node_id, position`, scanNodeHop)
+	return queryAll(d, `SELECT node_id, position, hop_node_id, mode FROM node_hops ORDER BY node_id, position`, scanNodeHop)
 }
 
 // ListNodeHopsByNodeIDs returns hops for the given composite nodes, ordered
@@ -70,7 +66,7 @@ func ListNodeHopsByNodeIDs(d *sql.DB, ids []int64) ([]*NodeHop, error) {
 	var out []*NodeHop
 	for _, part := range chunkInt64s(ids, inClauseChunk) {
 		ph, args := placeholderList(part)
-		rows, err := queryAll(d, `SELECT node_id, position, hop_node_id, mode, traffic_multiplier FROM node_hops WHERE node_id IN (`+ph+`) ORDER BY node_id, position`, scanNodeHop, args...)
+		rows, err := queryAll(d, `SELECT node_id, position, hop_node_id, mode FROM node_hops WHERE node_id IN (`+ph+`) ORDER BY node_id, position`, scanNodeHop, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -101,19 +97,21 @@ func RevokeNode(d *sql.DB, userID, nodeID int64) error {
 }
 
 func GetNodeGrant(d *sql.DB, userID, nodeID int64) (*UserNode, error) {
-	row := d.QueryRow(`SELECT user_id, node_id, max_forwards, traffic_quota_bytes, traffic_used_bytes, rate_limit_mbytes, rate_mbps, granted_at, cycle_raw FROM user_nodes WHERE user_id=? AND node_id=?`, userID, nodeID)
+	row := d.QueryRow(`SELECT user_id, node_id, max_forwards, traffic_quota_bytes, rate_limit_mbytes, rate_mbps, granted_at, cycle_raw FROM user_nodes WHERE user_id=? AND node_id=?`, userID, nodeID)
 	g := &UserNode{}
-	if err := row.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw); err != nil {
+	if err := row.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw); err != nil {
 		return nil, err
 	}
+	g.TrafficUsedBytes = g.CycleRaw
 	return g, nil
 }
 
 func scanUserNode(r rowScanner) (*UserNode, error) {
 	g := &UserNode{}
-	if err := r.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw); err != nil {
+	if err := r.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw); err != nil {
 		return nil, err
 	}
+	g.TrafficUsedBytes = g.CycleRaw
 	return g, nil
 }
 
@@ -122,7 +120,7 @@ func scanUserNode(r rowScanner) (*UserNode, error) {
 func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 	rows, err := d.Query(`
 		SELECT `+nodeCols+`,
-		       g.max_forwards, g.traffic_quota_bytes, g.traffic_used_bytes, g.rate_limit_mbytes, g.rate_mbps, g.granted_at, g.cycle_raw
+		       g.max_forwards, g.traffic_quota_bytes, g.rate_limit_mbytes, g.rate_mbps, g.granted_at, g.cycle_raw
 		FROM nodes n JOIN user_nodes g ON g.node_id = n.id
 		WHERE g.user_id = ? ORDER BY n.sort_order, n.id`, userID)
 	if err != nil {
@@ -134,7 +132,7 @@ func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 	for rows.Next() {
 		n := &Node{}
 		g := &UserNode{UserID: userID}
-		var disabled, unidirectional, relayHostDeclared, relayHostV6Declared, noDirectExit, cfSync int
+		var disabled, relayHostDeclared, relayHostV6Declared, noDirectExit, cfSync int
 		var localMigratedAt, lastSeen sql.NullInt64
 		var agentVersion sql.NullString
 		var ownerID sql.NullInt64
@@ -145,13 +143,13 @@ func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 			&lastSeen, &n.LastApplyAt, &n.LastError, &n.LastWarning,
 			&disabled, &localMigratedAt, &n.PortRange, &n.CreatedAt,
 			&n.LastUpgradeAt, &luVersion, &luStatus, &luError,
-			&n.SortOrder, &n.RateMultiplier, &unidirectional,
+			&n.SortOrder,
 			&relayHostDeclared, &relayHostV6Declared, &n.Roles, &noDirectExit,
 			&n.BackendIP, &cfSync, &n.CFZoneID, &n.CFRecordName,
 			&n.CFLastSyncAt, &n.CFLastError, &n.CFLastIP,
 			&n.GroupID, &n.GroupName, &n.Remark, &n.ExpiresAt, &n.MonthlyCostCents,
 			&n.LastDisconnectReason, &n.LastDisconnectAt, &n.EgressNote, &n.ResourceWarning,
-			&g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw,
+			&g.MaxForwards, &g.TrafficQuotaBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -159,8 +157,8 @@ func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 		n.LastUpgradeStatus = luStatus.String
 		n.LastUpgradeError = luError.String
 		n.Disabled = disabled == 1
-		n.Unidirectional = unidirectional == 1
 		n.NoDirectExit = noDirectExit == 1
+		g.TrafficUsedBytes = g.CycleRaw
 		n.RelayHostDeclared = relayHostDeclared == 1
 		n.RelayHostV6Declared = relayHostV6Declared == 1
 		n.CFSync = cfSync == 1
@@ -202,7 +200,7 @@ func ListUsersForNode(d *sql.DB, nodeID int64) ([]struct {
 	RateMbps          int64  `json:"rate_mbps"`
 	GrantedAt         int64  `json:"granted_at"`
 }, error) {
-	rows, err := d.Query(`SELECT g.user_id, u.username, g.max_forwards, g.traffic_quota_bytes, g.traffic_used_bytes, g.rate_limit_mbytes, g.rate_mbps, g.granted_at
+	rows, err := d.Query(`SELECT g.user_id, u.username, g.max_forwards, g.traffic_quota_bytes, g.cycle_raw, g.rate_limit_mbytes, g.rate_mbps, g.granted_at
 		FROM user_nodes g JOIN users u ON u.id = g.user_id
 		WHERE g.node_id = ? ORDER BY g.granted_at`, nodeID)
 	if err != nil {
@@ -239,7 +237,7 @@ func ListUsersForNode(d *sql.DB, nodeID int64) ([]struct {
 }
 
 func ListAllGrants(d *sql.DB) ([]*UserNode, error) {
-	return queryAll(d, `SELECT user_id, node_id, max_forwards, traffic_quota_bytes, traffic_used_bytes, rate_limit_mbytes, rate_mbps, granted_at, cycle_raw FROM user_nodes`, scanUserNode)
+	return queryAll(d, `SELECT user_id, node_id, max_forwards, traffic_quota_bytes, rate_limit_mbytes, rate_mbps, granted_at, cycle_raw FROM user_nodes`, scanUserNode)
 }
 
 // CheckNodeAccess validates that a user has access to a node. Node owners

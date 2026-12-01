@@ -76,8 +76,8 @@ func TestUserTrafficLastDaysFillsZeros(t *testing.T) {
 	uid := createTestUser(t, d)
 	today := dayKey(time.Now())
 	if _, err := d.Exec(
-		`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES(?,?,?)`,
-		today, uid, 42,
+		`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES(?,?,0,?,0,0)`,
+		today+"T00", uid, 42,
 	); err != nil {
 		t.Fatal(err)
 	}

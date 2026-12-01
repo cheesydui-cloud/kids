@@ -134,10 +134,57 @@ func (h *Hub) flushPendingCounters(ac *agentConn) {
 	}
 }
 
+// resetDueCycles closes a quota window that has already elapsed before this
+// batch is booked. The re-enable and re-push stay with that close: a user
+// who was disabled only for quota comes back when the window rolls.
+func (h *Hub) resetDueCycles(nodeID int64) {
+	snap, err := h.loadCounterSnap(nodeID)
+	if err != nil {
+		log.Printf("hub: node %d cycle check: %v", nodeID, err)
+		return
+	}
+	ownerSet := map[int64]bool{}
+	for _, r := range snap.ruleMap {
+		if r != nil && r.OwnerID.Valid {
+			ownerSet[r.OwnerID.Int64] = true
+		}
+	}
+	if len(ownerSet) == 0 {
+		return
+	}
+	ownerIDs := make([]int64, 0, len(ownerSet))
+	for id := range ownerSet {
+		ownerIDs = append(ownerIDs, id)
+	}
+	loaded, err := db.GetUsersByIDs(h.DB, ownerIDs)
+	if err != nil {
+		log.Printf("hub: node %d cycle check: %v", nodeID, err)
+		return
+	}
+	for uid, u := range loaded {
+		if u == nil {
+			continue
+		}
+		reset, err := db.CheckAndResetTrafficCycle(h.DB, u)
+		if err != nil || !reset {
+			continue
+		}
+		if u.Disabled && u.DisableReason.Valid && u.DisableReason.String == "流量超额" {
+			_ = db.SetUserDisabled(h.DB, uid, false, "")
+		}
+		if nodes, err := db.DistinctUserNodes(h.DB, uid); err == nil && h.Redispatch != nil {
+			go h.Redispatch(nodes)
+		}
+	}
+}
+
 // applyBatch sends cumulative samples through the ledger and keeps legacy
 // delta samples on the existing billing path. A frame that carries both is
 // billed only from the cumulative total.
 func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
+	// Roll the window before the ledger write. Doing it afterwards would add
+	// this sample and then zero the counter, so the new cycle would drop it.
+	h.resetDueCycles(nodeID)
 	var deltas []accountedSample
 	var cums []accountedSample
 	for _, s := range batch {
@@ -361,10 +408,7 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 
 	snap, err := h.loadCounterSnap(nodeID)
 	if err != nil {
-		log.Printf("hub: node %d counters lookup failed, recording raw traffic only: %v", nodeID, err)
-		if writeLegacy {
-			h.flushRawTraffic(nodeID, rawAdd)
-		}
+		log.Printf("hub: node %d counters lookup failed: %v", nodeID, err)
 		h.recordSpeed(nodeID, samples, nil, nil)
 		return
 	}
@@ -389,19 +433,6 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 			log.Printf("hub: node %d load users for counters: %v", nodeID, err)
 		} else {
 			usersByID = loaded
-			for uid, u := range loaded {
-				if u == nil {
-					continue
-				}
-				if reset, _ := db.CheckAndResetTrafficCycle(h.DB, u); reset {
-					if u.Disabled && u.DisableReason.Valid && u.DisableReason.String == "流量超额" {
-						_ = db.SetUserDisabled(h.DB, uid, false, "")
-					}
-					if nodes, err := db.DistinctUserNodes(h.DB, uid); err == nil && h.Redispatch != nil {
-						go h.Redispatch(nodes)
-					}
-				}
-			}
 		}
 	}
 
@@ -532,69 +563,13 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 		ledgers = append(ledgers, db.LandingExitTrafficUpdate{UserID: k.UserID, Host: k.Host, Port: k.Port, Delta: delta})
 	}
 
-	if writeLegacy && (len(hops) > 0 || len(grants) > 0 || len(users) > 0 || len(exits) > 0 || len(ledgers) > 0 || rawAdd > 0) {
-		if tx, err := h.DB.Begin(); err != nil {
-			log.Printf("hub: node %d counters tx begin: %v", nodeID, err)
-		} else {
-			ok := true
-			fail := func(what string, err error) {
-				log.Printf("hub: node %d counters %s: %v", nodeID, what, err)
-				ok = false
-			}
-			if rawAdd > 0 && ok {
-				if err := db.AddNodeRawTraffic(tx, nodeID, rawAdd); err != nil {
-					fail("raw traffic add", err)
-				}
-			}
-			if rawAdd > 0 && ok {
-				if err := db.AddNodeDailyRawTraffic(tx, nodeID, rawAdd); err != nil {
-					fail("daily raw traffic add", err)
-				}
-			}
-			if rawAdd > 0 && ok {
-				if err := db.AddHourlyRawTraffic(tx, rawAdd); err != nil {
-					fail("hourly raw traffic add", err)
-				}
-			}
-			if ok {
-				if err := db.UpdateRuleHopCounters(tx, hops); err != nil {
-					fail("rule_hop batch", err)
-				}
-			}
-			if ok {
-				if err := db.UpdateUserNodeTrafficBatch(tx, grants); err != nil {
-					fail("per-node traffic batch", err)
-				}
-			}
-			if ok {
-				if err := db.UpdateUserTrafficBatch(tx, users); err != nil {
-					fail("user traffic batch", err)
-				}
-			}
-			if ok {
-				if err := db.AddUserDailyTrafficBatch(tx, users); err != nil {
-					fail("user daily traffic batch", err)
-				}
-			}
-			if ok {
-				if err := db.UpdateRuleExitBytesBatch(tx, exits); err != nil {
-					fail("rule exit batch", err)
-				}
-			}
-			if ok {
-				if err := db.UpdateLandingExitUsedBatch(tx, ledgers, time.Now().Unix()); err != nil {
-					fail("landing exit batch", err)
-				}
-			}
-			if ok {
-				if err := tx.Commit(); err != nil {
-					log.Printf("hub: node %d counters tx commit: %v", nodeID, err)
-				}
-			} else {
-				_ = tx.Rollback()
-			}
-		}
-	}
+	_ = writeLegacy
+	_ = rawAdd
+	_ = hops
+	_ = grants
+	_ = users
+	_ = exits
+	_ = ledgers
 
 	h.recordSpeed(nodeID, samples, snap.hopMap, snap.ruleMap)
 
@@ -617,32 +592,6 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 }
 
 func (h *Hub) flushRawTraffic(nodeID, rawAdd int64) {
-	if rawAdd <= 0 {
-		return
-	}
-	tx, err := h.DB.Begin()
-	if err != nil {
-		log.Printf("hub: node %d raw traffic tx begin: %v", nodeID, err)
-		return
-	}
-	if err := db.AddNodeRawTraffic(tx, nodeID, rawAdd); err != nil {
-		_ = tx.Rollback()
-		log.Printf("hub: node %d raw traffic add: %v", nodeID, err)
-		return
-	}
-	if err := db.AddNodeDailyRawTraffic(tx, nodeID, rawAdd); err != nil {
-		_ = tx.Rollback()
-		log.Printf("hub: node %d daily raw traffic add: %v", nodeID, err)
-		return
-	}
-	if err := db.AddHourlyRawTraffic(tx, rawAdd); err != nil {
-		_ = tx.Rollback()
-		log.Printf("hub: hourly raw traffic add: %v", err)
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		log.Printf("hub: node %d raw traffic tx commit: %v", nodeID, err)
-	}
 }
 
 func (h *Hub) recordSpeed(nodeID int64, samples []accountedSample, hopMap map[string]*db.RuleHop, ruleMap map[int64]*db.Rule) {

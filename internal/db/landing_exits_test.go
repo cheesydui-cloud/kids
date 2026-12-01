@@ -205,7 +205,7 @@ func TestExitsExceedingQuotaUsesRawCounter(t *testing.T) {
 	uid := createTestUser(t, d)
 	SyncUserLandingExits(d, uid, inputs("a.com"), "", "")
 	SetUserLandingExitQuota(d, uid, "a.com", 443, 1000)
-	d.Exec(`UPDATE users SET billing_rate=5, billing_rate_milli=5000 WHERE id=?`, uid)
+	d.Exec(`UPDATE users SET billing_rate_milli=5000 WHERE id=?`, uid)
 	d.Exec(`UPDATE user_landing_exits SET cycle_raw=600 WHERE user_id=?`, uid)
 	if keys, _ := ExitsExceedingQuota(d, uid); len(keys) != 0 {
 		t.Fatalf("raw 600 of 1000 must not exceed even at rate 5, got %+v", keys)

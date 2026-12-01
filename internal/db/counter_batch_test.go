@@ -2,6 +2,8 @@ package db
 
 import "testing"
 
+// The legacy batch writers are no-ops: those columns are gone. Today's raw
+// volume is written by AddUserDailyTraffic onto the hourly ledger.
 func TestUpdateUserTrafficBatchChunks(t *testing.T) {
 	d := openTestDB(t)
 	prev := counterBatchChunk
@@ -28,25 +30,25 @@ func TestUpdateUserTrafficBatchChunks(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	var dailySum int64
-	if err := d.QueryRow(`SELECT COALESCE(SUM(raw_bytes),0) FROM daily_user_traffic`).Scan(&dailySum); err != nil {
-		t.Fatal(err)
-	}
-	// 10+5 + 20+10 + 30+15 = 90. Raw is preferred over Cycle for the daily ledger.
-	if dailySum != 90 {
-		t.Fatalf("daily sum = %d, want 90", dailySum)
-	}
 	for i, id := range ids {
 		u, err := GetUserByID(d, id)
 		if err != nil {
 			t.Fatal(err)
 		}
-		want := int64(10 * (i + 1))
-		if u.TrafficUsedBytes != want || u.TotalTrafficUsedBytes != want {
-			t.Fatalf("user %d cycle=%d lifetime=%d, want %d", id, u.TrafficUsedBytes, u.TotalTrafficUsedBytes, want)
+		if u.TrafficUsedBytes != 0 || u.TotalTrafficUsedBytes != 0 || u.TrafficUpBytes != 0 {
+			t.Fatalf("user %d counters moved without a ledger write: used=%d up=%d", id, u.TrafficUsedBytes, u.TrafficUpBytes)
 		}
-		if u.TrafficUpBytes != want || u.TotalTrafficUpBytes != want || u.TrafficDownBytes != want/2 {
-			t.Fatalf("user %d directional up=%d down=%d, want %d/%d", id, u.TrafficUpBytes, u.TrafficDownBytes, want, want/2)
+		// 10+5, 20+10, 30+15. Raw is preferred over Cycle.
+		want := int64(15 * (i + 1))
+		if err := AddUserDailyTraffic(d, id, want); err != nil {
+			t.Fatal(err)
+		}
+		got, err := TodayUserTrafficBytes(d, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("user %d today raw = %d, want %d", id, got, want)
 		}
 	}
 }

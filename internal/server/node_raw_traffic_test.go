@@ -17,11 +17,6 @@ func TestApplyCountersNodeRawTraffic(t *testing.T) {
 	n, _ := db.CreateNode(d, "e", "", "")
 	_ = db.UpdateNodeRelayHost(d, n.ID, "1.1.1.1")
 	_ = db.GrantNode(d, uid, n.ID, 5, 0)
-	// Unidirectional billing takes uplink only; raw must still take both.
-	_ = db.UpdateNodeUnidirectional(d, n.ID, true)
-	// A non-1.0 multiplier pins "raw is unweighted": with the default 1.0 a
-	// regression that folds the entry multiplier into raw would be invisible.
-	_ = db.UpdateNodeRateMultiplier(d, n.ID, 3.0)
 	ruleID := createTestRuleDirectNode(t, d, uid, n.ID)
 	port := getHopPort(t, d, ruleID, n.ID)
 
@@ -37,26 +32,32 @@ func TestApplyCountersNodeRawTraffic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw[n.ID] != 1020 {
-		t.Fatalf("raw bytes want 1020, got %d", raw[n.ID])
+	// A sample with no hop is stored, but it is not this node's forwarded total.
+	if raw[n.ID] != 1000 {
+		t.Fatalf("raw bytes want 1000, got %d", raw[n.ID])
+	}
+	var unUp, unDown int64
+	if err := d.QueryRow(`SELECT COALESCE(SUM(up),0), COALESCE(SUM(down),0) FROM traffic_unattributed WHERE node_id=?`, n.ID).Scan(&unUp, &unDown); err != nil {
+		t.Fatal(err)
+	}
+	if unUp != 11 || unDown != 9 {
+		t.Fatalf("unattributed = %d/%d, want 11/9", unUp, unDown)
 	}
 
 	g, err := db.GetNodeGrant(d, uid, n.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if g.TrafficUsedBytes != 300 {
-		t.Fatalf("billed grant bytes want uplink-only 300, got %d", g.TrafficUsedBytes)
+	// Line quota is both directions. A node multiplier no longer changes it.
+	if g.TrafficUsedBytes != 1000 {
+		t.Fatalf("grant bytes want 1000, got %d", g.TrafficUsedBytes)
 	}
 	u, err := db.GetUserByID(d, uid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The single hop is the last hop and the node is one-way, so the user
-	// quota takes uplink only. Directional ledgers still record both ways.
-	// The entry multiplier stays off the user quota.
-	if u.TrafficUsedBytes != 300 || u.TrafficUpBytes != 300 || u.TrafficDownBytes != 700 {
-		t.Fatalf("user quota want uplink 300 (up 300 down 700), got used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
+	if u.TrafficUsedBytes != 1000 || u.TrafficUpBytes != 300 || u.TrafficDownBytes != 700 {
+		t.Fatalf("user want used 1000 up 300 down 700, got used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
 	}
 
 	if err := db.ResetAllUserTraffic(d, uid); err != nil {
@@ -66,8 +67,8 @@ func TestApplyCountersNodeRawTraffic(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw[n.ID] != 1020 {
-		t.Fatalf("raw bytes must survive user reset: want 1020, got %d", raw[n.ID])
+	if raw[n.ID] != 1000 {
+		t.Fatalf("raw bytes must survive user reset: want 1000, got %d", raw[n.ID])
 	}
 }
 

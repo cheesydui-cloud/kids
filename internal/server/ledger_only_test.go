@@ -46,25 +46,26 @@ func TestLedgerOnlySkipsLegacyColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.TrafficUsedBytes != 0 || u.TrafficUpBytes != 0 || u.TrafficDownBytes != 0 {
-		t.Fatalf("legacy user columns moved: used=%d up=%d down=%d", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
-	}
 	if u.CycleBilled != 150 || u.TotalBilled != 150 {
 		t.Fatalf("cycle_billed=%d total_billed=%d, want 150", u.CycleBilled, u.TotalBilled)
+	}
+	// The displayed used and direction are the ledger, so they move with it.
+	if u.TrafficUsedBytes != 150 || u.TrafficUpBytes != 100 || u.TrafficDownBytes != 50 {
+		t.Fatalf("display used=%d up=%d down=%d, want 150/100/50", u.TrafficUsedBytes, u.TrafficUpBytes, u.TrafficDownBytes)
 	}
 	raw, err := db.NodeRawTraffic(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw[n.ID] != 0 {
-		t.Fatalf("node raw = %d", raw[n.ID])
+	if raw[n.ID] != 150 {
+		t.Fatalf("node raw = %d, want 150", raw[n.ID])
 	}
-	var exitBytes int64
-	if err := d.QueryRow(`SELECT exit_bytes FROM rules WHERE id=?`, ruleID).Scan(&exitBytes); err != nil {
+	rep, err := db.VerifyTraffic(d)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if exitBytes != 0 {
-		t.Fatalf("exit_bytes = %d", exitBytes)
+	if rep.UserDrift() != 0 {
+		t.Fatalf("ledger drift = %d %+v", rep.UserDrift(), rep.Users)
 	}
 	deadline := time.Now().Add(time.Second)
 	for notified.Load() == 0 && time.Now().Before(deadline) {
@@ -81,7 +82,14 @@ func TestLedgerOnlySkipsLegacyColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.CycleBilled != 150 || u.TrafficUsedBytes != 0 {
+	if u.CycleBilled != 150 || u.TrafficUsedBytes != 150 {
 		t.Fatalf("replay cycle=%d used=%d", u.CycleBilled, u.TrafficUsedBytes)
+	}
+	rep, err = db.VerifyTraffic(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.UserDrift() != 0 {
+		t.Fatalf("replay drift = %d %+v", rep.UserDrift(), rep.Users)
 	}
 }

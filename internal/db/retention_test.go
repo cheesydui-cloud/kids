@@ -22,10 +22,10 @@ func TestCleanupHistoryOnlyRemovesExpiredOperationalRows(t *testing.T) {
 	if _, err := d.Exec(`INSERT INTO audit_logs(user_id, action, target, payload, at) VALUES (?,?,?,?,?)`, uid, "keep", "x", "", now.Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO hourly_raw_traffic(hour, raw_bytes) VALUES (?,?)`, oldHour, 1); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES (?,?,?,?)`, oldHour, 0, 1, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO hourly_raw_traffic(hour, raw_bytes) VALUES (?,?)`, keepHour, 2); err != nil {
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES (?,?,?,?)`, keepHour, 0, 2, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES (?,?,?,?,?,?)`, oldHour, uid, 1, 1, 1, 2); err != nil {
@@ -34,24 +34,17 @@ func TestCleanupHistoryOnlyRemovesExpiredOperationalRows(t *testing.T) {
 	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES (?,?,?,?,?,?)`, keepHour, uid, 1, 3, 0, 3); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES (?,?,?,?,?,?)`, exitBytesSummaryHour, uid, 0, 9, 0, 9); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES (?,?,?,?)`, oldHour, nid, 1, 0); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES (?,?,?,?)`, keepHour, nid, 4, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES (?,?,?)`, oldDay, uid, 3); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES (?,?,?)`, keepDay, uid, 4); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO daily_node_raw_traffic(day, node_id, raw_bytes) VALUES (?,?,?)`, oldDay, nid, 5); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`INSERT INTO daily_node_raw_traffic(day, node_id, raw_bytes) VALUES (?,?,?)`, keepDay, nid, 6); err != nil {
-		t.Fatal(err)
-	}
+	_ = oldDay
+	_ = keepDay
 
 	if err := CleanupHistory(d, RetentionPolicy{AuditDays: 180, HourlyTrafficDays: 30, DailyTrafficDays: 730}, now); err != nil {
 		t.Fatal(err)
@@ -70,13 +63,13 @@ func TestCleanupHistoryOnlyRemovesExpiredOperationalRows(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("new audit row count = %d, want 1", count)
 	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM hourly_raw_traffic WHERE hour=?`, oldHour).Scan(&count); err != nil {
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic_node WHERE node_id=0 AND hour=?`, oldHour).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 0 {
 		t.Fatalf("old hourly row remains: %d", count)
 	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM hourly_raw_traffic WHERE hour=?`, keepHour).Scan(&count); err != nil {
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic_node WHERE node_id=0 AND hour=?`, keepHour).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
@@ -100,29 +93,11 @@ func TestCleanupHistoryOnlyRemovesExpiredOperationalRows(t *testing.T) {
 	if count != 0 {
 		t.Fatalf("old traffic_node row remains: %d", count)
 	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM daily_user_traffic WHERE day=?`, oldDay).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("old user-day row remains: %d", count)
-	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM daily_user_traffic WHERE day=?`, keepDay).Scan(&count); err != nil {
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE hour=?`, exitBytesSummaryHour).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 {
-		t.Fatalf("new user-day row count = %d, want 1", count)
-	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM daily_node_raw_traffic WHERE day=?`, oldDay).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Fatalf("old node-day row remains: %d", count)
-	}
-	if err := d.QueryRow(`SELECT COUNT(*) FROM daily_node_raw_traffic WHERE day=?`, keepDay).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 1 {
-		t.Fatalf("new node-day row count = %d, want 1", count)
+		t.Fatalf("summary hour count = %d, want 1", count)
 	}
 
 	var username string

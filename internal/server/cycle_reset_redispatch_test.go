@@ -19,7 +19,7 @@ func TestCycleResetRedispatchesWithoutDisable(t *testing.T) {
 	db.GrantNode(d, uid, n1.ID, 10, 1000)
 	ruleID := createTestRuleDirectNode(t, d, uid, n1.ID)
 
-	d.Exec(`UPDATE user_nodes SET traffic_used_bytes=1000 WHERE user_id=? AND node_id=?`, uid, n1.ID)
+	d.Exec(`UPDATE user_nodes SET cycle_raw=1000 WHERE user_id=? AND node_id=?`, uid, n1.ID)
 	d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=?, last_traffic_reset_at=0 WHERE id=?`,
 		time.Now().Unix()-31*86400, uid)
 

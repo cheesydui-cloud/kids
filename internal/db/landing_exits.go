@@ -852,7 +852,7 @@ func CountRepoExitUsers(d *sql.DB) (map[string]int, error) {
 // rules owned by those users that still dial the same exit.
 func ListRepoExitUsers(d *sql.DB, host string, port int) ([]RepoExitUser, error) {
 	rows, err := d.Query(`
-			SELECT e.user_id, u.username, e.name, e.name_override, e.quota_bytes, e.used_bytes, e.cycle_raw, u.billing_rate, e.expires_at,
+			SELECT e.user_id, u.username, e.name, e.name_override, e.quota_bytes, e.used_bytes, e.cycle_raw, u.billing_rate_milli / 1000.0, e.expires_at,
 				(SELECT COUNT(*) FROM rules r WHERE r.owner_id=e.user_id AND r.exit_host=e.host AND r.exit_port=e.port)
 			FROM user_landing_exits e
 			JOIN users u ON u.id = e.user_id

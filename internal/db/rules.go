@@ -354,7 +354,7 @@ func FillRuleTraffic(d DBTX, rules []*Rule) error {
 	billedByRule := map[int64]int64{}
 	for _, part := range chunkInt64s(ids, inClauseChunk) {
 		ph, args := placeholderList(part)
-		rows, err := d.Query(`SELECT rule_id, total_bytes, billed_bytes FROM rule_hops WHERE position=0 AND rule_id IN (`+ph+`)`, args...)
+		rows, err := d.Query(`SELECT rule_id, COALESCE(SUM(up+down),0), COALESCE(SUM(billed),0) FROM traffic WHERE rule_id IN (`+ph+`) GROUP BY rule_id`, args...)
 		if err != nil {
 			return err
 		}
@@ -376,6 +376,7 @@ func FillRuleTraffic(d DBTX, rules []*Rule) error {
 	for _, r := range rules {
 		r.TotalBytes = bytesByRule[r.ID]
 		r.BilledBytes = billedByRule[r.ID]
+		r.ExitBytes = bytesByRule[r.ID]
 	}
 	return nil
 }
@@ -513,7 +514,7 @@ func RuleCountByNode(d *sql.DB) (map[int64]int, error) {
 // the final hop, matching the user billing model.
 func TotalRuleTrafficBytes(d *sql.DB) (int64, error) {
 	var total int64
-	err := d.QueryRow(`SELECT COALESCE(SUM(exit_bytes),0) FROM rules`).Scan(&total)
+	err := d.QueryRow(`SELECT COALESCE(SUM(up+down),0) FROM traffic`).Scan(&total)
 	return total, err
 }
 

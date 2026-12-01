@@ -168,7 +168,7 @@ func TestBatchRenewDisableAndQuota(t *testing.T) {
 		t.Fatalf("rate = %v", u.BillingRate)
 	}
 
-	if _, err := d.Exec(`UPDATE users SET traffic_used_bytes=100 WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET cycle_billed=100 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 	call(map[string]any{"ids": []int64{uid}, "action": "reset_traffic"})

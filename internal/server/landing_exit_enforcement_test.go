@@ -58,7 +58,7 @@ func TestExitQuotaExclusionIgnoresBillingRate(t *testing.T) {
 	db.GrantNode(d, uid, n1.ID, 10, 0)
 	createTestRuleDirectNode(t, d, uid, n1.ID)
 	seedLandingExit(t, d, uid, "8.8.8.8", 443, 1000, 600)
-	d.Exec(`UPDATE users SET billing_rate=5 WHERE id=?`, uid)
+	d.Exec(`UPDATE users SET billing_rate_milli=5000 WHERE id=?`, uid)
 	if hops, _ := db.ActiveRuleHopsForPush(d, n1.ID); len(hops) != 1 {
 		t.Fatalf("raw 600 of 1000 must stay even at rate 5, got %d hops", len(hops))
 	}

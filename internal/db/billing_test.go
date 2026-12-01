@@ -3,37 +3,23 @@ package db
 import "testing"
 
 func TestBillingRateMilliBackfill(t *testing.T) {
+	if RateMilli(1.5) != 1500 {
+		t.Fatalf("1.5 -> %d", RateMilli(1.5))
+	}
+	if RateMilli(0) != 1000 {
+		t.Fatalf("0 -> %d", RateMilli(0))
+	}
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET billing_rate=1.5 WHERE id=?`, uid); err != nil {
-		t.Fatal(err)
-	}
-	// Re-apply the same conversion the migration uses, on a row the test
-	// changed after startup. The migration itself covers the default path.
-	if _, err := d.Exec(`UPDATE users SET billing_rate_milli = CASE WHEN billing_rate <= 0 THEN 1000 ELSE CAST(ROUND(billing_rate * 1000) AS INTEGER) END WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate_milli=1500 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 	u, err := GetUserByID(d, uid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.BillingRateMilli != 1500 {
-		t.Fatalf("milli = %d, want 1500", u.BillingRateMilli)
-	}
-
-	zero := createTestUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET billing_rate=0, billing_rate_milli=0 WHERE id=?`, zero); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`UPDATE users SET billing_rate_milli = CASE WHEN billing_rate <= 0 THEN 1000 ELSE CAST(ROUND(billing_rate * 1000) AS INTEGER) END WHERE id=?`, zero); err != nil {
-		t.Fatal(err)
-	}
-	u, err = GetUserByID(d, zero)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if u.BillingRateMilli != 1000 {
-		t.Fatalf("zero rate milli = %d, want 1000", u.BillingRateMilli)
+	if u.BillingRateMilli != 1500 || u.BillingRate != 1.5 {
+		t.Fatalf("milli=%d rate=%v", u.BillingRateMilli, u.BillingRate)
 	}
 }
 
@@ -44,10 +30,7 @@ func TestCycleRawBackfill(t *testing.T) {
 	if err := GrantNode(d, uid, nid, 1, 0); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE user_nodes SET traffic_used_bytes=80, cycle_raw=0 WHERE user_id=?`, uid); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.Exec(`UPDATE user_nodes SET cycle_raw = traffic_used_bytes WHERE cycle_raw = 0 AND traffic_used_bytes > 0 AND user_id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE user_nodes SET cycle_raw=80 WHERE user_id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 	g, err := GetNodeGrant(d, uid, nid)

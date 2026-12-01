@@ -36,26 +36,15 @@ func CleanupHistory(d *sql.DB, p RetentionPolicy, now time.Time) error {
 	}
 	if p.HourlyTrafficDays > 0 {
 		cutoff := hourKey(now.Add(-time.Duration(p.HourlyTrafficDays) * 24 * time.Hour))
-		if _, err := tx.Exec(`DELETE FROM hourly_raw_traffic WHERE hour < ?`, cutoff); err != nil {
-			return fmt.Errorf("cleanup hourly traffic: %w", err)
-		}
-		if _, err := tx.Exec(`DELETE FROM traffic WHERE hour < ?`, cutoff); err != nil {
+		// The reserved summary hour is a lifetime lump, not an hour of the chart.
+		if _, err := tx.Exec(`DELETE FROM traffic WHERE hour < ? AND hour <> ?`, cutoff, exitBytesSummaryHour); err != nil {
 			return fmt.Errorf("cleanup traffic ledger: %w", err)
 		}
-		if _, err := tx.Exec(`DELETE FROM traffic_node WHERE hour < ?`, cutoff); err != nil {
+		if _, err := tx.Exec(`DELETE FROM traffic_node WHERE hour < ? AND hour <> ?`, cutoff, exitBytesSummaryHour); err != nil {
 			return fmt.Errorf("cleanup node traffic ledger: %w", err)
 		}
-		if _, err := tx.Exec(`DELETE FROM traffic_unattributed WHERE hour < ?`, cutoff); err != nil {
+		if _, err := tx.Exec(`DELETE FROM traffic_unattributed WHERE hour < ? AND hour <> ?`, cutoff, exitBytesSummaryHour); err != nil {
 			return fmt.Errorf("cleanup unattributed traffic: %w", err)
-		}
-	}
-	if p.DailyTrafficDays > 0 {
-		cutoff := dayKey(now.Add(-time.Duration(p.DailyTrafficDays) * 24 * time.Hour))
-		if _, err := tx.Exec(`DELETE FROM daily_user_traffic WHERE day < ?`, cutoff); err != nil {
-			return fmt.Errorf("cleanup user traffic: %w", err)
-		}
-		if _, err := tx.Exec(`DELETE FROM daily_node_raw_traffic WHERE day < ?`, cutoff); err != nil {
-			return fmt.Errorf("cleanup node traffic: %w", err)
 		}
 	}
 	return tx.Commit()

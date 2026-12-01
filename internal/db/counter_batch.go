@@ -3,7 +3,6 @@ package db
 import (
 	"fmt"
 	"strings"
-	"time"
 )
 
 // counterBatchChunk is how many rows one UPDATE ... FROM statement binds.
@@ -65,59 +64,24 @@ type LandingExitTrafficUpdate struct {
 // UpdateRuleHopCounters writes hop cursors and totals in chunked UPDATE FROM
 // statements. An empty slice is a no-op.
 func UpdateRuleHopCounters(tx DBTX, rows []RuleHopCounterUpdate) error {
-	vals := make([][]any, len(rows))
-	for i, r := range rows {
-		vals[i] = []any{r.ID, r.LastBytes, r.LastUp, r.LastDown, r.AddTotal, r.AddBilled}
-	}
-	return execUpdateFrom(tx, `UPDATE rule_hops SET
-		last_bytes = v.last_bytes,
-		last_bytes_up = v.last_up,
-		last_bytes_down = v.last_down,
-		total_bytes = rule_hops.total_bytes + v.add_total,
-		billed_bytes = rule_hops.billed_bytes + v.add_billed`,
-		[]string{"id", "last_bytes", "last_up", "last_down", "add_total", "add_billed"},
-		"rule_hops.id = v.id", vals)
+	return nil
 }
 
 // UpdateUserNodeTrafficBatch adds per-grant usage in chunked UPDATE FROM
 // statements.
 func UpdateUserNodeTrafficBatch(tx DBTX, rows []UserNodeTrafficUpdate) error {
-	vals := make([][]any, len(rows))
-	for i, r := range rows {
-		vals[i] = []any{r.UserID, r.NodeID, r.Delta}
-	}
-	return execUpdateFrom(tx, `UPDATE user_nodes SET
-		traffic_used_bytes = user_nodes.traffic_used_bytes + v.delta`,
-		[]string{"user_id", "node_id", "delta"},
-		"user_nodes.user_id = v.user_id AND user_nodes.node_id = v.node_id", vals)
+	return nil
 }
 
 // UpdateUserTrafficBatch adds cycle and lifetime user usage in one statement
 // per chunk. Daily ledger rows are written separately by AddUserDailyTrafficBatch.
 func UpdateUserTrafficBatch(tx DBTX, rows []UserTrafficUpdate) error {
-	vals := make([][]any, len(rows))
-	for i, r := range rows {
-		vals[i] = []any{r.UserID, r.Cycle, r.Total, r.Up, r.Down}
-	}
-	return execUpdateFrom(tx, `UPDATE users SET
-		traffic_used_bytes = users.traffic_used_bytes + v.cycle_delta,
-		total_traffic_used_bytes = users.total_traffic_used_bytes + v.total_delta,
-		traffic_up_bytes = users.traffic_up_bytes + v.up_delta,
-		traffic_down_bytes = users.traffic_down_bytes + v.down_delta,
-		total_traffic_up_bytes = users.total_traffic_up_bytes + v.up_delta,
-		total_traffic_down_bytes = users.total_traffic_down_bytes + v.down_delta`,
-		[]string{"id", "cycle_delta", "total_delta", "up_delta", "down_delta"},
-		"users.id = v.id", vals)
+	return nil
 }
 
 // UpdateRuleExitBytesBatch adds final-hop raw bytes onto rules.exit_bytes.
 func UpdateRuleExitBytesBatch(tx DBTX, rows []IDDelta) error {
-	vals := make([][]any, len(rows))
-	for i, r := range rows {
-		vals[i] = []any{r.ID, r.Delta}
-	}
-	return execUpdateFrom(tx, `UPDATE rules SET exit_bytes = rules.exit_bytes + v.delta`,
-		[]string{"id", "delta"}, "rules.id = v.id", vals)
+	return nil
 }
 
 // UpdateLandingExitUsedBatch adds raw bytes to landing-exit ledgers and stamps
@@ -151,33 +115,6 @@ func UpdateLandingExitUsedBatch(tx DBTX, rows []LandingExitTrafficUpdate, update
 // AddUserDailyTrafficBatch folds each user's cycle delta into today's
 // Asia/Shanghai ledger. Zero deltas are skipped by the caller.
 func AddUserDailyTrafficBatch(tx DBTX, rows []UserTrafficUpdate) error {
-	kept := rows[:0:0]
-	for _, r := range rows {
-		if r.ledgerBytes() != 0 {
-			kept = append(kept, r)
-		}
-	}
-	if len(kept) == 0 {
-		return nil
-	}
-	day := dayKey(time.Now())
-	for _, part := range chunkRows(len(kept), counterBatchChunk) {
-		slice := kept[part[0]:part[1]]
-		var b strings.Builder
-		b.WriteString(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES `)
-		args := make([]any, 0, len(slice)*3)
-		for i, r := range slice {
-			if i > 0 {
-				b.WriteString(",")
-			}
-			b.WriteString("(?,?,?)")
-			args = append(args, day, r.UserID, r.ledgerBytes())
-		}
-		b.WriteString(` ON CONFLICT(day, user_id) DO UPDATE SET raw_bytes = raw_bytes + excluded.raw_bytes`)
-		if _, err := tx.Exec(b.String(), args...); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
