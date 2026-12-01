@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 import { api } from '../lib/api'
-import { billedUsedBytes, fmtBytes, fmtTime, fmtDate, nullStr, nullInt, expiryBadge } from '../lib/fmt'
+import { fmtBytes, fmtTime, fmtDate, nullStr, nullInt, expiryBadge } from '../lib/fmt'
 import { controlRemainLabel, isControlDown } from '../lib/nodeLink'
 import { Layout } from '../components/Layout'
 import { Loading, Badge, ErrorState } from '../components/ui'
@@ -92,7 +92,7 @@ export default function Dashboard() {
   const visibleUserCount = visibleUsers ? visibleUsers.length : user_count
 
   const metrics = [
-    { key: 'billed', label: '计费', value: fmtBytes(total_bytes), hint: '累计 × 倍率' },
+    { key: 'billed', label: '计费', value: fmtBytes(total_bytes), hint: '本期已计费' },
     { key: 'today', label: '今日', value: fmtBytes(today_raw_bytes || 0), hint: '实际最后一跳' },
     { key: 'month', label: '本月', value: fmtBytes(month_raw_bytes || 0), hint: '实际 · 每月 1 号清零' },
     { key: 'users', label: '用户', value: visibleUserCount, hint: '系统用户' },
@@ -394,7 +394,7 @@ function buildAttention(data, users, nowSec) {
         }
       }
       const quota = u.traffic_quota_bytes || 0
-      const used = billedUsedBytes(u.traffic_used_bytes, u.billing_rate)
+      const used = u.cycle_billed || 0
       if (quota > 0) {
         const ratio = used / quota
         if (ratio >= 1) {

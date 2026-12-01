@@ -347,12 +347,12 @@ function GrantedNodesCard({ userId, nodes, grants, allNodes, allUsers, onDone, e
                 </td>
                 <td className="font-mono text-sm" title="原始流量，不乘倍率">
                   <GrantUsed
-                    used={grantByNode[n.id]?.traffic_used_bytes}
+                    used={grantByNode[n.id]?.cycle_raw}
                     quota={grantByNode[n.id]?.traffic_quota_bytes}
                   />
                 </td>
                 <td>
-                  {grantByNode[n.id]?.traffic_quota_bytes > 0 && grantByNode[n.id]?.traffic_used_bytes > 0 && (
+                  {grantByNode[n.id]?.traffic_quota_bytes > 0 && grantByNode[n.id]?.cycle_raw > 0 && (
                     <button onClick={() => resetNodeTraffic(n.id)} className="btn-danger-sm text-xs">重置</button>
                   )}
                 </td>

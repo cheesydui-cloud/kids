@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../../lib/api'
-import { billedUsedBytes, fmtBytes, fmtDate, fmtTrafficGB, nullStr, nullInt, toLocalDateTimeValue, unixFromDateInput, resetCycleLabel } from '../../lib/fmt'
+import { fmtBytes, fmtDate, fmtTrafficGB, nullStr, nullInt, toLocalDateTimeValue, unixFromDateInput, resetCycleLabel } from '../../lib/fmt'
 import { Layout, useToast } from '../../components/Layout'
 import { Loading, Empty, Badge, Modal, Select, DateInput, activateProps, useConfirm } from '../../components/ui'
 import { copyToClipboard } from '../../lib/clipboard'
@@ -325,7 +325,7 @@ function userFlags(u) {
   const now = Date.now() / 1000
   const exp = nullInt(u.expires_at) || 0
   const quota = u.traffic_quota_bytes || 0
-  const used = billedUsedBytes(u.traffic_used_bytes, u.billing_rate)
+  const used = u.cycle_billed || 0
   const ratio = quota > 0 ? used / quota : 0
   return {
     expired: exp > 0 && exp <= now,
@@ -369,19 +369,17 @@ function RequestMarks({ user }) {
 function trafficTone(user) {
   const quota = user.traffic_quota_bytes || 0
   if (!quota) return ''
-  const ratio = billedUsedBytes(user.traffic_used_bytes, user.billing_rate) / quota
+  const ratio = (user.cycle_billed || 0) / quota
   if (ratio >= 1) return 'text-red-500'
   if (ratio >= 0.9) return 'text-amber-500'
   return ''
 }
 
 function trafficText(user) {
-  const used = billedUsedBytes(user.traffic_used_bytes, user.billing_rate)
+  const used = user.cycle_billed || 0
   const quota = user.traffic_quota_bytes || 0
-  const rate = Number(user.billing_rate) > 0 ? Number(user.billing_rate) : 1
   const pct = quota > 0 ? ` ${Math.round(used / quota * 100)}%` : ''
-  const mark = rate !== 1 ? ` ×${rate}` : ''
-  return `${fmtTrafficGB(used, quota)}${pct}${mark}`
+  return `${fmtTrafficGB(used, quota)}${pct}`
 }
 
 function directionText(user) {
@@ -389,10 +387,10 @@ function directionText(user) {
 }
 
 function directionLine(user) {
-  const up = billedUsedBytes(user.traffic_up_bytes, user.billing_rate)
-  const down = billedUsedBytes(user.traffic_down_bytes, user.billing_rate)
-  const lifeUp = billedUsedBytes(user.total_traffic_up_bytes, user.billing_rate)
-  const lifeDown = billedUsedBytes(user.total_traffic_down_bytes, user.billing_rate)
+  const up = user.traffic_up_bytes || 0
+  const down = user.traffic_down_bytes || 0
+  const lifeUp = user.total_traffic_up_bytes || 0
+  const lifeDown = user.total_traffic_down_bytes || 0
   return {
     text: `${directionText(user)} · 本期 ↑${fmtBytes(up)} ↓${fmtBytes(down)}`,
     title: `累计上行 ${fmtBytes(lifeUp)}，累计下行 ${fmtBytes(lifeDown)}。从本次升级后开始记录，不含升级前已用。`,

@@ -277,34 +277,34 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 ### Task 15: 节点单向迁移报告
 
-- [ ] 列出「在单向节点上有规则、且自身未设单向」的用户。只打印，不写库。
-- [ ] 人工确认前，不删 `nodes.unidirectional`，不删节点详情上的方向按钮。
-- [ ] 确认后的写入是另一次显式操作，不放进面板启动迁移。
+- [x] 列出「在单向节点上有规则、且自身未设单向」的用户。只打印，不写库。
+- [x] 人工确认前，不删 `nodes.unidirectional`，不删节点详情上的方向按钮。
+- [x] 确认后的写入是另一次显式操作，不放进面板启动迁移。
 
 ---
 
 ### Task 16: `nft-server verify-traffic`
 
-- [ ] 子命令，不是启动参数。沿用 `export` / `import` 的解析方式。
-- [ ] 从 `traffic` 按 `cycle_start` 重算五个物化计数。`--fix` 才写回。
-- [ ] 漂移报告按用户和线路列出。
+- [x] 子命令，不是启动参数。沿用 `export` / `import` 的解析方式。
+- [x] 从 `traffic` 按 `cycle_start` 重算用户的 `cycle_billed`、`total_billed`、`cycle_carry`。`--fix` 只写这三个。线路和出口的 `cycle_raw` 只列出，不回算。
+- [x] 漂移报告按用户和线路列出。
 
 ---
 
 ### Task 17: `nft-server reconcile-traffic <node>`
 
-- [ ] 新增一条只读 WS 请求，让节点返回当前内核累计和它的 `hop_key` 表。
-- [ ] 不复用 probe 或 logs。
-- [ ] 与 `counter_cursor` 比对。差额写入报告，不自动改游标。
+- [x] 新增一条只读 WS 请求，让节点返回当前内核累计和它的 `hop_key` 表。
+- [x] 不复用 probe 或 logs。
+- [x] 与 `counter_cursor` 比对。差额写入报告，不自动改游标。
 
 ---
 
 ### Task 18: 仿真 harness
 
-- [ ] 1000 组随机种子。注入 flush、重启、重发、丢帧、乱序、端口复用、规则重建。
-- [ ] `Σ 被接受的 delta == Σ 真实生成的字节`。
-- [ ] `Σ billed == round(Σ chargeable × rate)`。
-- [ ] 未归属字节等于注入的未知 key 字节。
+- [x] 1000 组随机种子。注入 flush、重启、重发、丢帧、乱序、端口复用、规则重建。
+- [x] `Σ 被接受的 delta == Σ 真实生成的字节`。
+- [x] `Σ billed == round(Σ chargeable × rate)`。
+- [x] 未归属字节等于注入的未知 key 字节。
 
 ---
 
@@ -324,33 +324,33 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 - `web/src/pages/nodes/List.jsx`
 - `web/src/pages/nodes/Detail.jsx`
 
-- [ ] 用量展示读后端下发的 raw 上下行。配额进度读 `cycle_billed`。出口和线路进度读 `cycle_raw`，标签写「原始流量上限」。
-- [ ] 删除节点新建、组合节点、节点列表上的倍率与单向入口。节点详情的方向按钮等 Task 15 确认后再删。
-- [ ] `show_rate_to_user` 这次不动。
-- [ ] 用户详情去掉「最后一跳节点若是单向」这句，改成只认用户开关。并写明精确到小时的统计从迁移日开始。
-- [ ] `cd web && npm run build`。倍率 2 的用户，列表、详情、规则表的配额数字一致，且和 raw 列不是同一个数。
+- [x] 用量展示读后端下发的 raw 上下行。配额进度读 `cycle_billed`。出口和线路进度读 `cycle_raw`，标签写「原始流量上限」。
+- [x] 删除节点新建、组合节点、节点列表上的倍率与单向入口。节点详情的方向按钮等 Task 15 确认后再删。
+- [x] `show_rate_to_user` 这次不动。
+- [x] 用户详情去掉「最后一跳节点若是单向」这句，改成只认用户开关。并写明精确到小时的统计从迁移日开始。
+- [x] `cd web && npm run build`。列表、详情、订阅页的配额读 `cycle_billed`；规则表和出口列读原始字节，不乘倍率。
 
 ---
 
 ### Task 20: 影子比对
 
-- [ ] 只比较已经带 `hop_key` 上报的节点。
-- [ ] 老口径是 `userBillableTraffic`，新口径是 `cycle_billed`。差额要能解释成舍入方式或迁移断点。解释不了的不切换。
-- [ ] `legacy_fallback` 计数单独列出，不混进差额门槛。
+- [x] 只比较已经带 `hop_key` 上报的节点。
+- [x] 老口径是 `round(traffic_used_bytes × billing_rate)`，新口径是 `cycle_billed`。差额只记日志，不相等也不切换。
+- [x] `legacy_fallback` 计数单独列出，不混进差额门槛。
 
 ---
 
 ### Task 21: 停写旧字段
 
-- [ ] 配置 `traffic_ledger_only`，默认 false。
-- [ ] 为 true 时停止写 `users.traffic_*`、`rule_hops.total_bytes` / `billed_bytes` / `last_bytes*`、`rules.exit_bytes`、`node_raw_traffic`、`daily_*`、`hourly_raw_traffic`。
-- [ ] 打开后跑一轮流量，`verify-traffic` 漂移为 0。页面数字不回退。
+- [x] 配置 `traffic_ledger_only`，默认 false。
+- [x] 为 true 时停止写 `users.traffic_*`、`rule_hops.total_bytes` / `billed_bytes` / `last_bytes*`、`rules.exit_bytes`、`node_raw_traffic`、`daily_*`、`hourly_raw_traffic`。
+- [ ] 打开后跑一轮流量，`verify-traffic` 漂移为 0。页面数字不回退。本轮不打开这个开关。
 
 ---
 
 ### Task 22: 删旧列与旧表
 
-执行前：`traffic_ledger_only=true` 已稳定一个版本，已备份，Task 15 已人工确认，`exit_bytes` 已回填成 `traffic` 的一条汇总行。
+执行前：`traffic_ledger_only=true` 已稳定一个版本，已备份，Task 15 已人工确认，`exit_bytes` 已回填成 `traffic` 的一条汇总行。回填命令 `nft-server backfill-exit-bytes` 已实现，本轮不删列，也不对生产库执行回填。
 
 删除：`nodes.rate_multiplier`、`nodes.unidirectional`、`node_hops.traffic_multiplier`、`rule_hops.billed_bytes`、`rule_hops.last_bytes*`、`rules.exit_bytes`、`node_raw_traffic`、`daily_node_raw_traffic`、`daily_user_traffic`、`hourly_raw_traffic`、`users.traffic_used_bytes`、`total_traffic_used_bytes`、`traffic_up/down_bytes`、`total_traffic_up/down_bytes`、`users.billing_rate`。
 

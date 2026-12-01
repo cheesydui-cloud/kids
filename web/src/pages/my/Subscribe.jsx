@@ -208,8 +208,7 @@ export default function MySubscribe() {
   }
 
   const expiresAt = account.expires_at && account.expires_at > 0 ? account.expires_at : null
-  const rate = Number(account.billing_rate)
-  const used = Math.round((account.traffic_used_bytes || 0) * (rate > 0 ? rate : 1))
+  const used = account.cycle_billed || 0
   const quota = account.traffic_quota_bytes || 0
   const empty = items.length === 0
   const expired = !!(expiresAt && isExpired(expiresAt))
@@ -229,7 +228,6 @@ export default function MySubscribe() {
   const doneRequests = requests.filter((r) => r.status !== 'open').slice(0, 3)
   const openRenew = openRequests.find((r) => r.kind === 'renew')
   const openQuota = openRequests.find((r) => r.kind === 'quota')
-  const displayRate = rate > 0 ? rate : 1
   const importBlocked = !!account.disabled || expired || quotaOut
   const blockReason = account.disabled
     ? (`账号已被禁用：${nullStr(account.disable_reason) || '请联系管理员'}`)
@@ -333,10 +331,9 @@ export default function MySubscribe() {
               <strong className="font-mono">
                 {fmtTrafficGB(used, quota)}
                 {quota > 0 && <span className="text-ink-mut font-sans font-medium"> · {pct(used, quota)}%</span>}
-                {displayRate !== 1 && <span className="sub-rate-note">已按倍率 ×{rateLabel(displayRate)}</span>}
                 <span className="block text-[12px] text-ink-mut font-sans font-medium mt-1">
-                  {account.unidirectional ? '单向' : '双向'} · 本期 ↑{fmtBytes(Math.round((account.traffic_up_bytes || 0) * displayRate))} ↓{fmtBytes(Math.round((account.traffic_down_bytes || 0) * displayRate))}
-                  {' · '}累计 ↑{fmtBytes(Math.round((account.total_traffic_up_bytes || 0) * displayRate))} ↓{fmtBytes(Math.round((account.total_traffic_down_bytes || 0) * displayRate))}
+                  {account.unidirectional ? '单向' : '双向'} · 本期 ↑{fmtBytes(account.traffic_up_bytes || 0)} ↓{fmtBytes(account.traffic_down_bytes || 0)}
+                  {' · '}累计 ↑{fmtBytes(account.total_traffic_up_bytes || 0)} ↓{fmtBytes(account.total_traffic_down_bytes || 0)}
                 </span>
               </strong>
             </div>
@@ -349,7 +346,7 @@ export default function MySubscribe() {
             </div>
           </section>
 
-          <WeekTraffic daily={data?.daily} rate={displayRate} />
+          <WeekTraffic daily={data?.daily} />
         </section>
 
         {showRequest && (
@@ -500,22 +497,18 @@ export default function MySubscribe() {
   )
 }
 
-function WeekTraffic({ daily, rate }) {
+function WeekTraffic({ daily }) {
   const rows = Array.isArray(daily) ? daily : []
   if (rows.length === 0) return null
-  const shown = rows.map((d) => Math.round((d.raw_bytes || 0) * (rate > 0 ? rate : 1)))
+  const shown = rows.map((d) => d.raw_bytes || 0)
   const max = Math.max(1, ...shown)
   const total = shown.reduce((sum, n) => sum + n, 0)
   const today = shanghaiDay()
-  const rateNote = rate > 0 && rate !== 1
   return (
     <section className="sub-week" aria-label="近 7 天用量">
       <div className="sub-nodes-head">
         <h2>近 7 天</h2>
-        <span className="text-[12px] text-ink-mut">
-          合计 {fmtBytes(total)}
-          {rateNote ? ` · 已按倍率 ×${rateLabel(rate)}` : ''}
-        </span>
+        <span className="text-[12px] text-ink-mut">合计 {fmtBytes(total)}</span>
       </div>
       <div className="sub-week-bars">
         {rows.map((d, i) => {
@@ -542,10 +535,6 @@ function shanghaiDay(date = new Date()) {
     const d = date
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
   }
-}
-
-function rateLabel(rate) {
-  return Number.isInteger(rate) ? String(rate) : String(rate)
 }
 
 function expiryText(expiresAt, expired, nowSec) {

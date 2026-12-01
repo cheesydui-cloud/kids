@@ -82,9 +82,7 @@ export default function UserDetail() {
   const nodeMap = Object.fromEntries(all_nodes.map(n => [n.id, n]))
   const isRegularUser = user.role === 'user'
   const expiresAt = user.expires_at && user.expires_at > 0 ? user.expires_at : null
-  const rate = user.billing_rate ?? 1
-  const realUsed = user.traffic_used_bytes || 0
-  const billableUsed = realUsed * rate
+  const billableUsed = user.cycle_billed || 0
   const quota = user.traffic_quota_bytes || 0
   const billablePct = quota > 0 ? Number(pct(billableUsed, quota)) : 0
   const exp = expiresAt ? expiryBadge(expiresAt) : null
@@ -153,16 +151,13 @@ export default function UserDetail() {
     ? <Badge color="amber">{disableText}</Badge>
     : <Badge color="green">正常</Badge>
 
-  // Asia/Shanghai calendar day raw traffic (0:00–23:59); billable = raw × rate.
-  const cycleUp = Math.round((user.traffic_up_bytes || 0) * (rate > 0 ? rate : 1))
-  const cycleDown = Math.round((user.traffic_down_bytes || 0) * (rate > 0 ? rate : 1))
-  const lifeUp = Math.round((user.total_traffic_up_bytes || 0) * (rate > 0 ? rate : 1))
-  const lifeDown = Math.round((user.total_traffic_down_bytes || 0) * (rate > 0 ? rate : 1))
+  const cycleUp = user.traffic_up_bytes || 0
+  const cycleDown = user.traffic_down_bytes || 0
+  const lifeUp = user.total_traffic_up_bytes || 0
+  const lifeDown = user.total_traffic_down_bytes || 0
   const todayRaw = data?.today_raw_bytes || 0
-  const todayBillable = todayRaw * rate
   const todayDay = data?.today_day || ''
   const yesterdayRaw = data?.yesterday_raw_bytes || 0
-  const yesterdayBillable = yesterdayRaw * rate
   const yesterdayDay = data?.yesterday_day || ''
   const requests = Array.isArray(data?.requests) ? data.requests : []
 
@@ -171,7 +166,7 @@ export default function UserDetail() {
       label: '流量',
       value: fmtTrafficGB(billableUsed, quota),
       tone: quota > 0 && billablePct >= 100 ? 'tone-danger' : quota > 0 && billablePct >= 90 ? 'tone-warn' : 'tone-blue',
-      title: rate !== 1 ? `累计流量 ×${rate}` : '累计流量',
+      title: '本期已计费流量',
     },
     {
       label: '规则',
@@ -285,7 +280,7 @@ export default function UserDetail() {
               </div>
             ))}
           </div>
-          <p className="mt-2 mb-0 text-[11px] text-ink-mut leading-relaxed">上行、下行从本次升级之后开始累计，不含升级前的已用。配额按{user.unidirectional ? '单向（仅出站）' : '双向（出站+入站）'}计算。最后一跳节点若是单向，这一跳只计出站。</p>
+          <p className="mt-2 mb-0 text-[11px] text-ink-mut leading-relaxed">上行、下行是原始字节，从本次升级之后开始累计，不含升级前的已用。配额按{user.unidirectional ? '单向（仅出站）' : '双向（出站+入站）'}计算，只认这个用户自己的开关。精确到小时的统计从迁移日开始，更早的只有总额。</p>
         </div>
       )}
 
@@ -296,16 +291,14 @@ export default function UserDetail() {
               <span className="text-[12px] font-bold text-ink tracking-wide">今日</span>
               <span className="text-[11px] text-ink-mut tabular-nums">{todayDay || '北京时间'} · 0:00–23:59</span>
             </div>
-            <div className="text-[18px] font-bold tabular-nums text-ink leading-tight">{fmtBytes(todayBillable)}</div>
-            {rate !== 1 && <p className="mt-1 mb-0 text-[11px] text-ink-mut">已按 ×{rate} 计入</p>}
+            <div className="text-[18px] font-bold tabular-nums text-ink leading-tight">{fmtBytes(todayRaw)}</div>
           </div>
           <div className="rounded-2xl border border-line-soft bg-surface/80 px-4 py-3">
             <div className="flex items-baseline justify-between gap-2 mb-2">
               <span className="text-[12px] font-bold text-ink tracking-wide">昨日</span>
               <span className="text-[11px] text-ink-mut tabular-nums">{yesterdayDay || '上一自然日'}</span>
             </div>
-            <div className="text-[18px] font-bold tabular-nums text-ink leading-tight">{fmtBytes(yesterdayBillable)}</div>
-            {rate !== 1 && <p className="mt-1 mb-0 text-[11px] text-ink-mut">已按 ×{rate} 计入</p>}
+            <div className="text-[18px] font-bold tabular-nums text-ink leading-tight">{fmtBytes(yesterdayRaw)}</div>
           </div>
         </div>
       )}
@@ -369,7 +362,7 @@ export default function UserDetail() {
                       <th className="w-[20%]">节点</th>
                       <th className="w-[22%]">落地</th>
                       <th className="w-[20%]">实时</th>
-                      <th className="w-[16%] text-right">{rate !== 1 ? `用量(×${rate})` : '用量'}</th>
+                      <th className="w-[16%] text-right">用量</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -394,7 +387,7 @@ export default function UserDetail() {
                               <span className="inline-block w-3" />
                               <span className="text-emerald-600">↓{fmtSpeed(sp.down)}</span>
                             </td>
-                            <td className="text-right font-mono text-[13px]">{fmtBytes(Math.round((r.exit_bytes || 0) * rate))}</td>
+                            <td className="text-right font-mono text-[13px]">{fmtBytes(r.exit_bytes || 0)}</td>
                           </tr>
                         )
                       })}
@@ -455,7 +448,6 @@ export default function UserDetail() {
           subURL={user.landing_sub_url}
           uris={user.landing_uris}
           nodes={landing_nodes}
-          billingRate={rate}
           blurred={blurred}
           embedded
           onChanged={refreshLandingForRules}
@@ -489,7 +481,7 @@ export default function UserDetail() {
                 <thead>
                   <tr>
                     <th>ID</th><th>名称</th><th>节点</th><th>落地 IP</th><th>网速</th>
-                    <th className="text-right">{rate !== 1 ? `用量(×${rate})` : '用量'}</th>
+                    <th className="text-right">用量</th>
                     <th className="text-right">操作</th>
                   </tr>
                 </thead>
@@ -571,7 +563,7 @@ export default function UserDetail() {
                             <span className="text-emerald-600">↓{fmtSpeed(sp.down)}</span>
                           </span>
                         </td>
-                        <td className="text-right font-mono text-xs">{fmtBytes(Math.round((r.exit_bytes || 0) * rate))}</td>
+                        <td className="text-right font-mono text-xs">{fmtBytes(r.exit_bytes || 0)}</td>
                         <td className="text-right">
                           <div className="inline-flex items-center gap-2.5 flex-wrap justify-end">
                             <ProbeChainButton

@@ -1,6 +1,6 @@
 import { useState, useEffect, useMemo } from 'react'
 import { api } from '../../lib/api'
-import { billedUsedBytes, fmtTrafficGB, fmtDate, fmtDateInput, expiryBadge, unixFromDateInput } from '../../lib/fmt'
+import { fmtTrafficGB, fmtDate, fmtDateInput, expiryBadge, unixFromDateInput } from '../../lib/fmt'
 import {
   fetchNodeRoles, nodeRoleKey, applyNodeRole, applyNodeRoleBatch, saveNodeRoles,
   ROLE_LANDING, ROLE_DIRECT,
@@ -102,7 +102,7 @@ function ExitNameCell({ userId, name, exit, onDone }) {
   )
 }
 
-export default function LandingSourceCard({ userId, subURL, uris, nodes, billingRate = 1, blurred: blurredProp, embedded = false, onChanged }) {
+export default function LandingSourceCard({ userId, subURL, uris, nodes, blurred: blurredProp, embedded = false, onChanged }) {
   const blurred = blurredProp ?? useBlur()
   const [url, setUrl] = useState(subURL || '')
   const [text, setText] = useState(uris || '')
@@ -274,13 +274,13 @@ export default function LandingSourceCard({ userId, subURL, uris, nodes, billing
               <thead><tr>
                 <th className="w-8"><input type="checkbox"
                   checked={preview.length > 0 && sel.size === preview.length} onChange={toggleSelAll} /></th>
-                <th>名称 <span className="font-normal text-ink-mut normal-case">（可改名）</span></th><th>协议</th><th>地址</th><th>限额</th><th>已用</th><th>到期时间</th><th className="text-right">用途</th><th className="text-right">操作</th></tr></thead>
+                <th>名称 <span className="font-normal text-ink-mut normal-case">（可改名）</span></th><th>协议</th><th>地址</th><th>原始流量上限</th><th>已用（原始）</th><th>到期时间</th><th className="text-right">用途</th><th className="text-right">操作</th></tr></thead>
               <tbody>
                 {preview.map((n, i) => {
                   const st = roleOf(n)
                   const ex = showQuotaFor(n, st)
-                  const billed = ex ? billedUsedBytes(ex.used_bytes, billingRate) : 0
-                  const exceeded = ex && ex.quota_bytes > 0 && billed >= ex.quota_bytes
+                  const rawUsed = ex ? (ex.cycle_raw || 0) : 0
+                  const exceeded = ex && ex.quota_bytes > 0 && rawUsed >= ex.quota_bytes
                   return (
                     <tr key={i}>
                       <td><input type="checkbox" checked={sel.has(i)} onChange={() => toggleSel(i)} /></td>
@@ -298,7 +298,7 @@ export default function LandingSourceCard({ userId, subURL, uris, nodes, billing
                       <td className="font-mono text-xs">
                         {ex ? (
                           <>
-                            {fmtTrafficGB(billed, ex.quota_bytes)}
+                            {fmtTrafficGB(rawUsed, ex.quota_bytes)}
                             {exceeded && <Badge color="red">已超额</Badge>}
                             <button onClick={() => resetExit(ex)}
                               className="ml-2 px-2 py-0.5 text-[11px] font-semibold rounded-md border-[1.5px] transition-all bg-transparent text-[color:var(--brand-from)] border-[color:var(--brand-from)] hover:-translate-y-px">
@@ -320,8 +320,8 @@ export default function LandingSourceCard({ userId, subURL, uris, nodes, billing
                   )
                 })}
                 {residualExits.map((ex, i) => {
-                  const billed = billedUsedBytes(ex.used_bytes, billingRate)
-                  const exceeded = ex.quota_bytes > 0 && billed >= ex.quota_bytes
+                  const rawUsed = ex.cycle_raw || 0
+                  const exceeded = ex.quota_bytes > 0 && rawUsed >= ex.quota_bytes
                   return (
                     <tr key={`residual-${i}`} className="opacity-50">
                       <td></td>
@@ -335,7 +335,7 @@ export default function LandingSourceCard({ userId, subURL, uris, nodes, billing
                       <td className="font-mono text-xs"><SensText blurred={blurred}>{ex.host}:{ex.port}</SensText></td>
                       <td><ExitQuotaForm userId={userId} exit={ex} onDone={reloadLanding} /></td>
                       <td className="font-mono text-xs">
-                        {fmtTrafficGB(billed, ex.quota_bytes)}
+                        {fmtTrafficGB(rawUsed, ex.quota_bytes)}
                         {exceeded && <Badge color="red">已超额</Badge>}
                         <button onClick={() => resetExit(ex)}
                               className="ml-2 px-2 py-0.5 text-[11px] font-semibold rounded-md border-[1.5px] transition-all bg-transparent text-[color:var(--brand-from)] border-[color:var(--brand-from)] hover:-translate-y-px">

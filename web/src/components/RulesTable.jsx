@@ -99,7 +99,7 @@ function SortableTh({ col, sort, cycleSort, children, align = 'left' }) {
   )
 }
 
-export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, onEdit, onCopy, onToggle, onRowClick, probeAllTrigger, displayRate = 1, landingExpiry, copyUsername = '' }) {
+export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, onEdit, onCopy, onToggle, onRowClick, probeAllTrigger, landingExpiry, copyUsername = '' }) {
   const isAdmin = variant === 'admin'
   const isMobile = useIsMobile()
   const [sort, setSort] = useState({ col: null, dir: null })
@@ -294,7 +294,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
                 <RuleSpeedCell ruleId={r.id} />
               </td>
               )}
-              <td className="text-right font-mono text-xs text-ink-mut">{fmtBytes(Math.round(((r.exit_bytes || 0)) * displayRate))}</td>
+              <td className="text-right font-mono text-xs text-ink-mut">{fmtBytes(r.exit_bytes || 0)}</td>
               <td className="text-right whitespace-nowrap">
                 <div className="inline-flex gap-2 justify-end items-center" onClick={e => e.stopPropagation()}>
                   <ProbeIconButton ruleId={r.id} seed={probeSeeds[r.id]} />
@@ -349,7 +349,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
                 </>
               )}
               <span className="text-ink-mut">·</span>
-              <span className="font-mono text-ink-mut">{fmtBytes(Math.round((r.exit_bytes || 0) * displayRate))}</span>
+              <span className="font-mono text-ink-mut">{fmtBytes(r.exit_bytes || 0)}</span>
             </div>
             {isAdmin && (
             <div className="text-xs text-ink-mut truncate">

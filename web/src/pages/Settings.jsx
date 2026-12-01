@@ -82,6 +82,7 @@ export default function Settings() {
     panel_skin: 'xuan',
     logo_url: '',
     show_rate_to_user: false,
+    traffic_ledger_only: false,
     pool_size: 4,
     panel_lease_hours: 24,
     cf_token_configured: false,
@@ -126,6 +127,7 @@ export default function Settings() {
         panel_skin: normalizeSkin(data.panel_skin),
         logo_url: data.logo_url || '',
         show_rate_to_user: !!data.show_rate_to_user,
+        traffic_ledger_only: !!data.traffic_ledger_only,
         pool_size: data.pool_size ?? 4,
         panel_lease_hours: data.panel_lease_hours ?? 24,
         cf_token_configured: !!data.cf_token_configured,
@@ -183,6 +185,7 @@ export default function Settings() {
         alert_clear_telegram: !!form.alert_clear_telegram,
         panel_skin: form.panel_skin,
         show_rate_to_user: form.show_rate_to_user,
+        traffic_ledger_only: !!form.traffic_ledger_only,
         pool_size: ps,
         panel_lease_hours: leaseH,
         cf_zone_name: form.cf_zone_name,
@@ -610,6 +613,15 @@ export default function Settings() {
                     <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.show_rate_to_user ? 'translate-x-6' : 'translate-x-1'}`} />
                   </button>
                   <span className="text-[13px] text-ink-mut">向普通用户展示节点/链路倍率</span>
+                </div>
+                <div className="flex items-center gap-6 mb-[22px]">
+                  <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">只记账本</label>
+                  <button type="button" role="switch" aria-checked={!!form.traffic_ledger_only}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${form.traffic_ledger_only ? 'bg-[color:var(--brand-from)]' : 'bg-gray-600'}`}
+                    onClick={() => set('traffic_ledger_only', !form.traffic_ledger_only)}>
+                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.traffic_ledger_only ? 'translate-x-6' : 'translate-x-1'}`} />
+                  </button>
+                  <span className="text-[13px] text-ink-mut">停止写入旧流量列。页面配额已经是本期已计费，打开后那些数字不会因此改掉。默认关闭。</span>
                 </div>
                 <div className="flex items-center gap-6 mb-[22px]">
                   <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">TCP 连接池</label>

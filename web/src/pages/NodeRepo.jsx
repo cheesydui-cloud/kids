@@ -6,7 +6,7 @@ import { Loading, Empty, Badge, CopyText, Modal, DateInput, Select } from '../co
 import { PageHeader, Panel, PanelToolbar, ToolbarButton, ToolbarActions, TableScroll, SearchInput } from '../components/page'
 import FolderBar, { MoveToFolderModal } from '../components/FolderBar'
 import { parseURIs, tryParseURI, extractUserPass, tryParseNaiveHTTPS, isAuthFormProtocol, buildSimpleAuthURI, rewriteRepoShareURI, repoShareHost } from '../lib/landing'
-import { billedUsedBytes, fmtDate, fmtDateInput, expiryBadge, fmtTrafficGB, unixFromDateInput } from '../lib/fmt'
+import { fmtDate, fmtDateInput, expiryBadge, fmtTrafficGB, unixFromDateInput } from '../lib/fmt'
 import { useIsMobile } from '../lib/useIsMobile'
 
 export default function NodeRepo() {
@@ -471,8 +471,8 @@ export default function NodeRepo() {
                         </td>
                         <td className="text-xs text-ink-soft">{u.name_override || u.name || '—'}</td>
                         <td className="text-xs font-mono text-ink-soft">
-                          {(u.quota_bytes > 0 || u.used_bytes > 0)
-                            ? fmtTrafficGB(billedUsedBytes(u.used_bytes, u.billing_rate), u.quota_bytes)
+                          {(u.quota_bytes > 0 || u.cycle_raw > 0)
+                            ? fmtTrafficGB(u.cycle_raw || 0, u.quota_bytes)
                             : '—'}
                         </td>
                         <td className="text-xs">{u.rule_count > 0 ? `${u.rule_count} 条` : <span className="text-ink-mut">0</span>}</td>

@@ -6,7 +6,7 @@ import { controlRemainLabel, isControlDown } from '../../lib/nodeLink'
 import { useSpeed, usePresence, useNodeSpeedValue, fmtSpeed } from '../../lib/useSpeed'
 import { useIsMobile } from '../../lib/useIsMobile'
 import { Layout, useToast } from '../../components/Layout'
-import { Loading, Empty, Badge, Modal, Confirm, NodeStackBadge, NodeBillingBadges, useConfirm, Select, CopyText, activateProps } from '../../components/ui'
+import { Loading, Empty, Badge, Modal, Confirm, NodeStackBadge, useConfirm, Select, CopyText, activateProps } from '../../components/ui'
 import { PageHeader, Panel, PanelToolbar, SearchInput, ToolbarButton, ToolbarActions, TableScroll } from '../../components/page'
 import FolderBar from '../../components/FolderBar'
 
@@ -406,7 +406,6 @@ export default function NodeList() {
                       {n.name}
                       {(n.roles & 2) !== 0 && <Badge color="blue">中间层</Badge>}
                       {n.group_name && <Badge color="blue" title="分组">{n.group_name}</Badge>}
-                      <NodeBillingBadges node={n} />
                     </span>
                     <NodeLineMeta n={n} latestVer={latest_agent_version} latestSHA={latest_agent_sha} nowSec={nowSec} leaseHours={leaseHours} />
                   </td>
@@ -469,7 +468,6 @@ export default function NodeList() {
                     {n.name}
                     {(n.roles & 2) !== 0 && <Badge color="blue">中间层</Badge>}
                     {n.group_name && <Badge color="blue">{n.group_name}</Badge>}
-                    <NodeBillingBadges node={n} />
                   </span>
                   <NodeStatus node={n} nowSec={nowSec} leaseHours={leaseHours} />
                 </div>
@@ -535,8 +533,6 @@ function AddNodeModal({ open, onClose, onDone }) {
   const [secret, setSecret] = useState('')
   const [portStart, setPortStart] = useState('10001')
   const [portEnd, setPortEnd] = useState('60000')
-  const [rateMult, setRateMult] = useState('1')
-  const [unidirectional, setUnidirectional] = useState(false)
   const [userIds, setUserIds] = useState([])
   const [loading, setLoading] = useState(false)
   // Holds the freshly created node's one-time plaintext secret + id. While set,
@@ -552,13 +548,12 @@ function AddNodeModal({ open, onClose, onDone }) {
     setLoading(true)
     try {
       const portRange = `${portStart || '10001'}-${portEnd || '60000'}`
-      const rm = parseFloat(rateMult)
       const res = await api.post('/nodes', {
-        name, secret: secret || undefined, port_range: portRange, rate_multiplier: rm >= 0 ? rm : 1, unidirectional,
+        name, secret: secret || undefined, port_range: portRange,
         user_ids: userIds.length ? userIds.map(Number) : undefined,
       })
       toast('节点已添加')
-      setName(''); setSecret(''); setPortStart('10001'); setPortEnd('60000'); setRateMult('1'); setUnidirectional(false); setUserIds([])
+      setName(''); setSecret(''); setPortStart('10001'); setPortEnd('60000'); setUserIds([])
       if (res?.secret && res?.node?.id) setCreated({ id: res.node.id, secret: res.secret })
       else if (res?.node?.id) navigate(`/nodes/${res.node.id}`)
       else onDone()
@@ -587,16 +582,6 @@ function AddNodeModal({ open, onClose, onDone }) {
           <input className="input-field" value={name} onChange={e => setName(e.target.value)} required placeholder="例如 hk-1" />
           <label className="text-[13px] font-semibold text-ink-soft">Token <span className="text-ink-mut font-normal text-xs">(可选)</span></label>
           <input className="input-field font-mono" value={secret} onChange={e => setSecret(e.target.value)} placeholder="留空则随机生成 64 位 hex" />
-          <label className="text-[13px] font-semibold text-ink-soft">倍率</label>
-          <input className="input-field font-mono" type="number" min="0" step="0.1" value={rateMult} onChange={e => setRateMult(e.target.value)} style={{ width: 100 }} />
-          <label className="text-[13px] font-semibold text-ink-soft">计费方向</label>
-          <div className="flex items-center gap-2">
-            <button type="button" onClick={() => setUnidirectional(u => !u)}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-[7px] rounded-[8px] text-[13px] font-semibold border-[1.5px] cursor-pointer transition-all hover:-translate-y-px ${unidirectional ? 'bg-surface text-[#9a6b1f] border-[#d4b07a] hover:border-[#9a6b1f]' : 'bg-surface text-[#3d6b45] border-[#7d9a7a] hover:border-[#3d6b45]'}`}>
-              {unidirectional ? '单向计费（仅出站）' : '双向计费（出站+入站）'}
-            </button>
-            <span className="text-xs text-ink-mut">当前：{unidirectional ? '单向' : '双向'}</span>
-          </div>
           <GrantUsersField users={users} value={userIds} onChange={setUserIds} />
         </div>
         <div className="flex gap-2">
@@ -927,7 +912,6 @@ function NodeOpsCell({ node }) {
 
 function CompositeNodeModal({ open, onClose, nodes, onDone }) {
   const [name, setName] = useState('')
-  const [rateMult, setRateMult] = useState('1')
   const [hops, setHops] = useState([{ node_id: '', mode: 'userspace' }])
   const [userIds, setUserIds] = useState([])
   const [loading, setLoading] = useState(false)
@@ -962,17 +946,14 @@ function CompositeNodeModal({ open, onClose, nodes, onDone }) {
     }
     setLoading(true)
     try {
-      const rm = parseFloat(rateMult)
       const res = await api.post('/nodes', {
         name,
         node_type: 'composite',
-        rate_multiplier: rm >= 0 ? rm : 1,
         hops: hops.map(h => ({ node_id: Number(h.node_id), mode: h.mode })),
         user_ids: userIds.length ? userIds.map(Number) : undefined,
       })
       toast('组合节点已创建')
       setName('')
-      setRateMult('1')
       setHops([{ node_id: '', mode: 'userspace' }])
       setUserIds([])
       if (res?.node?.id) navigate(`/nodes/${res.node.id}`)
@@ -986,8 +967,6 @@ function CompositeNodeModal({ open, onClose, nodes, onDone }) {
         <div className="grid grid-cols-[140px_1fr] gap-4 items-center">
           <label className="text-[13px] font-semibold text-ink-soft">名称</label>
           <input className="input-field" value={name} onChange={e => setName(e.target.value)} required placeholder="例如 hk-jp-chain" />
-          <label className="text-[13px] font-semibold text-ink-soft">倍率</label>
-          <input className="input-field font-mono" type="number" min="0" step="0.1" value={rateMult} onChange={e => setRateMult(e.target.value)} style={{ width: 100 }} />
           <GrantUsersField users={users} value={userIds} onChange={setUserIds} />
         </div>
 
