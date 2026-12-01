@@ -214,6 +214,10 @@ type RuleHop struct {
 	LastBytesDown int64  `json:"last_bytes_down"`
 	TotalBytes    int64  `json:"total_bytes"`
 	BilledBytes   int64  `json:"billed_bytes"`
+	// HopKey is this hop's identity. It is random so a rebuilt hop on the same
+	// port cannot be mistaken for the hop it replaced. Empty means a fixture
+	// or an old writer omitted it; empty is not an identity.
+	HopKey string `json:"hop_key"`
 }
 
 func RandToken(n int) string {
@@ -222,6 +226,12 @@ func RandToken(n int) string {
 		panic("crypto/rand: " + err.Error())
 	}
 	return hex.EncodeToString(b)
+}
+
+// NewHopKey is the identity minted when a hop row is created. Eight random
+// bytes encode to 16 hex characters, matching the migration backfill.
+func NewHopKey() string {
+	return RandToken(8)
 }
 
 // HashToken derives the at-rest form of a bearer credential (session cookie or
@@ -975,7 +985,7 @@ func scanRule(r rowScanner) (*Rule, error) {
 	return rl, nil
 }
 
-const ruleHopCols = `id,rule_id,position,node_id,proto,listen_port,target_host,target_port,mode,comment,last_bytes,last_bytes_up,last_bytes_down,total_bytes,billed_bytes,via_node_id`
+const ruleHopCols = `id,rule_id,position,node_id,proto,listen_port,target_host,target_port,mode,comment,last_bytes,last_bytes_up,last_bytes_down,total_bytes,billed_bytes,via_node_id,hop_key`
 
 // ListRuleHopsByRuleIDs loads all requested rule hops in one ordered query.
 // List endpoints use this instead of issuing a pair of queries per rule.
@@ -1010,7 +1020,7 @@ func ListRuleHopsByRuleIDs(d DBTX, ruleIDs []int64) (map[int64][]*RuleHop, error
 
 func scanRuleHop(r rowScanner) (*RuleHop, error) {
 	h := &RuleHop{}
-	if err := r.Scan(&h.ID, &h.RuleID, &h.Position, &h.NodeID, &h.Proto, &h.ListenPort, &h.TargetHost, &h.TargetPort, &h.Mode, &h.Comment, &h.LastBytes, &h.LastBytesUp, &h.LastBytesDown, &h.TotalBytes, &h.BilledBytes, &h.ViaNodeID); err != nil {
+	if err := r.Scan(&h.ID, &h.RuleID, &h.Position, &h.NodeID, &h.Proto, &h.ListenPort, &h.TargetHost, &h.TargetPort, &h.Mode, &h.Comment, &h.LastBytes, &h.LastBytesUp, &h.LastBytesDown, &h.TotalBytes, &h.BilledBytes, &h.ViaNodeID, &h.HopKey); err != nil {
 		return nil, err
 	}
 	return h, nil

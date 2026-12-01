@@ -788,8 +788,8 @@ func RegenerateRule(tx DBTX, r *Rule, hops []HopInput, avoid map[int64]int) (str
 		if fwdComment == "" {
 			fwdComment = fmt.Sprintf("链路 %s · 第%d跳", r.Name, i+1)
 		}
-		if _, err := tx.Exec(`INSERT INTO rule_hops(rule_id,position,node_id,proto,listen_port,target_host,target_port,mode,comment,via_node_id) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			r.ID, i, h.nodeID, r.Proto, ports[i], targetHost, targetPort, h.mode, fwdComment, h.viaNodeID); err != nil {
+		if _, err := tx.Exec(`INSERT INTO rule_hops(rule_id,position,node_id,proto,listen_port,target_host,target_port,mode,comment,via_node_id,hop_key) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+			r.ID, i, h.nodeID, r.Proto, ports[i], targetHost, targetPort, h.mode, fwdComment, h.viaNodeID, NewHopKey()); err != nil {
 			return "", "", nil, err
 		}
 		affected[h.nodeID] = true
