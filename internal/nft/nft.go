@@ -35,6 +35,12 @@ type Rule struct {
 	// Mode selects the data plane for this forward: "" / "kernel" = nftables
 	// DNAT (zero-copy); "userspace" = the embedded TCP split-relay (TCP only).
 	Mode string `json:"mode,omitempty"`
+	// HopKey is this hop's stable identity. It rides on apply_ruleset so the
+	// agent can tag counter samples after a port is reused. Empty is not an
+	// identity. Unlike RuleName and OwnerName it stays in the ruleset
+	// revision: a new key must be pushed before the next sample, or the
+	// agent keeps tagging bytes with the previous hop.
+	HopKey string `json:"hop_key,omitempty"`
 	// RuleID/RuleName/OwnerName are panel-side metadata: when a rule
 	// belongs to a relay rule they identify it so the TUI can show the
 	// owning rule and gate which fields are locally editable; OwnerName

@@ -578,6 +578,7 @@ func buildRulesChecked(d *sql.DB, ruleHops []*db.RuleHop) ([]nft.Rule, error) {
 			DestPort: rh.TargetPort,
 			Comment:  rh.Comment,
 			Mode:     rh.Mode,
+			HopKey:   rh.HopKey,
 			HopCount: hopCounts[rh.RuleID],
 		}
 		if r := ruleMap[rh.RuleID]; r != nil {
@@ -617,7 +618,8 @@ func buildRulesChecked(d *sql.DB, ruleHops []*db.RuleHop) ([]nft.Rule, error) {
 //
 // Rule metadata is panel-side display info, not part of the data plane;
 // exclude it so a rule rename does not force a redundant re-apply on
-// reconnecting nodes.
+// reconnecting nodes. HopKey stays in the hash: it is the hop's identity,
+// and the agent must receive a new key before it tags the next sample.
 func computeRev(rules []nft.Rule) string {
 	bare := make([]nft.Rule, len(rules))
 	for i, r := range rules {
