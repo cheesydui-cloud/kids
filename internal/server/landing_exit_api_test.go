@@ -69,13 +69,13 @@ func TestAPILandingExitQuotaLifecycle(t *testing.T) {
 	}
 
 	// reset
-	d.Exec(`UPDATE user_landing_exits SET used_bytes=999 WHERE user_id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET used_bytes=999, cycle_raw=999 WHERE user_id=?`, uid)
 	if rec = adminPost(t, s, admin, "/api/users/"+itoa(uid)+"/landing-exits/reset",
 		map[string]any{"host": "1.2.3.4", "port": 443}); rec.Code != http.StatusOK {
 		t.Fatalf("reset: %d %s", rec.Code, rec.Body.String())
 	}
 	exits, _ = db.ListUserLandingExits(d, uid)
-	if exits[0].UsedBytes != 0 {
+	if exits[0].UsedBytes != 0 || exits[0].CycleRaw != 0 {
 		t.Fatalf("reset did not zero: %+v", exits[0])
 	}
 

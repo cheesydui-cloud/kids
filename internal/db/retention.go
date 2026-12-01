@@ -39,6 +39,15 @@ func CleanupHistory(d *sql.DB, p RetentionPolicy, now time.Time) error {
 		if _, err := tx.Exec(`DELETE FROM hourly_raw_traffic WHERE hour < ?`, cutoff); err != nil {
 			return fmt.Errorf("cleanup hourly traffic: %w", err)
 		}
+		if _, err := tx.Exec(`DELETE FROM traffic WHERE hour < ?`, cutoff); err != nil {
+			return fmt.Errorf("cleanup traffic ledger: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM traffic_node WHERE hour < ?`, cutoff); err != nil {
+			return fmt.Errorf("cleanup node traffic ledger: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM traffic_unattributed WHERE hour < ?`, cutoff); err != nil {
+			return fmt.Errorf("cleanup unattributed traffic: %w", err)
+		}
 	}
 	if p.DailyTrafficDays > 0 {
 		cutoff := dayKey(now.Add(-time.Duration(p.DailyTrafficDays) * 24 * time.Hour))

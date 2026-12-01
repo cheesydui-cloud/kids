@@ -31,6 +31,16 @@ func TestAddUserNodeTraffic(t *testing.T) {
 	if g.TrafficUsedBytes != 1500 {
 		t.Fatalf("want 1500, got %d", g.TrafficUsedBytes)
 	}
+	if _, err := d.Exec(`UPDATE user_nodes SET cycle_raw=1500 WHERE user_id=? AND node_id=?`, uid, nid); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetUserNodeTraffic(d, uid, nid); err != nil {
+		t.Fatal(err)
+	}
+	g, _ = GetNodeGrant(d, uid, nid)
+	if g.TrafficUsedBytes != 0 || g.CycleRaw != 0 {
+		t.Fatalf("grant reset used=%d cycle_raw=%d", g.TrafficUsedBytes, g.CycleRaw)
+	}
 }
 
 func TestResetAllUserTraffic(t *testing.T) {
@@ -196,6 +206,90 @@ func TestCheckAndResetTrafficCycle(t *testing.T) {
 	}
 }
 
+// A cycle rollover clears the five materialized counters and moves
+// cycle_start. Lifetime billed and the hourly ledger stay. A full admin
+// reset also clears lifetime billed. Neither path touches rules.exit_bytes.
+func TestCycleResetKeepsLedgerAndLifetimeBilled(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	nid := createTestNode(t, d, "keep")
+	grantNode(t, d, uid, nid)
+	past := now() - 31*86400
+	if _, err := d.Exec(`UPDATE users SET traffic_reset_days=30, created_at=?, cycle_billed=50, total_billed=80, cycle_carry=250, cycle_start=1 WHERE id=?`, past, uid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE user_nodes SET cycle_raw=40, traffic_used_bytes=40 WHERE user_id=? AND node_id=?`, uid, nid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO user_landing_exits(user_id, host, port, present, used_bytes, cycle_raw) VALUES (?, 'exit.example', 443, 1, 9, 9)`, uid); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.Exec(`INSERT INTO rules(node_id, owner_id, name, proto, exit_host, exit_port, exit_bytes, created_at) VALUES (?,?, 'r', 'tcp', '8.8.8.8', 443, 1234, 0)`, nid, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ruleID, _ := res.LastInsertId()
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES ('2020-01-01T00', ?, ?, 10, 20, 30)`, uid, ruleID); err != nil {
+		t.Fatal(err)
+	}
+
+	u, _ := GetUserByID(d, uid)
+	reset, err := CheckAndResetTrafficCycle(d, u)
+	if err != nil || !reset {
+		t.Fatalf("reset=%v err=%v", reset, err)
+	}
+	u, _ = GetUserByID(d, uid)
+	if u.CycleBilled != 0 || u.CycleCarry != 0 {
+		t.Fatalf("cycle counters billed=%d carry=%d", u.CycleBilled, u.CycleCarry)
+	}
+	if u.TotalBilled != 80 {
+		t.Fatalf("total_billed = %d, want 80", u.TotalBilled)
+	}
+	if u.CycleStart <= 1 {
+		t.Fatalf("cycle_start = %d, want it moved forward", u.CycleStart)
+	}
+	g, _ := GetNodeGrant(d, uid, nid)
+	if g.CycleRaw != 0 {
+		t.Fatalf("line cycle_raw = %d", g.CycleRaw)
+	}
+	var exitRaw, billed, exitBytes int64
+	if err := d.QueryRow(`SELECT cycle_raw FROM user_landing_exits WHERE user_id=?`, uid).Scan(&exitRaw); err != nil {
+		t.Fatal(err)
+	}
+	if exitRaw != 0 {
+		t.Fatalf("exit cycle_raw = %d", exitRaw)
+	}
+	if err := d.QueryRow(`SELECT billed FROM traffic WHERE user_id=? AND rule_id=?`, uid, ruleID).Scan(&billed); err != nil {
+		t.Fatal(err)
+	}
+	if billed != 30 {
+		t.Fatalf("ledger billed = %d", billed)
+	}
+	if err := d.QueryRow(`SELECT exit_bytes FROM rules WHERE id=?`, ruleID).Scan(&exitBytes); err != nil {
+		t.Fatal(err)
+	}
+	if exitBytes != 1234 {
+		t.Fatalf("exit_bytes = %d", exitBytes)
+	}
+
+	if _, err := d.Exec(`UPDATE users SET total_billed=80, cycle_billed=5 WHERE id=?`, uid); err != nil {
+		t.Fatal(err)
+	}
+	if err := ResetAllUserTraffic(d, uid); err != nil {
+		t.Fatal(err)
+	}
+	u, _ = GetUserByID(d, uid)
+	if u.TotalBilled != 0 || u.CycleBilled != 0 {
+		t.Fatalf("full reset billed cycle=%d total=%d", u.CycleBilled, u.TotalBilled)
+	}
+	if err := d.QueryRow(`SELECT billed FROM traffic WHERE user_id=?`, uid).Scan(&billed); err != nil || billed != 30 {
+		t.Fatalf("ledger after full reset = %d err=%v", billed, err)
+	}
+	if err := d.QueryRow(`SELECT exit_bytes FROM rules WHERE id=?`, ruleID).Scan(&exitBytes); err != nil || exitBytes != 1234 {
+		t.Fatalf("exit_bytes after full reset = %d err=%v", exitBytes, err)
+	}
+}
+
 func TestParseBusinessDateEndShanghaiEOD(t *testing.T) {
 	got, err := ParseBusinessDateEnd("2026-08-15")
 	if err != nil {
@@ -264,7 +358,7 @@ func TestNodesExceedingQuota(t *testing.T) {
 	grantNode(t, d, uid, n2)
 
 	// set n1 quota=1000, used=1000 (exactly at limit = exceeded)
-	d.Exec(`UPDATE user_nodes SET traffic_quota_bytes=1000, traffic_used_bytes=1000 WHERE user_id=? AND node_id=?`, uid, n1)
+	d.Exec(`UPDATE user_nodes SET traffic_quota_bytes=1000, cycle_raw=1000 WHERE user_id=? AND node_id=?`, uid, n1)
 	// n2 no quota (0)
 	exceeded, err := NodesExceedingQuota(d, uid)
 	if err != nil {
@@ -322,7 +416,7 @@ func TestActiveRuleHopsForPushCompositeQuota(t *testing.T) {
 	}
 
 	// Exceed the composite node's quota.
-	d.Exec(`UPDATE user_nodes SET traffic_used_bytes=1000 WHERE user_id=? AND node_id=?`, uid, compID)
+	d.Exec(`UPDATE user_nodes SET cycle_raw=1000 WHERE user_id=? AND node_id=?`, uid, compID)
 
 	// After quota is hit: hop must be excluded.
 	hops, err = ActiveRuleHopsForPush(d, physID)
@@ -512,10 +606,10 @@ func TestTodayUserRawTrafficBytesNoRate(t *testing.T) {
 	d := openTestDB(t)
 	a := createTestUser(t, d)
 	b := createTestUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET billing_rate=2, traffic_used_bytes=100 WHERE id=?`, a); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate=2, traffic_used_bytes=100, cycle_billed=200 WHERE id=?`, a); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE users SET billing_rate=3, traffic_used_bytes=40 WHERE id=?`, b); err != nil {
+	if _, err := d.Exec(`UPDATE users SET billing_rate=3, traffic_used_bytes=40, cycle_billed=120 WHERE id=?`, b); err != nil {
 		t.Fatal(err)
 	}
 	if err := AddUserDailyTraffic(d, a, 100); err != nil {

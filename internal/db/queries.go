@@ -50,6 +50,15 @@ type User struct {
 	TrafficDownBytes      int64 `json:"traffic_down_bytes"`
 	TotalTrafficUpBytes   int64 `json:"total_traffic_up_bytes"`
 	TotalTrafficDownBytes int64 `json:"total_traffic_down_bytes"`
+	// BillingRateMilli is BillingRate in thousandths. CycleBilled is the
+	// quota counter for the window that started at CycleStart. CycleCarry
+	// holds the unused remainder so rounding is exact across batches.
+	// TotalBilled survives a cycle reset.
+	BillingRateMilli int64 `json:"billing_rate_milli"`
+	CycleStart       int64 `json:"cycle_start"`
+	CycleCarry       int64 `json:"cycle_carry"`
+	CycleBilled      int64 `json:"cycle_billed"`
+	TotalBilled      int64 `json:"total_billed"`
 	// GroupID is the folder the user sits in (0 = ungrouped). GroupName is a
 	// denormalized label kept in sync for display and legacy clients.
 	GroupID   int64  `json:"group_id"`
@@ -271,7 +280,7 @@ func CreateUser(d *sql.DB, username, pwHash, role string) (int64, error) {
 func scanUser(r rowScanner) (*User, error) {
 	u := &User{}
 	var disabled, unidirectional int
-	if err := r.Scan(&u.ID, &u.Username, &u.PwHash, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficUsedBytes, &u.TotalTrafficUsedBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.BillingRate, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.TrafficUpBytes, &u.TrafficDownBytes, &u.TotalTrafficUpBytes, &u.TotalTrafficDownBytes); err != nil {
+	if err := r.Scan(&u.ID, &u.Username, &u.PwHash, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficUsedBytes, &u.TotalTrafficUsedBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.BillingRate, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.TrafficUpBytes, &u.TrafficDownBytes, &u.TotalTrafficUpBytes, &u.TotalTrafficDownBytes, &u.BillingRateMilli, &u.CycleStart, &u.CycleCarry, &u.CycleBilled, &u.TotalBilled); err != nil {
 		return nil, err
 	}
 	u.Disabled = disabled == 1
@@ -282,7 +291,7 @@ func scanUser(r rowScanner) (*User, error) {
 func scanUserPublic(r rowScanner) (*User, error) {
 	u := &User{}
 	var disabled, unidirectional int
-	if err := r.Scan(&u.ID, &u.Username, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficUsedBytes, &u.TotalTrafficUsedBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.BillingRate, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.TrafficUpBytes, &u.TrafficDownBytes, &u.TotalTrafficUpBytes, &u.TotalTrafficDownBytes); err != nil {
+	if err := r.Scan(&u.ID, &u.Username, &u.Role, &disabled, &u.DisableReason, &u.MaxForwards, &u.TrafficQuotaBytes, &u.TrafficUsedBytes, &u.TotalTrafficUsedBytes, &u.TrafficResetDays, &u.LastTrafficResetAt, &u.CreatedAt, &u.ExpiresAt, &u.SpeedLimitMBytes, &u.LandingSubURL, &u.LandingURIs, &u.AdminNote, &u.BillingRate, &u.GroupName, &u.GroupID, &u.SortOrder, &unidirectional, &u.TrafficUpBytes, &u.TrafficDownBytes, &u.TotalTrafficUpBytes, &u.TotalTrafficDownBytes, &u.BillingRateMilli, &u.CycleStart, &u.CycleCarry, &u.CycleBilled, &u.TotalBilled); err != nil {
 		return nil, err
 	}
 	u.Disabled = disabled == 1
@@ -290,7 +299,7 @@ func scanUserPublic(r rowScanner) (*User, error) {
 	return u, nil
 }
 
-const userDirectionCols = `, unidirectional, traffic_up_bytes, traffic_down_bytes, total_traffic_up_bytes, total_traffic_down_bytes`
+const userDirectionCols = `, unidirectional, traffic_up_bytes, traffic_down_bytes, total_traffic_up_bytes, total_traffic_down_bytes, billing_rate_milli, cycle_start, cycle_carry, cycle_billed, total_billed`
 
 const userCols = `id, username, pw_hash, role, disabled, disable_reason, max_forwards, traffic_quota_bytes, traffic_used_bytes, total_traffic_used_bytes, traffic_reset_days, last_traffic_reset_at, created_at, expires_at, speed_limit_mbytes, landing_sub_url, landing_uris, admin_note, billing_rate, group_name, group_id, sort_order` + userDirectionCols
 
@@ -433,9 +442,9 @@ func CreateSession(d *sql.DB, userID int64, ttl time.Duration) (string, error) {
 	return token, nil
 }
 
-const userColsQualified = `u.id, u.username, u.pw_hash, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_used_bytes, u.total_traffic_used_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.billing_rate, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.traffic_up_bytes, u.traffic_down_bytes, u.total_traffic_up_bytes, u.total_traffic_down_bytes`
+const userColsQualified = `u.id, u.username, u.pw_hash, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_used_bytes, u.total_traffic_used_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.billing_rate, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.traffic_up_bytes, u.traffic_down_bytes, u.total_traffic_up_bytes, u.total_traffic_down_bytes, u.billing_rate_milli, u.cycle_start, u.cycle_carry, u.cycle_billed, u.total_billed`
 
-const userPublicColsQualified = `u.id, u.username, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_used_bytes, u.total_traffic_used_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.billing_rate, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.traffic_up_bytes, u.traffic_down_bytes, u.total_traffic_up_bytes, u.total_traffic_down_bytes`
+const userPublicColsQualified = `u.id, u.username, u.role, u.disabled, u.disable_reason, u.max_forwards, u.traffic_quota_bytes, u.traffic_used_bytes, u.total_traffic_used_bytes, u.traffic_reset_days, u.last_traffic_reset_at, u.created_at, u.expires_at, u.speed_limit_mbytes, u.landing_sub_url, u.landing_uris, u.admin_note, u.billing_rate, u.group_name, u.group_id, u.sort_order, u.unidirectional, u.traffic_up_bytes, u.traffic_down_bytes, u.total_traffic_up_bytes, u.total_traffic_down_bytes, u.billing_rate_milli, u.cycle_start, u.cycle_carry, u.cycle_billed, u.total_billed`
 
 func GetSessionUser(d *sql.DB, token string) (*User, error) {
 	return scanUser(d.QueryRow(`
@@ -1058,9 +1067,8 @@ func ExpiredUserNodeIDs(d *sql.DB) ([]int64, error) {
 }
 
 func ActiveRuleHopsForPush(d *sql.DB, nodeID int64) ([]*RuleHop, error) {
-	// Billable traffic matches the account UI: used × billing_rate (rate ≤ 0 → 1).
-	// Exclude over-quota owners even if the disable flag has not been written yet,
-	// so a race between counter flush and enforceUserQuota cannot leave rules live.
+	// Account quota reads cycle_billed. Line and exit quotas read cycle_raw,
+	// which is raw bytes and is not scaled by the billing rate.
 	//
 	// One exclusion set replaces six correlated NOT EXISTS probes. Any exhausted
 	// per-grant segment drops the whole rule. Ownerless rules survive the user
@@ -1074,21 +1082,20 @@ func ActiveRuleHopsForPush(d *sql.DB, nodeID int64) ([]*RuleHop, error) {
 		  UNION
 		  SELECT r.id FROM rules r JOIN users u ON u.id = r.owner_id
 		  WHERE u.traffic_quota_bytes > 0
-		    AND CAST(ROUND(u.traffic_used_bytes * CASE WHEN u.billing_rate > 0 THEN u.billing_rate ELSE 1.0 END) AS INTEGER) >= u.traffic_quota_bytes
+		    AND u.cycle_billed >= u.traffic_quota_bytes
 		  UNION
 		  SELECT rh2.rule_id FROM rule_hops rh2
 		  JOIN rules r2 ON r2.id = rh2.rule_id
 		  JOIN user_nodes un ON un.user_id = r2.owner_id AND un.node_id = rh2.via_node_id
 		  WHERE un.traffic_quota_bytes > 0
-		    AND un.traffic_used_bytes >= un.traffic_quota_bytes
+		    AND un.cycle_raw >= un.traffic_quota_bytes
 		  UNION
 		  SELECT r4.id FROM rules r4
-		  JOIN users u4 ON u4.id = r4.owner_id
 		  JOIN user_landing_exits ule ON ule.user_id = r4.owner_id
 		    AND ule.host = r4.exit_host AND ule.port = r4.exit_port
 		  WHERE ule.present = 1
 		    AND ule.quota_bytes > 0
-		    AND CAST(ROUND(ule.used_bytes * CASE WHEN u4.billing_rate > 0 THEN u4.billing_rate ELSE 1.0 END) AS INTEGER) >= ule.quota_bytes
+		    AND ule.cycle_raw >= ule.quota_bytes
 		  UNION
 		  SELECT r5.id FROM rules r5
 		  JOIN user_landing_exits ule2 ON ule2.user_id = r5.owner_id

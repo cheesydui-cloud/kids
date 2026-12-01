@@ -22,6 +22,9 @@ func TestCounterSamplesRollbackOnFailedSend(t *testing.T) {
 	if len(samples) != 1 || samples[0].BytesUp != 100 || samples[0].BytesDown != 50 {
 		t.Fatalf("first sample = %+v, want up=100 down=50", samples)
 	}
+	if samples[0].CumUp == nil || *samples[0].CumUp != 100 || samples[0].CumDown == nil || *samples[0].CumDown != 50 {
+		t.Fatalf("first sample must also carry kernel totals, got %+v", samples[0])
+	}
 
 	// Simulate a failed send: roll the deltas back.
 	d.reAddCounters(samples)

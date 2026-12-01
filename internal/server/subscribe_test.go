@@ -181,8 +181,10 @@ func TestSubscribeCollectsRelayAndDirect(t *testing.T) {
 func TestSubscribeUserinfoUsesBillingRate(t *testing.T) {
 	d := openDB(t)
 	uid, cookie, _ := seedSubUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET traffic_used_bytes=?, traffic_quota_bytes=?, billing_rate=?, expires_at=? WHERE id=?`,
-		1000, 10_000, 2.0, int64(1_800_000_000), uid); err != nil {
+	// The subscription header reads cycle_billed. That column is the scaled
+	// figure; the JSON field below still reports the raw traffic_used_bytes.
+	if _, err := d.Exec(`UPDATE users SET traffic_used_bytes=?, cycle_billed=?, traffic_quota_bytes=?, billing_rate=?, expires_at=? WHERE id=?`,
+		1000, 2000, 10_000, 2.0, int64(1_800_000_000), uid); err != nil {
 		t.Fatal(err)
 	}
 	s := newServer(t, d)
@@ -555,7 +557,7 @@ func TestSubscribeRejectsMissingToken(t *testing.T) {
 func TestSubscribeQuotaExplainsWhyEntryIsDead(t *testing.T) {
 	d := openDB(t)
 	uid, cookie, n := seedSubUser(t, d)
-	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=100, traffic_used_bytes=100 WHERE id=?`, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=100, traffic_used_bytes=100, cycle_billed=100 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.Exec(`UPDATE nodes SET online=1, last_seen=? WHERE id=?`, time.Now().Unix(), n.ID); err != nil {

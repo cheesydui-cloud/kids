@@ -28,6 +28,18 @@ func TestCleanupHistoryOnlyRemovesExpiredOperationalRows(t *testing.T) {
 	if _, err := d.Exec(`INSERT INTO hourly_raw_traffic(hour, raw_bytes) VALUES (?,?)`, keepHour, 2); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES (?,?,?,?,?,?)`, oldHour, uid, 1, 1, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic(hour, user_id, rule_id, up, down, billed) VALUES (?,?,?,?,?,?)`, keepHour, uid, 1, 3, 0, 3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES (?,?,?,?)`, oldHour, nid, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO traffic_node(hour, node_id, up, down) VALUES (?,?,?,?)`, keepHour, nid, 4, 0); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`INSERT INTO daily_user_traffic(day, user_id, raw_bytes) VALUES (?,?,?)`, oldDay, uid, 3); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +81,24 @@ func TestCleanupHistoryOnlyRemovesExpiredOperationalRows(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("new hourly row count = %d, want 1", count)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE hour=?`, oldHour).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("old traffic ledger row remains: %d", count)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic WHERE hour=?`, keepHour).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("kept traffic ledger row count = %d, want 1", count)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM traffic_node WHERE hour=?`, oldHour).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("old traffic_node row remains: %d", count)
 	}
 	if err := d.QueryRow(`SELECT COUNT(*) FROM daily_user_traffic WHERE day=?`, oldDay).Scan(&count); err != nil {
 		t.Fatal(err)

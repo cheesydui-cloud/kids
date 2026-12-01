@@ -159,12 +159,25 @@ type CounterSample struct {
 	// HopKey is the hop identity the agent had for this port before the
 	// sample. Empty means the agent had no identity for that port; the
 	// panel must not guess one from the port.
-	HopKey   string `json:"hop_key,omitempty"`
-	BytesUp  int64  `json:"up"`
-	BytesDown int64 `json:"down"`
+	HopKey string `json:"hop_key,omitempty"`
+	// CumUp and CumDown are kernel absolute totals. Pointers, not values:
+	// a zero total is a real reading, and omitempty on an int64 would drop
+	// it so the panel could not tell a cumulative frame from a legacy delta.
+	// When either pointer is set the panel diffs against its own cursor and
+	// ignores up/down for billing.
+	CumUp     *int64 `json:"cum_up,omitempty"`
+	CumDown   *int64 `json:"cum_down,omitempty"`
+	BytesUp   int64  `json:"up"`
+	BytesDown int64  `json:"down"`
 	// BytesDelta is the legacy field sent by pre-v0.33 agents that do not
 	// distinguish direction. The server falls back to it when up+down is zero.
 	BytesDelta int64 `json:"bytes_delta,omitempty"`
+}
+
+// Cumulative reports whether this sample carries kernel absolute totals.
+// A frame that sets either pointer is cumulative even when the total is zero.
+func (s CounterSample) Cumulative() bool {
+	return s.CumUp != nil || s.CumDown != nil
 }
 
 type Counters struct {

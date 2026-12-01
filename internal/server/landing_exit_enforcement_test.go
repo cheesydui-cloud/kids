@@ -11,8 +11,9 @@ import (
 // seedLandingExit materializes one present exit row with the given ledger.
 func seedLandingExit(t *testing.T, d *sql.DB, uid int64, host string, port int, quota, used int64) {
 	t.Helper()
-	if _, err := d.Exec(`INSERT INTO user_landing_exits(user_id, host, port, present, quota_bytes, used_bytes) VALUES (?,?,?,1,?,?)`,
-		uid, host, port, quota, used); err != nil {
+	// Exit quota reads cycle_raw. used_bytes remains the shadow column.
+	if _, err := d.Exec(`INSERT INTO user_landing_exits(user_id, host, port, present, quota_bytes, used_bytes, cycle_raw) VALUES (?,?,?,1,?,?,?)`,
+		uid, host, port, quota, used, used); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -47,7 +48,9 @@ func TestExitQuotaExclusion(t *testing.T) {
 	}
 }
 
-func TestExitQuotaExclusionAppliesBillingRate(t *testing.T) {
+// Exit quota compares cycle_raw with the cap. The account rate must not push
+// a raw counter that is still under the cap over it.
+func TestExitQuotaExclusionIgnoresBillingRate(t *testing.T) {
 	d := openDB(t)
 	uid, _ := loginAsUser(t, d, 100)
 	n1, _ := db.CreateNode(d, "exr", "", "")
@@ -55,12 +58,13 @@ func TestExitQuotaExclusionAppliesBillingRate(t *testing.T) {
 	db.GrantNode(d, uid, n1.ID, 10, 0)
 	createTestRuleDirectNode(t, d, uid, n1.ID)
 	seedLandingExit(t, d, uid, "8.8.8.8", 443, 1000, 600)
+	d.Exec(`UPDATE users SET billing_rate=5 WHERE id=?`, uid)
 	if hops, _ := db.ActiveRuleHopsForPush(d, n1.ID); len(hops) != 1 {
-		t.Fatalf("raw 600 of 1000 at rate 1 must stay, got %d hops", len(hops))
+		t.Fatalf("raw 600 of 1000 must stay even at rate 5, got %d hops", len(hops))
 	}
-	d.Exec(`UPDATE users SET billing_rate=2 WHERE id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET cycle_raw=1000 WHERE user_id=?`, uid)
 	if hops, _ := db.ActiveRuleHopsForPush(d, n1.ID); len(hops) != 0 {
-		t.Fatalf("600×2 of 1000 must exclude, got %d hops", len(hops))
+		t.Fatalf("raw 1000 of 1000 must exclude, got %d hops", len(hops))
 	}
 }
 

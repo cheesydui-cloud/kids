@@ -23,6 +23,9 @@ type UserNode struct {
 	RateLimitMBytes int64 `json:"rate_limit_mbytes"`
 	RateMbps        int64 `json:"rate_mbps"`
 	GrantedAt       int64 `json:"granted_at"`
+	// CycleRaw is the line quota counter: bytes observed at the segment-first
+	// hop, uplink plus downlink, with no billing rate applied.
+	CycleRaw int64 `json:"cycle_raw"`
 }
 
 // CreateNodeHops inserts ordered hops for a composite node.
@@ -98,9 +101,9 @@ func RevokeNode(d *sql.DB, userID, nodeID int64) error {
 }
 
 func GetNodeGrant(d *sql.DB, userID, nodeID int64) (*UserNode, error) {
-	row := d.QueryRow(`SELECT user_id, node_id, max_forwards, traffic_quota_bytes, traffic_used_bytes, rate_limit_mbytes, rate_mbps, granted_at FROM user_nodes WHERE user_id=? AND node_id=?`, userID, nodeID)
+	row := d.QueryRow(`SELECT user_id, node_id, max_forwards, traffic_quota_bytes, traffic_used_bytes, rate_limit_mbytes, rate_mbps, granted_at, cycle_raw FROM user_nodes WHERE user_id=? AND node_id=?`, userID, nodeID)
 	g := &UserNode{}
-	if err := row.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt); err != nil {
+	if err := row.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw); err != nil {
 		return nil, err
 	}
 	return g, nil
@@ -108,7 +111,7 @@ func GetNodeGrant(d *sql.DB, userID, nodeID int64) (*UserNode, error) {
 
 func scanUserNode(r rowScanner) (*UserNode, error) {
 	g := &UserNode{}
-	if err := r.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt); err != nil {
+	if err := r.Scan(&g.UserID, &g.NodeID, &g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw); err != nil {
 		return nil, err
 	}
 	return g, nil
@@ -119,7 +122,7 @@ func scanUserNode(r rowScanner) (*UserNode, error) {
 func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 	rows, err := d.Query(`
 		SELECT `+nodeCols+`,
-		       g.max_forwards, g.traffic_quota_bytes, g.traffic_used_bytes, g.rate_limit_mbytes, g.rate_mbps, g.granted_at
+		       g.max_forwards, g.traffic_quota_bytes, g.traffic_used_bytes, g.rate_limit_mbytes, g.rate_mbps, g.granted_at, g.cycle_raw
 		FROM nodes n JOIN user_nodes g ON g.node_id = n.id
 		WHERE g.user_id = ? ORDER BY n.sort_order, n.id`, userID)
 	if err != nil {
@@ -148,7 +151,7 @@ func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 			&n.CFLastSyncAt, &n.CFLastError, &n.CFLastIP,
 			&n.GroupID, &n.GroupName, &n.Remark, &n.ExpiresAt, &n.MonthlyCostCents,
 			&n.LastDisconnectReason, &n.LastDisconnectAt, &n.EgressNote, &n.ResourceWarning,
-			&g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt,
+			&g.MaxForwards, &g.TrafficQuotaBytes, &g.TrafficUsedBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw,
 		); err != nil {
 			return nil, nil, err
 		}
@@ -236,7 +239,7 @@ func ListUsersForNode(d *sql.DB, nodeID int64) ([]struct {
 }
 
 func ListAllGrants(d *sql.DB) ([]*UserNode, error) {
-	return queryAll(d, `SELECT user_id, node_id, max_forwards, traffic_quota_bytes, traffic_used_bytes, rate_limit_mbytes, rate_mbps, granted_at FROM user_nodes`, scanUserNode)
+	return queryAll(d, `SELECT user_id, node_id, max_forwards, traffic_quota_bytes, traffic_used_bytes, rate_limit_mbytes, rate_mbps, granted_at, cycle_raw FROM user_nodes`, scanUserNode)
 }
 
 // CheckNodeAccess validates that a user has access to a node. Node owners

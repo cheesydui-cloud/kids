@@ -166,11 +166,11 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/wsproto/messages.go`、`internal/server/hub_counters.go`
 
-- [ ] `CounterSample` 增加 `HopKey`、`CumUp *int64`、`CumDown *int64`，或等价的显式累计标记。老字段 `up` / `down` / `bytes_delta` 保留。
-- [ ] 新 agent 同时发累计值和增量，直到 Task 21 停写旧路径。
-- [ ] `enqueueCounters` 按身份分槽：累计样本留最新值，不与增量相加。
-- [ ] 帧里同时有累计标记和 `up` 时，只走累计路径。
-- [ ] 现有 `traffic_accounting_test.go` 仍发增量帧，必须继续通过。
+- [x] `CounterSample` 增加 `HopKey`、`CumUp *int64`、`CumDown *int64`，或等价的显式累计标记。老字段 `up` / `down` / `bytes_delta` 保留。
+- [x] 新 agent 同时发累计值和增量，直到 Task 21 停写旧路径。
+- [x] `enqueueCounters` 按身份分槽：累计样本留最新值，不与增量相加。
+- [x] 帧里同时有累计标记和 `up` 时，只走累计路径。
+- [x] 现有 `traffic_accounting_test.go` 仍发增量帧，必须继续通过。
 
 ---
 
@@ -178,10 +178,10 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/db/migrations/0075_counter_cursor.sql`、`internal/db/counter_cursor.go`、`internal/server/hub_counters.go`
 
-- [ ] 表结构按设计稿。主键 `(node_id, hop_key)`。
-- [ ] `cum >= last` → `cum - last`。`cum < last` → `cum`，并记一次 discontinuity 审计。无游标 → `cum`。
-- [ ] 同一份累计值连发三次，第二次起 delta 为 0。
-- [ ] 不在此任务删除 agent 的 pending 队列。
+- [x] 表结构按设计稿。主键 `(node_id, hop_key)`。
+- [x] `cum >= last` → `cum - last`。`cum < last` → `cum`，并记一次 discontinuity 审计。无游标 → `cum`。
+- [x] 同一份累计值连发三次，第二次起 delta 为 0。
+- [x] 不在此任务删除 agent 的 pending 队列。
 
 ---
 
@@ -189,9 +189,9 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/db/migrations/0076_traffic_ledger.sql`
 
-- [ ] 建 `traffic`、`traffic_node`、`hop_map`、`traffic_unattributed`。
-- [ ] `hop_map` 含冻结列：`user_id`、`via_node_id`、`exit_host`、`exit_port`、`is_last`、`position`。
-- [ ] 把 `traffic` / `traffic_node` 接上 `internal/db/retention.go` 的小时清理，默认 30 天。
+- [x] 建 `traffic`、`traffic_node`、`hop_map`、`traffic_unattributed`。
+- [x] `hop_map` 含冻结列：`user_id`、`via_node_id`、`exit_host`、`exit_port`、`is_last`、`position`。
+- [x] 把 `traffic` / `traffic_node` 接上 `internal/db/retention.go` 的小时清理，默认 30 天。
 
 ---
 
@@ -199,10 +199,10 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/db/rules.go`、下发规则集的路径
 
-- [ ] `RegenerateRule` 成功后为新 key 插入 `hop_map`。不删除该规则的旧 key。
-- [ ] `is_last` 按该次重建的最大 position 冻结。`via_node_id` 用段首逻辑节点。出口用当时的 `exit_host` / `exit_port`。`user_id` 用当时的 `owner_id`。
-- [ ] 规则删除不删 `hop_map`。在途样本仍能入账。
-- [ ] 空 `hop_key` 不写入 `hop_map`。
+- [x] `RegenerateRule` 成功后为新 key 插入 `hop_map`。不删除该规则的旧 key。
+- [x] `is_last` 按该次重建的最大 position 冻结。`via_node_id` 用段首逻辑节点。出口用当时的 `exit_host` / `exit_port`。`user_id` 用当时的 `owner_id`。
+- [x] 规则删除不删 `hop_map`。在途样本仍能入账。
+- [x] 空 `hop_key` 不写入 `hop_map`。
 
 ---
 
@@ -210,9 +210,9 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/db/migrations/0077_user_billing_fields.sql`
 
-- [ ] 加 `billing_rate_milli`、`cycle_start`、`cycle_carry`、`cycle_billed`、`total_billed`。
-- [ ] `billing_rate <= 0` 的用户写成 1000，与现码「小于等于 0 当 1」一致。
-- [ ] `chargeBilled(chargeable, rateMilli, carry)` 满足 `Σ billed == round(Σ chargeable × rate)`。
+- [x] 加 `billing_rate_milli`、`cycle_start`、`cycle_carry`、`cycle_billed`、`total_billed`。
+- [x] `billing_rate <= 0` 的用户写成 1000，与现码「小于等于 0 当 1」一致。
+- [x] `chargeBilled(chargeable, rateMilli, carry)` 满足 `Σ billed == round(Σ chargeable × rate)`。
 
 ---
 
@@ -220,8 +220,8 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/db/migrations/0078_cycle_raw_counters.sql`
 
-- [ ] `user_nodes.cycle_raw`、`user_landing_exits.cycle_raw`。
-- [ ] 语义写进注释：线路是段首跳观察到的上+下；出口是末跳上+下。都不乘倍率，也不吃单向开关。
+- [x] `user_nodes.cycle_raw`、`user_landing_exits.cycle_raw`。
+- [x] 语义写进注释：线路是段首跳观察到的上+下；出口是末跳上+下。都不乘倍率，也不吃单向开关。
 
 ---
 
@@ -231,20 +231,20 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 单事务六步：按 `hop_key` 归组 → 查 `hop_map` → 用 Task 5 算 delta → 末跳写 `traffic`，所有跳写 `traffic_node` → upsert 流水和物化计数 → 提交。失败整单回滚。
 
-- [ ] 未知 key 或空 key 进 `traffic_unattributed`，其余样本继续入账。
-- [ ] 账号 `cycle_billed` 只在末跳、且 `hour >= cycle_start` 时增加。
-- [ ] 线路 `cycle_raw` 只在该跳是段首时，加上这一跳自己的上+下，记到 `via_node_id`。
-- [ ] 出口 `cycle_raw` 只在末跳且出口键命中时增加。
-- [ ] `billed` 走千分位 + carry。单向只认 `hop_map` 冻住的用户单向，不读节点单向。
-- [ ] 用户已删除时仍用 `hop_map.user_id` 入账。
+- [x] 未知 key 或空 key 进 `traffic_unattributed`，其余样本继续入账。
+- [x] 账号 `cycle_billed` 只在末跳、且 `hour >= cycle_start` 时增加。
+- [x] 线路 `cycle_raw` 只在该跳是段首时，加上这一跳自己的上+下，记到 `via_node_id`。
+- [x] 出口 `cycle_raw` 只在末跳且出口键命中时增加。
+- [x] `billed` 走千分位 + carry。单向只认 `hop_map` 冻住的用户单向，不读节点单向。
+- [x] 用户已删除时仍用 `hop_map.user_id` 入账。
 
 ---
 
 ### Task 11: 双写
 
-- [ ] 累计帧走新路径，并双写旧计数，供影子期对照。
-- [ ] 老增量帧仍走 `applyAccounted`。双写进流水时若没有 `hop_key`，按 `(node, proto, port)` 查 `hop_map`，记 `legacy_fallback`。
-- [ ] 不要求新旧总额在单向、端口兜底、舍入方式不同时相等。
+- [x] 累计帧走新路径，并双写旧计数，供影子期对照。
+- [x] 老增量帧仍走 `applyAccounted`。双写进流水时若没有 `hop_key`，按 `(node, proto, port)` 查 `hop_map`，记 `legacy_fallback`。
+- [x] 不要求新旧总额在单向、端口兜底、舍入方式不同时相等。
 
 ---
 
@@ -261,17 +261,17 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 ### Task 13: 配额改读物化计数
 
-- [ ] 账号配额比 `cycle_billed`。线路和出口比 `cycle_raw`。
-- [ ] 倍率 5 的用户撞账号配额时，线路配额仍按原始字节。
-- [ ] 此任务合入前，Task 12 的回填必须已经在迁移里完成。
+- [x] 账号配额比 `cycle_billed`。线路和出口比 `cycle_raw`。
+- [x] 倍率 5 的用户撞账号配额时，线路配额仍按原始字节。
+- [x] 此任务合入前，Task 12 的回填必须已经在迁移里完成。
 
 ---
 
 ### Task 14: 周期重置收口
 
-- [ ] `CheckAndResetTrafficCycle` 前移 `cycle_start`，清零 `cycle_billed`、`cycle_carry`、两列 `cycle_raw`。保留 `total_billed` 和流水。
-- [ ] `ResetAllUserTraffic` 额外清 `total_billed`，仍不清流水。
-- [ ] 不再新增任何清 `rules.exit_bytes` 的路径。该字段等到 Task 22 才删。
+- [x] `CheckAndResetTrafficCycle` 前移 `cycle_start`，清零 `cycle_billed`、`cycle_carry`、两列 `cycle_raw`。保留 `total_billed` 和流水。
+- [x] `ResetAllUserTraffic` 额外清 `total_billed`，仍不清流水。
+- [x] 不再新增任何清 `rules.exit_bytes` 的路径。该字段等到 Task 22 才删。
 
 ---
 

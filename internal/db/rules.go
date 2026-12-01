@@ -795,6 +795,12 @@ func RegenerateRule(tx DBTX, r *Rule, hops []HopInput, avoid map[int64]int) (str
 		affected[h.nodeID] = true
 	}
 
+	// Freeze each new hop identity. Previous keys stay so a sample tagged
+	// before this rebuild can still be billed.
+	if err := writeHopMapsForRule(tx, r.ID); err != nil {
+		return "", "", nil, err
+	}
+
 	// Persist the derived entry_family alongside the port so list/detail reads
 	// reflect the family this rule actually serves, not whatever the caller sent.
 	if _, err := tx.Exec(`UPDATE rules SET entry_listen_port=?, entry_family=? WHERE id=?`, ports[0], r.EntryFamily, r.ID); err != nil {

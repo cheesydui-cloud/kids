@@ -83,10 +83,13 @@ func (d *Daemon) sampleDeltas() ([]wsproto.CounterSample, error) {
 		}
 		d.lastCounters[key] = [2]int64{c.BytesUp, c.BytesDown}
 		if deltaUp > 0 || deltaDown > 0 {
+			up, down := c.BytesUp, c.BytesDown
 			out = append(out, wsproto.CounterSample{
 				ListenPort: c.ListenPort,
 				Proto:      c.Proto,
 				HopKey:     d.hopKeyFor(key),
+				CumUp:      &up,
+				CumDown:    &down,
 				BytesUp:    deltaUp,
 				BytesDown:  deltaDown,
 			})

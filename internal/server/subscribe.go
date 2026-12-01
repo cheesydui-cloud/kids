@@ -238,11 +238,7 @@ func landingConnectBlock(u *db.User, e *db.LandingExit) (reason, text string) {
 	if e.ExpiresAt > 0 && e.ExpiresAt <= time.Now().Unix() {
 		return "landing_expired", "落地「" + name + "」已到期，请联系管理员续期"
 	}
-	rate := 1.0
-	if u != nil && u.BillingRate > 0 {
-		rate = u.BillingRate
-	}
-	if e.QuotaBytes > 0 && int64(float64(e.UsedBytes)*rate+0.5) >= e.QuotaBytes {
+	if e.QuotaBytes > 0 && e.CycleRaw >= e.QuotaBytes {
 		return "landing_quota", "落地「" + name + "」流量已用完"
 	}
 	return "", ""
@@ -255,7 +251,7 @@ func relayConnectBlock(u *db.User, rl *db.Rule, entryStatus, acctReason, acctTex
 	if entryStatus == "offline" {
 		return "node_offline", "入口节点离线或已禁用"
 	}
-	if g := grants[rl.NodeID]; g != nil && g.TrafficQuotaBytes > 0 && g.TrafficUsedBytes >= g.TrafficQuotaBytes {
+	if g := grants[rl.NodeID]; g != nil && g.TrafficQuotaBytes > 0 && g.CycleRaw >= g.TrafficQuotaBytes {
 		return "node_quota", "该线路流量已用完"
 	}
 	if e := exits[rl.ExitHost+":"+strconv.Itoa(rl.ExitPort)]; e != nil {

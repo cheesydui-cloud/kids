@@ -2,26 +2,8 @@ package db
 
 import (
 	"database/sql"
-	"math"
 	"strings"
 )
-
-// LandingBillableBytes is last-hop raw used × the account billing_rate
-// (rate ≤ 0 treated as 1). Same math as the account traffic chip.
-func LandingBillableBytes(used int64, rate float64) int64 {
-	if rate <= 0 {
-		rate = 1
-	}
-	return int64(math.Round(float64(used) * rate))
-}
-
-func landingOverQuota(used, quota int64, rate float64) bool {
-	return quota > 0 && LandingBillableBytes(used, rate) >= quota
-}
-
-// landingBillableSQL compares an exit ledger to its quota after the owner's
-// billing_rate. Alias u = users, ule = user_landing_exits.
-const landingBillableSQL = `CAST(ROUND(ule.used_bytes * CASE WHEN u.billing_rate > 0 THEN u.billing_rate ELSE 1.0 END) AS INTEGER)`
 
 // LandingExit is one row of a user's materialized landing-exit set plus its
 // traffic ledger. Present=false rows are exits that dropped out of the landing
@@ -39,9 +21,12 @@ type LandingExit struct {
 	Present      bool   `json:"present"`
 	QuotaBytes   int64  `json:"quota_bytes"`
 	UsedBytes    int64  `json:"used_bytes"`
-	UpdatedAt    int64  `json:"updated_at"`
-	ExpiresAt    int64  `json:"expires_at"`
-	Source       string `json:"source"`
+	// CycleRaw is the exit quota counter: last-hop uplink plus downlink,
+	// with no billing rate and no one-way switch.
+	CycleRaw  int64  `json:"cycle_raw"`
+	UpdatedAt int64  `json:"updated_at"`
+	ExpiresAt int64  `json:"expires_at"`
+	Source    string `json:"source"`
 }
 
 // LandingExitInput is a deduplicated landing node destined for the
@@ -89,8 +74,7 @@ func SyncUserLandingExits(d *sql.DB, userID int64, exits []LandingExitInput, src
 	defer tx.Rollback()
 
 	var curSub, curURIs string
-	var rate float64
-	if err := tx.QueryRow(`SELECT landing_sub_url, landing_uris, billing_rate FROM users WHERE id=?`, userID).Scan(&curSub, &curURIs, &rate); err != nil {
+	if err := tx.QueryRow(`SELECT landing_sub_url, landing_uris FROM users WHERE id=?`, userID).Scan(&curSub, &curURIs); err != nil {
 		return nil, false, err
 	}
 	if curSub != srcSubURL || curURIs != srcURIs {
@@ -104,20 +88,20 @@ func SyncUserLandingExits(d *sql.DB, userID int64, exits []LandingExitInput, src
 		source      string
 	}
 	existing := map[LandingExitKey]rowState{}
-	rows, err := tx.Query(`SELECT host, port, present, quota_bytes, used_bytes, source FROM user_landing_exits WHERE user_id=?`, userID)
+	rows, err := tx.Query(`SELECT host, port, present, quota_bytes, used_bytes, cycle_raw, source FROM user_landing_exits WHERE user_id=?`, userID)
 	if err != nil {
 		return nil, false, err
 	}
 	for rows.Next() {
 		var k LandingExitKey
 		var present int
-		var quota, used int64
+		var quota, used, raw int64
 		var source string
-		if err := rows.Scan(&k.Host, &k.Port, &present, &quota, &used, &source); err != nil {
+		if err := rows.Scan(&k.Host, &k.Port, &present, &quota, &used, &raw, &source); err != nil {
 			rows.Close()
 			return nil, false, err
 		}
-		existing[k] = rowState{present: present == 1, overQuota: landingOverQuota(used, quota, rate), emptyLedger: quota == 0 && used == 0, source: source}
+		existing[k] = rowState{present: present == 1, overQuota: quota > 0 && raw >= quota, emptyLedger: quota == 0 && used == 0 && raw == 0, source: source}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -201,12 +185,8 @@ func AppendUserLandingExits(d *sql.DB, userID int64, exits []LandingExitInput) (
 		present   bool
 		overQuota bool
 	}
-	var rate float64
-	if err := tx.QueryRow(`SELECT billing_rate FROM users WHERE id=?`, userID).Scan(&rate); err != nil {
-		return nil, err
-	}
 	existing := map[LandingExitKey]rowState{}
-	rows, err := tx.Query(`SELECT host, port, present, quota_bytes, used_bytes FROM user_landing_exits WHERE user_id=?`, userID)
+	rows, err := tx.Query(`SELECT host, port, present, quota_bytes, cycle_raw FROM user_landing_exits WHERE user_id=?`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -218,7 +198,7 @@ func AppendUserLandingExits(d *sql.DB, userID int64, exits []LandingExitInput) (
 			rows.Close()
 			return nil, err
 		}
-		existing[k] = rowState{present: present == 1, overQuota: landingOverQuota(used, quota, rate)}
+		existing[k] = rowState{present: present == 1, overQuota: quota > 0 && used >= quota}
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -251,13 +231,13 @@ func AppendUserLandingExits(d *sql.DB, userID int64, exits []LandingExitInput) (
 	return flipped, nil
 }
 
-const landingExitCols = `user_id, host, port, name, name_override, protocol, uri, present, quota_bytes, used_bytes, updated_at, expires_at, source`
+const landingExitCols = `user_id, host, port, name, name_override, protocol, uri, present, quota_bytes, used_bytes, updated_at, expires_at, source, cycle_raw`
 
 func scanLandingExit(r rowScanner) (*LandingExit, error) {
 	e := &LandingExit{}
 	var present int
 	var expiresAt sql.NullInt64
-	if err := r.Scan(&e.UserID, &e.Host, &e.Port, &e.Name, &e.NameOverride, &e.Protocol, &e.URI, &present, &e.QuotaBytes, &e.UsedBytes, &e.UpdatedAt, &expiresAt, &e.Source); err != nil {
+	if err := r.Scan(&e.UserID, &e.Host, &e.Port, &e.Name, &e.NameOverride, &e.Protocol, &e.URI, &present, &e.QuotaBytes, &e.UsedBytes, &e.UpdatedAt, &expiresAt, &e.Source, &e.CycleRaw); err != nil {
 		return nil, err
 	}
 	e.Present = present == 1
@@ -391,7 +371,7 @@ func ResetUserLandingExitTraffic(d *sql.DB, userID int64, host string, port int)
 	if err != nil || !found {
 		return false, false, err
 	}
-	_, err = d.Exec(`UPDATE user_landing_exits SET used_bytes=0, updated_at=? WHERE user_id=? AND host=? AND port=?`,
+	_, err = d.Exec(`UPDATE user_landing_exits SET used_bytes=0, cycle_raw=0, updated_at=? WHERE user_id=? AND host=? AND port=?`,
 		now(), userID, host, port)
 	return err == nil, present, err
 }
@@ -417,14 +397,12 @@ func DeleteUserLandingExit(d *sql.DB, userID int64, host string, port int, force
 	return "deleted", present, nil
 }
 
-// ExitsExceedingQuota returns the user's present exits whose billed ledger
-// (raw used × account billing_rate) reached quota. Quota 0 never exceeds.
+// ExitsExceedingQuota returns the user's present exits whose raw last-hop
+// counter reached quota. The exit cap is not scaled by the billing rate.
+// Quota 0 never exceeds.
 func ExitsExceedingQuota(d *sql.DB, userID int64) ([]LandingExitKey, error) {
-	rows, err := d.Query(`SELECT ule.host, ule.port
-			FROM user_landing_exits ule
-			JOIN users u ON u.id = ule.user_id
-			WHERE ule.user_id=? AND ule.present=1 AND ule.quota_bytes>0
-			  AND `+landingBillableSQL+` >= ule.quota_bytes`, userID)
+	rows, err := d.Query(`SELECT host, port FROM user_landing_exits
+			WHERE user_id=? AND present=1 AND quota_bytes>0 AND cycle_raw >= quota_bytes`, userID)
 	if err != nil {
 		return nil, err
 	}

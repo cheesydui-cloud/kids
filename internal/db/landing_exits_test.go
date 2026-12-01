@@ -145,7 +145,7 @@ func TestSyncReturnsFlippedOverQuotaKeys(t *testing.T) {
 	uid := createTestUser(t, d)
 	SyncUserLandingExits(d, uid, inputs("a.com"), "", "")
 	SetUserLandingExitQuota(d, uid, "a.com", 443, 100)
-	d.Exec(`UPDATE user_landing_exits SET used_bytes=100 WHERE user_id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET cycle_raw=100 WHERE user_id=?`, uid)
 
 	// present 1→0 on an exhausted exit lifts its push exclusion
 	flipped, _, _ := SyncUserLandingExits(d, uid, nil, "", "")
@@ -175,7 +175,7 @@ func TestExitQuotaHelpers(t *testing.T) {
 	if updated, _, _ := SetUserLandingExitQuota(d, uid, "nope.com", 443, 100); updated {
 		t.Fatal("missing row must report updated=false")
 	}
-	d.Exec(`UPDATE user_landing_exits SET used_bytes=150 WHERE user_id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET cycle_raw=150 WHERE user_id=?`, uid)
 	keys, _ := ExitsExceedingQuota(d, uid)
 	if len(keys) != 1 || keys[0].Host != "a.com" {
 		t.Fatalf("want a.com exceeding, got %+v", keys)
@@ -200,22 +200,23 @@ func TestExitQuotaHelpers(t *testing.T) {
 	}
 }
 
-func TestExitsExceedingQuotaAppliesBillingRate(t *testing.T) {
+func TestExitsExceedingQuotaUsesRawCounter(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)
 	SyncUserLandingExits(d, uid, inputs("a.com"), "", "")
 	SetUserLandingExitQuota(d, uid, "a.com", 443, 1000)
-	d.Exec(`UPDATE user_landing_exits SET used_bytes=600 WHERE user_id=?`, uid)
+	d.Exec(`UPDATE users SET billing_rate=5, billing_rate_milli=5000 WHERE id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET cycle_raw=600 WHERE user_id=?`, uid)
 	if keys, _ := ExitsExceedingQuota(d, uid); len(keys) != 0 {
-		t.Fatalf("raw 600 of 1000 at rate 1 must not exceed, got %+v", keys)
+		t.Fatalf("raw 600 of 1000 must not exceed even at rate 5, got %+v", keys)
 	}
-	d.Exec(`UPDATE users SET billing_rate=2 WHERE id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET cycle_raw=1000 WHERE user_id=?`, uid)
 	keys, err := ExitsExceedingQuota(d, uid)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(keys) != 1 || keys[0].Host != "a.com" {
-		t.Fatalf("600×2 of 1000 must exceed, got %+v", keys)
+		t.Fatalf("raw 1000 of 1000 must exceed, got %+v", keys)
 	}
 }
 

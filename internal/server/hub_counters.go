@@ -25,12 +25,17 @@ const (
 	counterSnapTTL = 15 * time.Second
 )
 
-// accountedSample is one proto/port after same-key samples in a queued batch
-// have been summed. sum* is what billing and the speed cache add. last* is
-// the newest sample, stored on rule_hops.last_bytes*.
+// accountedSample is one identity after same-key samples in a queued batch
+// have been folded. Delta samples sum. Cumulative samples keep the newest
+// kernel total and must not be added to a delta. sum* is what the legacy
+// billing path and the speed cache add. last* is the newest sample, stored
+// on rule_hops.last_bytes*.
 type accountedSample struct {
 	proto            string
 	port             int
+	hopKey           string
+	cumulative       bool
+	cumUp, cumDown   int64
 	sumUp, sumDown   int64
 	lastUp, lastDown int64
 }
@@ -67,9 +72,10 @@ func (ac *agentConn) maybeTouchLastSeen(d *sql.DB) {
 	}
 }
 
-// enqueueCounters merges samples by proto/port and wakes the counter worker.
-// It never blocks the reader. Bytes are normalized (legacy bytes_delta folded
-// into uplink) before they are summed.
+// enqueueCounters folds samples and wakes the counter worker. It never
+// blocks the reader. A cumulative sample and a legacy delta never share a
+// slot: adding a kernel total to a delta would bill the absolute counter.
+// Two cumulative samples for the same hop keep the later total.
 func (ac *agentConn) enqueueCounters(samples []wsproto.CounterSample) {
 	if len(samples) == 0 || ac.counterWake == nil {
 		return
@@ -79,24 +85,15 @@ func (ac *agentConn) enqueueCounters(samples []wsproto.CounterSample) {
 		ac.counterIndex = map[string]int{}
 	}
 	for _, s := range samples {
-		up, down := s.BytesUp, s.BytesDown
-		if up == 0 && down == 0 && s.BytesDelta > 0 {
-			up = s.BytesDelta
-		}
-		key := s.Proto + "/" + strconv.Itoa(s.ListenPort)
+		key := counterSlotKey(s)
 		if i, ok := ac.counterIndex[key]; ok {
-			cur := &ac.counterPending[i]
-			cur.sumUp += up
-			cur.sumDown += down
-			cur.lastUp = up
-			cur.lastDown = down
+			foldAccounted(&ac.counterPending[i], s)
 			continue
 		}
 		ac.counterIndex[key] = len(ac.counterPending)
-		ac.counterPending = append(ac.counterPending, accountedSample{
-			proto: s.Proto, port: s.ListenPort,
-			sumUp: up, sumDown: down, lastUp: up, lastDown: down,
-		})
+		slot := accountedSample{proto: s.Proto, port: s.ListenPort, hopKey: s.HopKey}
+		foldAccounted(&slot, s)
+		ac.counterPending = append(ac.counterPending, slot)
 	}
 	ac.counterMu.Unlock()
 	select {
@@ -133,21 +130,113 @@ func (h *Hub) flushPendingCounters(ac *agentConn) {
 		if len(batch) == 0 {
 			return
 		}
-		h.applyAccounted(ac.nodeID, batch)
+		h.applyBatch(ac.nodeID, batch)
 	}
 }
 
+// applyBatch sends cumulative samples through the ledger and keeps legacy
+// delta samples on the existing billing path. A frame that carries both is
+// billed only from the cumulative total.
+func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
+	var deltas []accountedSample
+	var cums []accountedSample
+	for _, s := range batch {
+		if s.cumulative {
+			cums = append(cums, s)
+		} else {
+			deltas = append(deltas, s)
+		}
+	}
+	if len(cums) > 0 {
+		h.applyCumulative(nodeID, cums)
+	}
+	if len(deltas) > 0 {
+		h.dualWriteLegacy(nodeID, deltas)
+		h.applyAccounted(nodeID, deltas)
+	}
+}
+
+// dualWriteLegacy copies an old delta frame into the ledger. A sample that
+// has no hop_key is resolved by port and counted as a legacy fallback.
+// The ledger write is additive because the agent already sent a delta.
+func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) {
+	hour, ts := db.LedgerHour(time.Now())
+	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts}
+	for _, s := range samples {
+		sample := db.LedgerSample{
+			HopKey: s.hopKey, Proto: s.proto, Port: s.port, Up: s.sumUp, Down: s.sumDown,
+		}
+		if s.hopKey == "" {
+			sample.LegacyFallback = true
+		}
+		in.Samples = append(in.Samples, sample)
+	}
+	res, err := db.ApplyLedger(h.DB, in)
+	if err != nil {
+		log.Printf("hub: node %d legacy ledger: %v", nodeID, err)
+		return
+	}
+	if res.LegacyFallback > 0 {
+		log.Printf("hub: node %d legacy port fallback on %d sample(s)", nodeID, res.LegacyFallback)
+	}
+}
+
+func counterSlotKey(s wsproto.CounterSample) string {
+	kind := "delta"
+	if s.Cumulative() {
+		kind = "cum"
+	}
+	if s.HopKey != "" {
+		return kind + "/k/" + s.HopKey
+	}
+	return kind + "/p/" + s.Proto + "/" + strconv.Itoa(s.ListenPort)
+}
+
+// foldAccounted merges one wire sample into a slot of the same identity.
+// Cumulative frames replace the stored total. Delta frames add. A slot that
+// already holds a cumulative total ignores a later delta for that identity.
+func foldAccounted(slot *accountedSample, s wsproto.CounterSample) {
+	if s.Cumulative() {
+		slot.cumulative = true
+		slot.hopKey = s.HopKey
+		if s.CumUp != nil {
+			slot.cumUp = *s.CumUp
+		}
+		if s.CumDown != nil {
+			slot.cumDown = *s.CumDown
+		}
+		slot.sumUp = 0
+		slot.sumDown = 0
+		slot.lastUp = slot.cumUp
+		slot.lastDown = slot.cumDown
+		return
+	}
+	if slot.cumulative {
+		return
+	}
+	up, down := s.BytesUp, s.BytesDown
+	if up == 0 && down == 0 && s.BytesDelta > 0 {
+		up = s.BytesDelta
+	}
+	slot.sumUp += up
+	slot.sumDown += down
+	slot.lastUp = up
+	slot.lastDown = down
+}
+
 func normalizeAccounted(samples []wsproto.CounterSample) []accountedSample {
-	out := make([]accountedSample, len(samples))
-	for i, s := range samples {
-		up, down := s.BytesUp, s.BytesDown
-		if up == 0 && down == 0 && s.BytesDelta > 0 {
-			up = s.BytesDelta
+	index := map[string]int{}
+	var out []accountedSample
+	for _, s := range samples {
+		key := counterSlotKey(s)
+		if i, ok := index[key]; ok {
+			foldAccounted(&out[i], s)
+			continue
 		}
-		out[i] = accountedSample{
-			proto: s.Proto, port: s.ListenPort,
-			sumUp: up, sumDown: down, lastUp: up, lastDown: down,
-		}
+		index[key] = len(out)
+		slot := accountedSample{proto: s.Proto, port: s.ListenPort, hopKey: s.HopKey}
+		foldAccounted(&slot, s)
+		out = append(out, slot)
 	}
 	return out
 }
@@ -156,7 +245,48 @@ func normalizeAccounted(samples []wsproto.CounterSample) []accountedSample {
 // Tests and any in-process caller stay synchronous; the websocket reader
 // queues through enqueueCounters instead.
 func (h *Hub) applyCounters(nodeID int64, samples []wsproto.CounterSample) {
-	h.applyAccounted(nodeID, normalizeAccounted(samples))
+	h.applyBatch(nodeID, normalizeAccounted(samples))
+}
+
+// applyCumulative diffs kernel totals into the ledger and also writes that
+// same delta through the legacy counters, so the two stay comparable while
+// both paths are enabled. The cursor advance happens inside the ledger
+// transaction; the legacy write uses the delta observed before that advance.
+// A replay of the same totals therefore adds nothing on either path.
+func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
+	hour, ts := db.LedgerHour(time.Now())
+	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts, Cum: true}
+	var legacy []accountedSample
+	for _, s := range samples {
+		in.Samples = append(in.Samples, db.LedgerSample{
+			HopKey: s.hopKey, Proto: s.proto, Port: s.port, Up: s.cumUp, Down: s.cumDown,
+		})
+		if s.hopKey == "" {
+			continue
+		}
+		delta, err := db.PeekCursorSample(h.DB, nodeID, s.hopKey, s.cumUp, s.cumDown)
+		if err != nil || (delta.Up == 0 && delta.Down == 0) {
+			continue
+		}
+		legacy = append(legacy, accountedSample{
+			proto: s.proto, port: s.port, hopKey: s.hopKey,
+			sumUp: delta.Up, sumDown: delta.Down, lastUp: delta.Up, lastDown: delta.Down,
+		})
+	}
+	res, err := db.ApplyLedger(h.DB, in)
+	if err != nil {
+		log.Printf("hub: node %d ledger: %v", nodeID, err)
+		return
+	}
+	if res.Discontinuities > 0 {
+		log.Printf("hub: node %d counter discontinuity on %d hop(s)", nodeID, res.Discontinuities)
+	}
+	if res.UnattributedUp > 0 || res.UnattributedDown > 0 {
+		log.Printf("hub: node %d unattributed up=%d down=%d", nodeID, res.UnattributedUp, res.UnattributedDown)
+	}
+	if len(legacy) > 0 {
+		h.applyAccounted(nodeID, legacy)
+	}
 }
 
 // applyAccounted bills a batch. A failed structural lookup still commits the

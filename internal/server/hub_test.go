@@ -319,7 +319,7 @@ func TestEnforceUserQuotaDisablesOverQuotaUser(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=? WHERE id=?`, 1000, uid); err != nil {
+	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, cycle_billed=? WHERE id=?`, 1000, 1500, uid); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.AddUserTraffic(d, uid, 1500); err != nil {
@@ -365,9 +365,9 @@ func TestEnforceUserQuotaLeavesUnderQuotaUserEnabled(t *testing.T) {
 	}
 }
 
-// Billable usage is used×billing_rate — the same figure the account UI shows.
-// A raw counter still under the quota must still trip when the scaled display
-// already exceeds the cap.
+// Account enforcement reads cycle_billed. That column is already scaled, so a
+// raw counter still under the cap must disable the user once billed usage has
+// reached the quota.
 func TestEnforceUserQuotaUsesBillingRate(t *testing.T) {
 	d := openDB(t)
 	s := newServer(t, d)
@@ -376,9 +376,9 @@ func TestEnforceUserQuotaUsesBillingRate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// quota 1000, used 600, rate 2 → billable 1200 ≥ quota
-	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, traffic_used_bytes=?, billing_rate=? WHERE id=?`,
-		1000, 600, 2.0, uid); err != nil {
+	// raw×rate would be 400, under the cap. cycle_billed is already over it.
+	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, traffic_used_bytes=?, cycle_billed=?, billing_rate=? WHERE id=?`,
+		1000, 400, 1200, 1.0, uid); err != nil {
 		t.Fatal(err)
 	}
 	s.enforceUserQuota(uid)
@@ -387,7 +387,7 @@ func TestEnforceUserQuotaUsesBillingRate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !got.Disabled {
-		t.Fatalf("expected disable when used×rate exceeds quota (used=600 rate=2 quota=1000)")
+		t.Fatal("expected disable when cycle_billed has reached the quota")
 	}
 }
 
@@ -399,9 +399,10 @@ func TestEnforceUserQuotaBillingRateUnderCapStaysEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// quota 1000, used 400, rate 2 → billable 800 < quota
-	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, traffic_used_bytes=?, billing_rate=? WHERE id=?`,
-		1000, 400, 2.0, uid); err != nil {
+	// raw×rate would be 1200 and would disable the user. cycle_billed is under
+	// the cap, so enforcement must leave the account enabled.
+	if _, err := d.Exec(`UPDATE users SET traffic_quota_bytes=?, traffic_used_bytes=?, cycle_billed=?, billing_rate=? WHERE id=?`,
+		1000, 600, 800, 2.0, uid); err != nil {
 		t.Fatal(err)
 	}
 	s.enforceUserQuota(uid)

@@ -144,7 +144,7 @@ func TestMyLandingNodesCarriesLedger(t *testing.T) {
 	}
 
 	// exhausted ledger surfaces as exceeded
-	d.Exec(`UPDATE user_landing_exits SET quota_bytes=100, used_bytes=100 WHERE user_id=?`, uid)
+	d.Exec(`UPDATE user_landing_exits SET quota_bytes=100, used_bytes=100, cycle_raw=100 WHERE user_id=?`, uid)
 	rec = httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
 	json.Unmarshal(rec.Body.Bytes(), &resp)

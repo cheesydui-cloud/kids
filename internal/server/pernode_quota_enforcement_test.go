@@ -32,8 +32,8 @@ func TestPerNodeQuotaExclusion(t *testing.T) {
 		t.Fatal("r2 hops should be active")
 	}
 
-	// exceed n1 quota
-	d.Exec(`UPDATE user_nodes SET traffic_used_bytes=1000 WHERE user_id=? AND node_id=?`, uid, n1.ID)
+	// exceed n1 quota. Line exclusion reads cycle_raw.
+	d.Exec(`UPDATE user_nodes SET traffic_used_bytes=1000, cycle_raw=1000 WHERE user_id=? AND node_id=?`, uid, n1.ID)
 
 	// n1 rules excluded, n2 rules still active
 	hops1, _ = db.ActiveRuleHopsForPush(d, n1.ID)
@@ -83,8 +83,8 @@ func TestChainExcludedWhenOneHopExceedsQuota(t *testing.T) {
 	}
 	tx.Commit()
 
-	// exceed the n2 segment quota
-	d.Exec(`UPDATE user_nodes SET traffic_used_bytes=500 WHERE user_id=? AND node_id=?`, uid, n2.ID)
+	// exceed the n2 segment quota. Line exclusion reads cycle_raw.
+	d.Exec(`UPDATE user_nodes SET traffic_used_bytes=500, cycle_raw=500 WHERE user_id=? AND node_id=?`, uid, n2.ID)
 
 	// both n1 and n2 hops for this rule should be excluded
 	hops1, _ := db.ActiveRuleHopsForPush(d, n1.ID)
@@ -109,8 +109,8 @@ func TestGlobalQuotaStillDisablesUser(t *testing.T) {
 	db.UpdateNodeRelayHost(d, n1.ID, "1.1.1.1")
 	db.GrantNode(d, uid, n1.ID, 10, 0)
 
-	// set global quota
-	d.Exec(`UPDATE users SET traffic_quota_bytes=2000, traffic_used_bytes=2000 WHERE id=?`, uid)
+	// Account exclusion reads cycle_billed, which is already the scaled figure.
+	d.Exec(`UPDATE users SET traffic_quota_bytes=2000, traffic_used_bytes=2000, cycle_billed=2000 WHERE id=?`, uid)
 
 	s := newServer(t, d)
 	s.enforceUserQuota(uid)

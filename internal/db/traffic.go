@@ -13,9 +13,10 @@ func AddUserNodeTraffic(d *sql.DB, userID, nodeID, delta int64) error {
 	return err
 }
 
-// ResetUserNodeTraffic zeroes the traffic counter for a single user/node grant.
+// ResetUserNodeTraffic zeroes one grant's line counters. The line quota reads
+// cycle_raw; traffic_used_bytes stays in step until that shadow column goes.
 func ResetUserNodeTraffic(d *sql.DB, userID, nodeID int64) error {
-	_, err := d.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0 WHERE user_id=? AND node_id=?`, userID, nodeID)
+	_, err := d.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0, cycle_raw = 0 WHERE user_id=? AND node_id=?`, userID, nodeID)
 	return err
 }
 
@@ -31,13 +32,14 @@ func ResetAllUserTraffic(d *sql.DB, userID int64) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, total_traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0, total_traffic_up_bytes = 0, total_traffic_down_bytes = 0 WHERE id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, total_traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0, total_traffic_up_bytes = 0, total_traffic_down_bytes = 0,
+		cycle_billed = 0, total_billed = 0, cycle_carry = 0, cycle_start = strftime('%s','now') WHERE id=?`, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0 WHERE user_id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE user_landing_exits SET used_bytes = 0 WHERE user_id=?`, userID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_landing_exits SET used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, userID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`UPDATE rule_hops SET total_bytes = 0, billed_bytes = 0 WHERE rule_id IN (SELECT id FROM rules WHERE owner_id = ?)`, userID); err != nil {
@@ -296,14 +298,11 @@ func MonthUserRawTrafficBytes(d *sql.DB) (int64, error) {
 	return total, err
 }
 
-// TotalBillableUserTrafficBytes sums each user's last-hop used × billing_rate
-// (rate ≤ 0 treated as 1). Same math as the user-detail traffic chip.
+// TotalBillableUserTrafficBytes sums the materialized account counters.
 func TotalBillableUserTrafficBytes(d *sql.DB) (int64, error) {
 	var total int64
 	err := d.QueryRow(`
-		SELECT COALESCE(SUM(
-			CAST(ROUND(u.traffic_used_bytes * CASE WHEN u.billing_rate > 0 THEN u.billing_rate ELSE 1.0 END) AS INTEGER)
-		), 0)
+		SELECT COALESCE(SUM(u.cycle_billed), 0)
 		FROM users u
 		WHERE u.username <> 'admin'`).Scan(&total)
 	return total, err
@@ -469,13 +468,16 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0, last_traffic_reset_at = ? WHERE id=?`, nowTs, u.ID); err != nil {
+	// cycle_start moves to now so an hour bucket from the previous window
+	// stays in the ledger and does not refill the counters just cleared.
+	if _, err := tx.Exec(`UPDATE users SET traffic_used_bytes = 0, traffic_up_bytes = 0, traffic_down_bytes = 0,
+		cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ? WHERE id=?`, nowTs, nowTs, u.ID); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0 WHERE user_id=?`, u.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_nodes SET traffic_used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`UPDATE user_landing_exits SET used_bytes = 0 WHERE user_id=?`, u.ID); err != nil {
+	if _, err := tx.Exec(`UPDATE user_landing_exits SET used_bytes = 0, cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
 		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE rule_hops SET total_bytes = 0, billed_bytes = 0 WHERE rule_id IN (SELECT id FROM rules WHERE owner_id = ?)`, u.ID); err != nil {
@@ -488,8 +490,9 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 // traffic counter has reached or exceeded the configured quota. Grants with
 // quota == 0 (unlimited) are excluded.
 func NodesExceedingQuota(d *sql.DB, userID int64) ([]int64, error) {
+	// Line quota compares raw bytes observed at the segment-first hop.
 	return queryInt64s(d,
-		`SELECT node_id FROM user_nodes WHERE user_id=? AND traffic_quota_bytes > 0 AND traffic_used_bytes >= traffic_quota_bytes`,
+		`SELECT node_id FROM user_nodes WHERE user_id=? AND traffic_quota_bytes > 0 AND cycle_raw >= traffic_quota_bytes`,
 		userID)
 }
 

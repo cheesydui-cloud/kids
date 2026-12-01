@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"path/filepath"
 	"sort"
@@ -327,27 +326,21 @@ func (s *Server) landingSyncPass(includeManualOnly bool) {
 	}
 }
 
-// userBillableTraffic returns the traffic volume the panel shows and enforces
-// against the user's quota: raw used bytes scaled by billing_rate. Rate ≤ 0 is
-// treated as 1 so a misconfigured profile never freezes the counter at 0.
+// userBillableTraffic is the account quota counter. It is the materialized
+// billed total for the current cycle, already scaled by the user's rate.
 func userBillableTraffic(u *db.User) int64 {
 	if u == nil {
 		return 0
 	}
-	rate := u.BillingRate
-	if rate <= 0 {
-		rate = 1
-	}
-	return int64(math.Round(float64(u.TrafficUsedBytes) * rate))
+	return u.CycleBilled
 }
 
 // enforceUserQuota disables a user that has reached its traffic quota and
 // re-pushes every node it had rule hops on so ActiveRuleHopsForPush (which
 // excludes disabled users) removes them from the kernel. Quota 0 = unlimited.
 //
-// Enforcement uses the same billable figure the account UI shows (used ×
-// billing_rate), so a user who already appears over-quota cannot keep using
-// the service while the raw counter alone is still under the cap.
+// Enforcement reads cycle_billed. That counter is already scaled by the
+// user's rate, so a raw counter still under the cap can already be over quota.
 func (s *Server) enforceUserQuota(userID int64) {
 	u, err := db.GetUserByID(s.DB, userID)
 	if err != nil {
@@ -362,8 +355,8 @@ func (s *Server) enforceUserQuota(userID int64) {
 		log.Printf("quota: disable user %d: %v", userID, err)
 		return
 	}
-	log.Printf("user %d disabled: traffic quota reached (billable %d = used %d × rate %g / quota %d bytes)",
-		userID, billable, u.TrafficUsedBytes, u.BillingRate, u.TrafficQuotaBytes)
+	log.Printf("user %d disabled: traffic quota reached (billed %d / quota %d bytes)",
+		userID, billable, u.TrafficQuotaBytes)
 	nodes, err := db.DistinctUserNodes(s.DB, userID)
 	if err != nil {
 		log.Printf("quota: user %d nodes: %v", userID, err)
