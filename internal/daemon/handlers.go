@@ -32,14 +32,17 @@ type Daemon struct {
 	countersFn  func() ([]forward.Counter, error)
 	resolveFn   resolveFunc
 
-	// countersMu guards lastCounters and pendingCounters. lastCounters is the
-	// per-rule byte total observed on the previous sample. pendingCounters
-	// holds deltas sampled immediately before a successful nft flush; the
-	// next counterSamples reports them, because the flush itself zeroes the
-	// kernel counters those bytes lived in.
+	// countersMu guards lastCounters, pendingCounters, and hopKeys.
+	// lastCounters is the per-rule byte total observed on the previous
+	// sample. pendingCounters holds deltas sampled immediately before a
+	// successful nft flush; the next counterSamples reports them, because
+	// the flush itself zeroes the kernel counters those bytes lived in.
+	// hopKeys is the identity of the applied ruleset. Pre-flush samples are
+	// tagged from it before it is replaced.
 	countersMu      sync.Mutex
 	lastCounters    map[string][2]int64
 	pendingCounters []wsproto.CounterSample
+	hopKeys         map[string]string
 
 	// connectURL/connectTok configure the outbound WebSocket dialer to
 	// the panel. Empty connectURL = tui/server-local mode (no dialer).
@@ -103,6 +106,9 @@ func (d *Daemon) applySerialized(ctx context.Context, resolved []nft.Rule) error
 		d.reAddCounters(fresh)
 		return err
 	}
+	// The flush succeeded, so later samples belong to the new ruleset.
+	// fresh was already tagged with the previous map.
+	d.replaceHopKeys(resolved)
 	if len(fresh) > 0 {
 		d.countersMu.Lock()
 		d.pendingCounters = append(d.pendingCounters, fresh...)
@@ -186,6 +192,9 @@ func (d *Daemon) reconcileOwners(
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	meta := d.meta
+	// Persist the map applySerialized just installed. A skipped apply leaves
+	// the previous map in place, which is the one still on the data plane.
+	meta.HopKeys = d.hopKeysSnapshot()
 	if metaFn != nil {
 		metaFn(&meta)
 	}

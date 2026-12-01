@@ -202,6 +202,11 @@ func (d *Daemon) Bootstrap() error {
 		}
 	}
 
+	// Install the previous process's identity map before the startup flush.
+	// The flush samples whatever the kernel still holds, and those bytes
+	// belong to the ruleset that produced them.
+	d.installHopKeys(meta.HopKeys)
+
 	merged, err := MergedRuleset(owners)
 	if err != nil {
 		return fmt.Errorf("persisted state has conflict: %w", err)
@@ -222,6 +227,13 @@ func (d *Daemon) Bootstrap() error {
 		if len(resolved) > 0 {
 			if err := d.applySerialized(ctx, resolved); err != nil {
 				return fmt.Errorf("bootstrap apply: %w", err)
+			}
+			// The flush succeeded, so the on-disk map must match the ruleset
+			// now applied. A crash before the next write would otherwise
+			// retag the new ruleset with the previous keys.
+			meta.HopKeys = d.hopKeysSnapshot()
+			if err := SaveState(d.statePath, owners, meta); err != nil {
+				return fmt.Errorf("save hop keys: %w", err)
 			}
 		}
 	}

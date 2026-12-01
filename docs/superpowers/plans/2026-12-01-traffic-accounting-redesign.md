@@ -141,11 +141,11 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/nft/nft.go`、`internal/server/server.go`、`internal/server/rev_test.go`
 
-- [ ] 改名不改变 rev。只改 `HopKey` 必须改变 rev。
-- [ ] `computeRev` 清零 `RuleID` / `RuleName` / `OwnerName` 时不清 `HopKey`。
-- [ ] 所有构造 `nft.Rule` 的路径填入 `HopKey`。
-- [ ] 内容相同且 `HopKey` 未变的 reconcile 用例仍跳过下发。
-- [ ] 不在此任务单独发版。
+- [x] 改名不改变 rev。只改 `HopKey` 必须改变 rev。
+- [x] `computeRev` 清零 `RuleID` / `RuleName` / `OwnerName` 时不清 `HopKey`。
+- [x] 所有构造 `nft.Rule` 的路径填入 `HopKey`。
+- [x] 内容相同且 `HopKey` 未变的 reconcile 用例仍跳过下发。
+- [x] 不在此任务单独发版。
 
 ---
 
@@ -153,12 +153,12 @@ git commit -m "feat(db): give every rule hop a stable hop_key"
 
 **Files:** `internal/daemon/handlers.go`、`internal/daemon/counters.go`、`internal/daemon/agentmeta.go`、`internal/daemon/state.go`
 
-- [ ] `AgentMeta.HopKeys map[string]string`，键为 `proto/port`，随 `state.json` 持久化。
-- [ ] `applySerialized` 成功后才用新规则集替换这张表。
-- [ ] flush 前的采样用替换前的表打标，再进入 `pendingCounters`。
-- [ ] 表里没有的样本留空 `hop_key`。面板按空 key 归入未归属，不按端口猜。
-- [ ] 重启后 `LoadState` 恢复该表。
-- [ ] 此任务与 Task 2 一起才允许发版。
+- [x] `AgentMeta.HopKeys map[string]string`，键为 `proto/port`，随 `state.json` 持久化。
+- [x] `applySerialized` 成功后才用新规则集替换这张表。
+- [x] flush 前的采样用替换前的表打标，再进入 `pendingCounters`。
+- [x] 表里没有的样本留空 `hop_key`。面板按空 key 归入未归属，不按端口猜。
+- [x] 重启后 `LoadState` 恢复该表。
+- [x] 此任务与 Task 2 一起才允许发版。
 
 ---
 

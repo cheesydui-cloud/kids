@@ -7,6 +7,7 @@ import (
 	"strconv"
 
 	"nft/internal/forward"
+	"nft/internal/nft"
 	"nft/internal/wsproto"
 )
 
@@ -82,7 +83,13 @@ func (d *Daemon) sampleDeltas() ([]wsproto.CounterSample, error) {
 		}
 		d.lastCounters[key] = [2]int64{c.BytesUp, c.BytesDown}
 		if deltaUp > 0 || deltaDown > 0 {
-			out = append(out, wsproto.CounterSample{ListenPort: c.ListenPort, Proto: c.Proto, BytesUp: deltaUp, BytesDown: deltaDown})
+			out = append(out, wsproto.CounterSample{
+				ListenPort: c.ListenPort,
+				Proto:      c.Proto,
+				HopKey:     d.hopKeyFor(key),
+				BytesUp:    deltaUp,
+				BytesDown:  deltaDown,
+			})
 		}
 	}
 	for key := range d.lastCounters {
@@ -91,6 +98,62 @@ func (d *Daemon) sampleDeltas() ([]wsproto.CounterSample, error) {
 		}
 	}
 	return out, nil
+}
+
+// hopKeyFor returns the applied identity for a "proto/port" key. The caller
+// holds countersMu. A missing entry is empty on purpose: the panel must not
+// guess an identity from the port.
+func (d *Daemon) hopKeyFor(key string) string {
+	if d.hopKeys == nil {
+		return ""
+	}
+	return d.hopKeys[key]
+}
+
+// replaceHopKeys installs the identity map of a ruleset that has just been
+// applied. Rules with an empty hop_key are omitted: an empty key is not an
+// identity, and a sample for that port must stay untagged.
+func (d *Daemon) replaceHopKeys(rules []nft.Rule) {
+	next := map[string]string{}
+	for _, r := range rules {
+		if r.HopKey == "" || r.SrcPort <= 0 {
+			continue
+		}
+		next[r.Proto+"/"+strconv.Itoa(r.SrcPort)] = r.HopKey
+	}
+	d.countersMu.Lock()
+	d.hopKeys = next
+	d.countersMu.Unlock()
+}
+
+// installHopKeys loads a persisted map before the first flush so pre-flush
+// samples keep the identity from the previous process.
+func (d *Daemon) installHopKeys(m map[string]string) {
+	next := map[string]string{}
+	for k, v := range m {
+		if k == "" || v == "" {
+			continue
+		}
+		next[k] = v
+	}
+	d.countersMu.Lock()
+	d.hopKeys = next
+	d.countersMu.Unlock()
+}
+
+// hopKeysSnapshot copies the applied identity map for persistence. The
+// caller must not hold countersMu.
+func (d *Daemon) hopKeysSnapshot() map[string]string {
+	d.countersMu.Lock()
+	defer d.countersMu.Unlock()
+	if len(d.hopKeys) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(d.hopKeys))
+	for k, v := range d.hopKeys {
+		out[k] = v
+	}
+	return out
 }
 
 // reAddCounters rewinds the sampler cursor by the given deltas after a failed
@@ -131,7 +194,8 @@ func (d *Daemon) reAddCounters(samples []wsproto.CounterSample) {
 		d.lastCounters[key] = [2]int64{up, down}
 		if lostUp > 0 || lostDown > 0 {
 			d.pendingCounters = append(d.pendingCounters, wsproto.CounterSample{
-				ListenPort: s.ListenPort, Proto: s.Proto, BytesUp: lostUp, BytesDown: lostDown,
+				ListenPort: s.ListenPort, Proto: s.Proto, HopKey: s.HopKey,
+				BytesUp: lostUp, BytesDown: lostDown,
 			})
 		}
 	}

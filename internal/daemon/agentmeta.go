@@ -14,4 +14,10 @@ type AgentMeta struct {
 	// is the --connect flag in the systemd unit; this field is written
 	// for ops visibility when reading state.json by hand.
 	PanelURL string `json:"panel_url,omitempty"`
+
+	// HopKeys maps "proto/port" to the hop identity of the ruleset that is
+	// currently applied. A sample taken before a flush must use the map
+	// from before that flush; the map is replaced only after the flush
+	// succeeds. Empty values are not identities and are not stored.
+	HopKeys map[string]string `json:"hop_keys,omitempty"`
 }
