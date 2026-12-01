@@ -200,8 +200,8 @@ func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
 	}
 	if len(deltas) > 0 {
 		h.dualWriteLegacy(nodeID, deltas)
-		// The ledger write above already ran. Legacy columns stay in step
-		// only while the switch is off. Speed and quota still run either way.
+		// The ledger write above already notified quota. This pass only
+		// keeps the speed cache in step with the same deltas.
 		if ledgerOnly {
 			h.accountSamples(nodeID, deltas, false)
 		} else {
@@ -231,6 +231,7 @@ func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) {
 		log.Printf("hub: node %d legacy ledger: %v", nodeID, err)
 		return
 	}
+	h.notifyQuota(nodeID, res.TouchedUserIDs)
 	if res.LegacyFallback > 0 {
 		log.Printf("hub: node %d legacy port fallback on %d sample(s)", nodeID, res.LegacyFallback)
 	}
@@ -335,15 +336,16 @@ func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
 		log.Printf("hub: node %d ledger: %v", nodeID, err)
 		return
 	}
+	h.notifyQuota(nodeID, res.TouchedUserIDs)
 	if res.Discontinuities > 0 {
 		log.Printf("hub: node %d counter discontinuity on %d hop(s)", nodeID, res.Discontinuities)
 	}
 	if res.UnattributedUp > 0 || res.UnattributedDown > 0 {
 		log.Printf("hub: node %d unattributed up=%d down=%d", nodeID, res.UnattributedUp, res.UnattributedDown)
 	}
-	// Peeked deltas keep the old columns comparable. When the ledger is the
-	// only writer, those columns are left alone, but the same deltas still
-	// feed the speed cache and quota checks.
+	// Peeked deltas keep the speed cache moving. Quota notification already
+	// ran from the ledger result above, including a hop whose port no longer
+	// matches the live rule.
 	if len(legacy) > 0 {
 		if db.TrafficLedgerOnly(h.DB) {
 			h.accountSamples(nodeID, legacy, false)
@@ -395,13 +397,10 @@ func (h *Hub) applyAccounted(nodeID int64, samples []accountedSample) {
 	h.accountSamples(nodeID, samples, true)
 }
 
-// accountSamples bills a batch. writeLegacy controls the old columns
-// (traffic_used_bytes, rule_hops totals, exit_bytes, node raw, daily and
-// hourly raw, landing used_bytes). The speed cache and quota callback run
-// either way, so turning those columns off does not stop enforcement.
-// A failed structural lookup still commits raw totals when legacy writes
-// are on, and skips hop and user billing, so a blip cannot advance
-// rule_hops while leaving the user ledger behind.
+// accountSamples feeds the speed cache. Quota notification does not run
+// here: it follows the ledger commit, which keys hops by hop_key. writeLegacy
+// is retained so callers stay source-compatible; the dropped columns are not
+// written on either setting.
 func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegacy bool) {
 	var rawAdd int64
 	for _, s := range samples {
@@ -416,7 +415,6 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 	}
 
 	type userNode struct{ userID, nodeID int64 }
-	touched := map[userNode]bool{}
 
 	ownerSet := map[int64]bool{}
 	for _, r := range snap.ruleMap {
@@ -472,7 +470,6 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 			ek := db.UserExitKey{UserID: r.OwnerID.Int64, Host: r.ExitHost, Port: r.ExitPort}
 			if snap.exitSet[ek] {
 				exitAdds[ek] += totalDelta
-				touched[userNode{ek.UserID, nodeID}] = true
 			}
 		}
 
@@ -512,7 +509,6 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 		}
 		if via, ok := snap.segFirst[rh.RuleID][rh.Position]; ok {
 			userNodeAdds[userNode{userID, via}] += grantDelta
-			touched[userNode{userID, via}] = true
 		}
 		if len(snap.maxPos) > 0 && rh.Position == snap.maxPos[rh.RuleID] && totalDelta > 0 {
 			ruleExitAdds[rh.RuleID] += totalDelta
@@ -574,23 +570,26 @@ func (h *Hub) accountSamples(nodeID int64, samples []accountedSample, writeLegac
 	_ = ledgers
 
 	h.recordSpeed(nodeID, samples, snap.hopMap, snap.ruleMap)
+}
 
-	if h.OnTrafficUpdate != nil && len(touched) > 0 {
-		pairs := make([]userNode, 0, len(touched))
-		for un := range touched {
-			pairs = append(pairs, un)
-		}
-		go func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("hub: OnTrafficUpdate panic: %v", r)
-				}
-			}()
-			for _, un := range pairs {
-				h.OnTrafficUpdate(un.userID, un.nodeID)
+// notifyQuota runs the quota callback after a ledger commit. It stays off the
+// counter loop so a re-push cannot deadlock the reader. userIDs is already
+// deduped by ApplyLedger.
+func (h *Hub) notifyQuota(nodeID int64, userIDs []int64) {
+	if h.OnTrafficUpdate == nil || len(userIDs) == 0 {
+		return
+	}
+	ids := append([]int64(nil), userIDs...)
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("hub: OnTrafficUpdate panic: %v", r)
 			}
 		}()
-	}
+		for _, uid := range ids {
+			h.OnTrafficUpdate(uid, nodeID)
+		}
+	}()
 }
 
 func (h *Hub) flushRawTraffic(nodeID, rawAdd int64) {

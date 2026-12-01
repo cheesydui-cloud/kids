@@ -53,10 +53,10 @@ func writeTimeoutFor(size int) time.Duration {
 type Hub struct {
 	DB *sql.DB
 
-	// OnTrafficUpdate, when set, is invoked once per (user, node) pair whose
-	// usage was advanced by a counters batch. The Hub stays a pure transport:
-	// it knows how to accumulate bytes but delegates quota policy (and the
-	// re-dispatch it may trigger) to the owner that wires this callback.
+	// OnTrafficUpdate, when set, is invoked once per user whose line, exit, or
+	// cycle quota moved in a committed ledger batch. nodeID is the node that
+	// reported the batch. The Hub stays a pure transport: it delegates quota
+	// policy, and the re-dispatch it may trigger, to the owner that wires this.
 	OnTrafficUpdate func(userID int64, nodeID int64)
 
 	// Redispatch re-pushes kernel state to a set of nodes after the hub

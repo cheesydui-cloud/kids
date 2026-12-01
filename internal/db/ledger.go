@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"sort"
 	"time"
 )
 
@@ -20,7 +21,10 @@ type LedgerSample struct {
 }
 
 // LedgerResult counts how a batch was stored. Unattributed bytes are also
-// written; they are not dropped.
+// written; they are not dropped. TouchedUserIDs are the accounts whose line,
+// exit, or cycle quota moved in this commit. The caller uses them to enforce
+// quota. Order is by user id. A batch that only anchors a cursor, or that
+// lands entirely in traffic_unattributed, leaves the slice empty.
 type LedgerResult struct {
 	AcceptedUp       int64
 	AcceptedDown     int64
@@ -28,6 +32,7 @@ type LedgerResult struct {
 	UnattributedDown int64
 	LegacyFallback   int
 	Discontinuities  int
+	TouchedUserIDs   []int64
 }
 
 // AddTrafficLedger upserts one hourly billing row. billed is the value
@@ -319,6 +324,9 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 	if err := AddTrafficNodeLedger(tx, in.Hour, in.NodeID, nodeUp, nodeDown); err != nil {
 		return res, err
 	}
+	// Quota enforcement follows this commit, not the reporting port. A hop_key
+	// can still bill after the live listen port has moved.
+	touched := map[int64]struct{}{}
 	for uid, acc := range users {
 		for ruleID, ra := range acc.rules {
 			if err := AddTrafficLedger(tx, in.Hour, uid, ruleID, ra.up, ra.down, ra.billed); err != nil {
@@ -334,6 +342,9 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 		if inCycle {
 			cycleBilled = acc.billed
 		}
+		if cycleBilled > 0 && uid != 0 {
+			touched[uid] = struct{}{}
+		}
 		if _, err := tx.Exec(`UPDATE users SET
 			cycle_billed = cycle_billed + ?,
 			total_billed = total_billed + ?,
@@ -343,17 +354,33 @@ func ApplyLedger(d *sql.DB, in ApplyLedgerInput) (LedgerResult, error) {
 		}
 	}
 	for key, raw := range lineAdds {
+		if raw > 0 && key[0] != 0 {
+			touched[key[0]] = struct{}{}
+		}
 		if _, err := tx.Exec(`UPDATE user_nodes SET cycle_raw = cycle_raw + ? WHERE user_id=? AND node_id=?`, raw, key[0], key[1]); err != nil {
 			return res, err
 		}
 	}
 	for _, ex := range exitAdds {
 		// present=0 means the exit was removed from the subscription. Its
-		// quota must not move, or a dead row would still fill up.
+		// quota must not move, or a dead row would still fill up. The user is
+		// still reported so a downlink-only one-way batch can enforce the exit.
+		if ex.raw > 0 && ex.userID != 0 {
+			touched[ex.userID] = struct{}{}
+		}
 		if _, err := tx.Exec(`UPDATE user_landing_exits SET cycle_raw = cycle_raw + ? WHERE user_id=? AND host=? AND port=? AND present=1`,
 			ex.raw, ex.userID, ex.host, ex.port); err != nil {
 			return res, err
 		}
+	}
+	if len(touched) > 0 {
+		res.TouchedUserIDs = make([]int64, 0, len(touched))
+		for id := range touched {
+			res.TouchedUserIDs = append(res.TouchedUserIDs, id)
+		}
+		sort.Slice(res.TouchedUserIDs, func(i, j int) bool {
+			return res.TouchedUserIDs[i] < res.TouchedUserIDs[j]
+		})
 	}
 	return res, tx.Commit()
 }

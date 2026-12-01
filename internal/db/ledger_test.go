@@ -51,12 +51,18 @@ func TestApplyLedgerLastHopAndLine(t *testing.T) {
 	if res.AcceptedUp != 100 || res.AcceptedDown != 50 {
 		t.Fatalf("entry result = %+v", res)
 	}
-	_, err = ApplyLedger(d, ApplyLedgerInput{
+	if len(res.TouchedUserIDs) != 1 || res.TouchedUserIDs[0] != uid {
+		t.Fatalf("entry quota users = %v, want [%d]", res.TouchedUserIDs, uid)
+	}
+	exitRes, err := ApplyLedger(d, ApplyLedgerInput{
 		NodeID: exit, Hour: hour, HourTS: ts, Cum: true,
 		Samples: []LedgerSample{{HopKey: "exitkeyexitkeyex", Proto: "tcp", Port: 10001, Up: 80, Down: 40}},
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if len(exitRes.TouchedUserIDs) != 1 || exitRes.TouchedUserIDs[0] != uid {
+		t.Fatalf("exit quota users = %v, want [%d]", exitRes.TouchedUserIDs, uid)
 	}
 
 	u, err := GetUserByID(d, uid)
@@ -98,7 +104,7 @@ func TestApplyLedgerLastHopAndLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.AcceptedUp != 0 || res.AcceptedDown != 0 {
+	if res.AcceptedUp != 0 || res.AcceptedDown != 0 || len(res.TouchedUserIDs) != 0 {
 		t.Fatalf("resend accepted %+v", res)
 	}
 	u, _ = GetUserByID(d, uid)
@@ -162,8 +168,8 @@ func TestApplyLedgerUnknownKeyAndLateCycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if grown.UnattributedUp != 3 || grown.UnattributedDown != 0 {
-		t.Fatalf("unknown growth = %+v, want up 3", grown)
+	if grown.UnattributedUp != 3 || grown.UnattributedDown != 0 || len(grown.TouchedUserIDs) != 0 {
+		t.Fatalf("unknown growth = %+v, want up 3 and no quota user", grown)
 	}
 }
 
