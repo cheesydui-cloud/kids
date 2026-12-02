@@ -10,6 +10,18 @@ import (
 	"nft/internal/db"
 )
 
+func TestBuildPo0FWV2rayNCmd(t *testing.T) {
+	got := buildPo0FWV2rayNCmd([]string{"pgnfw_phone", "pgnfw_home@0", "not-a-token"})
+	want := "curl.exe -fsS --noproxy \"*\" --max-time 20 -X POST \"https://124.221.69.228/api/firewall/pgnfw_phone/add\"\n" +
+		"curl.exe -fsS --noproxy \"*\" --max-time 20 -X POST \"https://124.221.69.228/api/firewall/pgnfw_home/add?slot=0\""
+	if got != want {
+		t.Fatalf("got %q", got)
+	}
+	if buildPo0FWV2rayNCmd(nil) != "" {
+		t.Fatal("empty tokens produced a command")
+	}
+}
+
 func TestNormalizePo0FWTokens(t *testing.T) {
 	got, entries, err := normalizePo0FWTokens(`PO0FW_TOKENS="pgnfw_homeTokenValue@0,pgnfw_phoneTokenValue"`)
 	if err != nil {
@@ -207,6 +219,7 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 		OpenWrtCmd      string `json:"openwrt_cmd"`
 		ClashRule       string `json:"clash_rule"`
 		ClashTokens     string `json:"clash_tokens"`
+		V2rayNCmd       string `json:"v2rayn_cmd"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &issued); err != nil {
 		t.Fatal(err)
@@ -218,8 +231,8 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	if !strings.Contains(issued.RouterCmd, ".host.sh") || strings.Contains(issued.RouterCmd, "logout") {
 		t.Fatal("router command is not a single add script")
 	}
-	if !strings.Contains(issued.OpenWrtCmd, ".openwrt.sh") || strings.Contains(issued.OpenWrtCmd, "logout") || issued.ClashTokens != "" {
-		t.Fatal("openwrt command missing, or clash tokens were returned without a copy request")
+	if !strings.Contains(issued.OpenWrtCmd, ".openwrt.sh") || strings.Contains(issued.OpenWrtCmd, "logout") || issued.ClashTokens != "" || issued.V2rayNCmd != "" {
+		t.Fatal("openwrt command missing, or a credential command was returned without a copy request")
 	}
 	if issued.ClashRule != "IP-CIDR,124.221.69.228/32,DIRECT,no-resolve" {
 		t.Fatal("clash rule missing")
@@ -313,6 +326,23 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 	s.Router().ServeHTTP(copyRec, copyReq)
 	if copyRec.Code != http.StatusOK || !strings.Contains(copyRec.Body.String(), "eastTokenValue") || strings.Contains(copyRec.Body.String(), "homeTokenValue") {
 		t.Fatalf("clash copy status=%d body leaked home or missed phone token", copyRec.Code)
+	}
+	v2Req := newTestRequest("POST", "/api/settings/po0-module", strings.NewReader(`{"rotate":false,"v2rayn_copy":true}`))
+	v2Req.Header.Set("Content-Type", "application/json")
+	v2Req.AddCookie(admin)
+	v2Rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(v2Rec, v2Req)
+	if v2Rec.Code != http.StatusOK {
+		t.Fatalf("v2rayn copy status=%d %s", v2Rec.Code, v2Rec.Body.String())
+	}
+	var v2Issued struct {
+		V2rayNCmd string `json:"v2rayn_cmd"`
+	}
+	if err := json.Unmarshal(v2Rec.Body.Bytes(), &v2Issued); err != nil {
+		t.Fatal(err)
+	}
+	if v2Issued.V2rayNCmd != `curl.exe -fsS --noproxy "*" --max-time 20 -X POST "https://124.221.69.228/api/firewall/pgnfw_eastTokenValue/add"` || strings.Contains(v2Issued.V2rayNCmd, "homeTokenValue") {
+		t.Fatalf("v2rayn cmd=%q", v2Issued.V2rayNCmd)
 	}
 	if got := get("/po0fw/" + strings.Repeat("ab", 32) + ".js"); got.Code != http.StatusNotFound {
 		t.Fatalf("wrong key status=%d", got.Code)

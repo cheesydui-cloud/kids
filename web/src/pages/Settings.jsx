@@ -691,6 +691,32 @@ export default function Settings() {
   )
 }
 
+const PO0_FW_HOST = '124.221.69.228'
+const PO0_CLASH_RULE = 'IP-CIDR,124.221.69.228/32,DIRECT,no-resolve'
+const PO0_V2RAYN_RULE = `{
+  "type": "field",
+  "ip": ["124.221.69.228/32"],
+  "outboundTag": "direct"
+}`
+
+function Po0Code({ children }) {
+  return <code className="font-mono text-[12px] text-ink-soft">{children}</code>
+}
+
+function Po0Steps({ start, children }) {
+  return (
+    <ol start={start} className="m-0 mb-4 list-decimal space-y-1.5 pl-5 text-[13px] leading-relaxed text-ink-mut">
+      {children}
+    </ol>
+  )
+}
+
+function Po0Pre({ children }) {
+  return (
+    <pre className="m-0 mb-4 overflow-x-auto whitespace-pre-wrap break-all rounded-[10px] border border-line bg-raised px-3 py-2.5 font-mono text-[12px] leading-relaxed text-ink-soft">{children}</pre>
+  )
+}
+
 function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
   const rows = form.po0_rows || []
   const [busy, setBusy] = useState(false)
@@ -701,7 +727,7 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
   const hasPinned = rows.some(rowLooksPinned)
   const hasPhone = rows.some(r => r.inModule && (r.keepName || r.token.trim() || r.name.trim()))
 
-  const issue = async (rotate, clashCopy) => {
+  const issue = async (rotate, clashCopy, v2raynCopy) => {
     if (rotate && !(await confirm({
       title: '更换模块链接',
       message: '旧链接马上失效。手机上已经安装的模块要重新装一次。OpenWrt 和路由器上的定时任务也要换成新命令。',
@@ -710,13 +736,30 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
     setBusy(true)
     try {
       if (!(await onSave())) return
-      const data = await api.post('/settings/po0-module', { rotate: !!rotate, clash_copy: !!clashCopy })
+      const data = await api.post('/settings/po0-module', {
+        rotate: !!rotate,
+        clash_copy: !!clashCopy,
+        v2rayn_copy: !!v2raynCopy,
+      })
       return data
     } catch (err) {
       toast(err.message, 'error')
       return null
     } finally {
       setBusy(false)
+    }
+  }
+
+  const copyText = async (text, okText) => {
+    if (!text) {
+      toast('这一项还没有可复制的内容', 'error')
+      return
+    }
+    try {
+      await copyToClipboard(text)
+      toast(okText)
+    } catch (err) {
+      toast(err.message || '复制失败', 'error')
     }
   }
 
@@ -795,8 +838,24 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
       </div>
 
       <div>
+        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">加白怎么提交</h3>
+        <p className="text-[13px] text-ink-mut m-0 leading-relaxed">
+          下面每种软件都要先让本机直连 <Po0Code>{PO0_FW_HOST}</Po0Code>，再向这个地址 POST 一次。防火墙记下的是这次请求的来源地址，按 /24 记。同一段里换 IP 不用重新占位置。换了 Wi-Fi、蜂窝或宽带重拨，公网段变了，要再提交一次。白名单写满后会挤掉最旧的地址，被挤出后也要再提交。请求进了代理，记下的是节点出口，这台设备仍然进不去。加白接口要 POST，浏览器地址栏打开不算提交。面板不会代发。钉了槽位的家宽凭证只在路由器上提交。同一条凭证再写进手机、po0-clash 或 V2rayN，会把家里钉住的地址顶掉。
+        </p>
+      </div>
+
+      <div>
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">手机小火箭</h3>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">勾选「写入手机」的机器会装进模块。模块把官方地址排出代理和隧道，全局路由也会直连这一处。等 10 分钟不会换上这条排除，升级后必须再点一次「安装到小火箭」。不用改模块文字，也不用改底部开关。装完如果没有马上弹出通知，把小火箭开关关一下再打开。链接不要发给别人。</p>
+        <Po0Steps>
+          <li>在上面勾选要加白的机器的「写入手机」，然后保存设置。没勾的机器不会进模块。钉了槽位的家宽不要勾。</li>
+          <li>「面板」页先填写面板地址。手机浏览器要能打开这个地址，模块才能装上。</li>
+          <li>点「安装到小火箭」。手机没有跳进小火箭时，改点「复制安装链接」。打开小火箭的「配置」，找到「模块」，点加号，选从 URL 安装，粘贴链接。</li>
+          <li>装完不要打开模块改文字，也不用改底部开关。模块已经把官方地址排出代理和隧道，全局路由也会从手机自己的网卡出去。</li>
+          <li>模块列表里如果出现两条同名的，关掉旧的那条，只留刚装上的。</li>
+          <li>打开小火箭开关。切换 Wi-Fi 或蜂窝时会马上加一次，之后每 10 分钟再加一次。成功通知是 <Po0Code>1/1 · 出口</Po0Code>，后面跟着手机自己的公网 IP。没有马上弹出通知，把开关关一下再打开。</li>
+          <li>通知里如果写着请求仍走了代理，或出现错误 310，再点一次「安装到小火箭」。等 10 分钟只会更新脚本，不会换上新的隧道排除。面板升级后也要再点一次安装。</li>
+          <li>安装链接不要发给别人。点「更换链接」后旧链接马上失效，手机要重装。OpenWrt 和路由器上的定时命令也要换成新的。</li>
+        </Po0Steps>
         {!form.panel_url.trim() && (
           <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">先在「面板」页填写面板地址。手机要能打开这个地址，才能装上模块。</p>
         )}
@@ -839,20 +898,26 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
 
       <div>
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">Clash</h3>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">把直连规则放到 Clash、Mihomo、OpenClash 规则最前面。YAML 的 rules 下写成带横杠的一行。OpenClash 还要打开「绕过本机」，否则路由器自己的加白仍会进代理。Windows、macOS、Android 可以用 po0-clash：打开「po0 加白」，贴上勾选了「写入手机」的凭证，打开自动加白。Android 第一次打开后重启一次 VPN。钉了槽位的家宽不要贴进 po0-clash。</p>
+        <Po0Steps>
+          <li>点「复制直连规则」。Clash、Mihomo、Clash Verge、OpenClash 都用这一条。</li>
+          <li>打开正在使用的配置。Clash Verge 在配置上点编辑文件，或用覆写把规则插到最前。Mihomo 打开当前配置。OpenClash 到覆写设置里的自定义规则。</li>
+          <li>手改 YAML 时，在 <Po0Code>rules:</Po0Code> 的下一行写上下面这一行，横杠和空格保留。自定义规则框如果是一行一条、没有 <Po0Code>rules:</Po0Code>，就贴复制出来的那一行。</li>
+        </Po0Steps>
+        <Po0Pre>{`rules:\n  - ${PO0_CLASH_RULE}`}</Po0Pre>
+        <Po0Steps start={4}>
+          <li>保存并重新加载配置。运行模式选规则。选全局时这条规则不生效，加白会进节点。</li>
+          <li>开了 TUN 也要把这条放在最前面。TUN 会把访问送进核心，核心按这条从本机网卡发出。</li>
+          <li>OpenClash 还要在插件设置里打开「绕过本机」。不打开时，路由器自己发出的加白仍会进代理。</li>
+          <li>规则只负责直连。Windows、macOS、Android 再点「复制 po0-clash 凭证」，打开 po0-clash 的「po0 加白」，整段贴上，打开自动加白。Android 第一次打开后，把 VPN 关掉再开一次。</li>
+          <li>这台电脑没有 po0-clash 时，先确认直连规则已经生效，再执行下面 V2rayN 一节复制的加白命令。</li>
+          <li>钉了槽位的家宽不要贴进 po0-clash。凭证不要发给别人。</li>
+        </Po0Steps>
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             className="btn-secondary"
             disabled={saving || busy}
-            onClick={async () => {
-              try {
-                await copyToClipboard('IP-CIDR,124.221.69.228/32,DIRECT,no-resolve')
-                toast('已复制。放到规则最前面')
-              } catch (err) {
-                toast(err.message || '复制失败', 'error')
-              }
-            }}
+            onClick={() => copyText(PO0_CLASH_RULE, '已复制。放到规则最前面')}
           >复制直连规则</button>
           <button
             type="button"
@@ -877,8 +942,87 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
       </div>
 
       <div>
+        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">V2rayN</h3>
+        <Po0Steps>
+          <li>V2rayN 没有小火箭那种模块。要先加一条直连路由，再在这台电脑上 POST 加白。</li>
+          <li>打开 V2rayN，点「设置」→「路由设置」。</li>
+          <li>看主界面当前选中的路由。带「全局」的预设会盖掉后面加的直连，改用一套可以编辑的规则路由。</li>
+          <li>在路由设置里选中正在使用的那一套。它锁着不能改时，先复制一套，保存后回到主界面，把路由下拉改成复制出来的那一套。</li>
+          <li>添加一条规则。IP 填 <Po0Code>{PO0_FW_HOST}</Po0Code>，出站填 <Po0Code>direct</Po0Code>。域名、端口、协议、进程都留空，启用勾上。</li>
+          <li>用上移把它放到第一条。规则从上往下匹配，放下面会被别的规则先接走。</li>
+          <li>保存后重新加载配置，或把核心停一下再启动。主界面的路由下拉要停在刚改的那一套。</li>
+          <li>开了 Tun 模式时，这条直连仍要在最上面。Tun 会把访问送进核心，核心按这条从本机网卡出去。只关系统代理不够。</li>
+          <li>手改路由 JSON 时，把下面这段放在 <Po0Code>rules</Po0Code> 数组的第一项。出站标签用已有的 <Po0Code>direct</Po0Code>。</li>
+        </Po0Steps>
+        <Po0Pre>{PO0_V2RAYN_RULE}</Po0Pre>
+        <Po0Steps start={10}>
+          <li>点「复制 Windows 加白命令」。在这台电脑打开 PowerShell 或 cmd，整段粘贴回车。命令形如 <Po0Code>{`curl.exe -fsS --noproxy "*" --max-time 20 -X POST "https://${PO0_FW_HOST}/api/firewall/凭证/add"`}</Po0Code>。凭证带槽位时，按钮会自动加上 <Po0Code>?slot=</Po0Code>。</li>
+          <li>macOS 或 Linux 点另一条按钮。它把 <Po0Code>curl.exe</Po0Code> 换成 <Po0Code>curl</Po0Code>，其余相同。</li>
+          <li><Po0Code>--noproxy "*"</Po0Code> 让这次 POST 不走系统代理。Tun 仍靠上面的直连规则出网卡。</li>
+          <li>看返回里的 <Po0Code>currentIp</Po0Code>。它是 /24，应和这台电脑现在的公网地址在同一段。<Po0Code>whitelist</Po0Code> 里能看到这一段。对上的是节点出口时，回到路由那几步，请求还在走代理。</li>
+          <li>命令只用勾了「写入手机」的凭证。钉了槽位的家宽用 OpenWrt 或下面的路由器命令。</li>
+          <li>换了网络，或地址被别的设备挤出后，再执行一次。想每 10 分钟自动跑：把命令存成 <Po0Code>po0-add.bat</Po0Code>，一行一条。打开任务计划程序，创建任务，触发器按每天并重复间隔 10 分钟、持续时间无限期。操作启动这个 bat。条件里取消「只有在计算机使用交流电源时才启动」。保存后右键运行一次，再到防火墙卡片核对来源地址。</li>
+          <li>命令和 bat 里有凭证，不要发给别人，也不要放进共享目录。</li>
+        </Po0Steps>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy}
+            onClick={() => copyText(PO0_FW_HOST, '已复制。填到路由规则的 IP')}
+          >复制直连地址</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy}
+            onClick={() => copyText(PO0_V2RAYN_RULE, '已复制。放到路由 JSON 的 rules 最前面')}
+          >复制路由片段</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy || form.po0_clear_fw || !hasPhone}
+            onClick={async () => {
+              const data = await issue(false, false, true)
+              const text = data && data.v2rayn_cmd
+              if (!text) {
+                if (data) toast('没有可复制的加白命令', 'error')
+                return
+              }
+              await copyText(text, '已复制。在这台电脑的 PowerShell 或 cmd 里整段粘贴，不要发给别人')
+            }}
+          >复制 Windows 加白命令</button>
+          <button
+            type="button"
+            className="btn-secondary"
+            disabled={saving || busy || form.po0_clear_fw || !hasPhone}
+            onClick={async () => {
+              const data = await issue(false, false, true)
+              const text = data && data.v2rayn_cmd
+              if (!text) {
+                if (data) toast('没有可复制的加白命令', 'error')
+                return
+              }
+              await copyText(text.replaceAll('curl.exe', 'curl'), '已复制。在 macOS 或 Linux 终端里整段粘贴，不要发给别人')
+            }}
+          >复制 macOS / Linux 加白命令</button>
+        </div>
+        {!hasPhone && (
+          <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mt-3">先勾选「写入手机」并保存，才能复制加白命令。</p>
+        )}
+      </div>
+
+      <div>
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">OpenWrt</h3>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">在软路由上整行执行，不要分段贴进 SSH。它会装上每 10 分钟的定时，WAN 重连后几秒再加一次。全部已保存的机器都会加白，钉了槽位的保持钉住。请求直连，不会退出 SSH。改完凭证不用重装，下次运行会向面板要新凭证。同时开着 OpenClash 时，打开「绕过本机」。安装命令不要发给别人。</p>
+        <Po0Steps>
+          <li>先保存要加白的机器。这条命令会给全部已保存的机器加白，钉了槽位的保持钉住，没钉的按普通白名单写入。</li>
+          <li>「面板」页填写面板地址。路由器要能打开这个地址，定时任务才能装上。</li>
+          <li>点「复制安装命令」。SSH 登录软路由，把整行粘贴进去执行。不要拆成几段。命令本身不会退出 SSH。</li>
+          <li>执行完会装上 <Po0Code>/usr/bin/po0fw</Po0Code>，并写入每 10 分钟的 cron。WAN 或 PPPoE 重连后大约 5 秒会再加一次。第一次执行结束时已经加过一次白。</li>
+          <li>再执行 <Po0Code>cat /tmp/po0fw.log</Po0Code>。成功时能看到返回里的 <Po0Code>whitelist</Po0Code> 和 <Po0Code>currentIp</Po0Code>。<Po0Code>currentIp</Po0Code> 应是路由器现在的公网段。</li>
+          <li>以后只改凭证或机器名，不用重装。下一次定时会向面板要新凭证。点过「更换链接」后，旧命令失效，要重新复制再执行一次。</li>
+          <li>软路由同时开着 OpenClash 时，打开「绕过本机」，并把 Clash 那条直连规则放在规则最前面。否则定时加白仍会从节点出去。</li>
+          <li>安装命令不要发给别人。</li>
+        </Po0Steps>
         {!form.panel_url.trim() && (
           <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">先在「面板」页填写面板地址。路由器要能打开这个地址。</p>
         )}
@@ -893,7 +1037,13 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
       {hasPinned && (
         <div>
           <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">其他路由器</h3>
-          <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">不是 OpenWrt 时，钉了槽位的机器用这一行。它只加白，不会退出 SSH。要自动跑，把同一行放进 cron，每 10 分钟一次。加白请求直连，不走代理。</p>
+          <Po0Steps>
+            <li>OpenWrt 用上面的安装命令。这台是别的系统，并且上面有钉了槽位的机器时，用这一行。命令里只有钉了槽位的机器。</li>
+            <li>SSH 登录这台家宽路由器，整行粘贴执行。它只提交加白，不会退出 SSH，请求不走代理。</li>
+            <li>要自动跑，把同一行放进 cron，每 10 分钟一次。行首加上 <Po0Code>*/10 * * * *</Po0Code>，行尾加上 <Po0Code>{'>/tmp/po0fw.log 2>&1'}</Po0Code>。</li>
+            <li>改了凭证后，重新复制，替换 cron 里的旧行。更换链接后旧命令失效。</li>
+            <li>命令不要发给别人。没钉槽位的机器用上面的手机、Clash 或 V2rayN。</li>
+          </Po0Steps>
           <button
             type="button"
             className="btn-secondary"

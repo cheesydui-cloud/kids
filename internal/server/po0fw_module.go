@@ -201,6 +201,31 @@ func buildPo0FWHostScript(tokens []string) string {
 	return b.String()
 }
 
+// buildPo0FWV2rayNCmd is a Windows one-shot for the machines marked for phones.
+// curl.exe avoids the PowerShell curl alias. --noproxy keeps the POST off the
+// system proxy so the firewall sees this PC. TUN still needs a direct route
+// for the same address, or the packet never leaves the physical NIC.
+func buildPo0FWV2rayNCmd(tokens []string) string {
+	var b strings.Builder
+	for _, raw := range tokens {
+		tok, slot, err := splitPo0FWToken(raw)
+		if err != nil || tok == "" {
+			continue
+		}
+		u := "https://124.221.69.228/api/firewall/" + tok + "/add"
+		if slot != "" {
+			u += "?slot=" + slot
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(`curl.exe -fsS --noproxy "*" --max-time 20 -X POST "`)
+		b.WriteString(u)
+		b.WriteString(`"`)
+	}
+	return b.String()
+}
+
 func shellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -345,8 +370,9 @@ func (s *Server) servePo0FWAsset(w http.ResponseWriter, r *http.Request) {
 func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	var body struct {
-		Rotate    bool `json:"rotate"`
-		ClashCopy bool `json:"clash_copy"`
+		Rotate     bool `json:"rotate"`
+		ClashCopy  bool `json:"clash_copy"`
+		V2rayNCopy bool `json:"v2rayn_copy"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -387,6 +413,11 @@ func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 		resp["phone_names"] = names
 		if body.ClashCopy {
 			resp["clash_tokens"] = strings.Join(po0FWTokenList(phone), "\n")
+		}
+		if body.V2rayNCopy {
+			if cmd := buildPo0FWV2rayNCmd(po0FWTokenList(phone)); cmd != "" {
+				resp["v2rayn_cmd"] = cmd
+			}
 		}
 	}
 	if len(pinned) > 0 {
