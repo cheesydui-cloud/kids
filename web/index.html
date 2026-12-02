@@ -13,7 +13,9 @@
         var dark = t === 'dark' || (t == null && window.matchMedia('(prefers-color-scheme: dark)').matches)
         if (dark) document.documentElement.classList.add('dark')
         var s = localStorage.getItem('nf-skin')
-        document.documentElement.setAttribute('data-skin', s === 'porcelain' || s === 'pixel' ? s : 'xuan')
+        var skin = (s === 'porcelain' || s === 'pixel' || s === 'hud') ? s : 'xuan'
+        document.documentElement.setAttribute('data-skin', skin)
+        if (skin === 'hud') document.documentElement.classList.add('dark')
       })()
     </script>
   </head>

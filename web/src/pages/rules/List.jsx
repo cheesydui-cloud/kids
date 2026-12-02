@@ -54,7 +54,6 @@ export default function RulesList() {
     return mergeLanding(manual, sub)
   }, [user, localVer, nodeRoles])
 
-  const landingNodes = localNodes
   const localIdx = useMemo(() => landingIndex(localNodes), [localNodes])
 
   const addProxyURI = (uri) => {
@@ -230,7 +229,7 @@ export default function RulesList() {
 
       <RuleFormModal
         open={createOpen} onClose={() => setCreateOpen(false)} title="创建规则" submitLabel="创建规则"
-        nodes={nodes} landingNodes={landingNodes} bindings={bindings} initial={createInitial} onAddProxyURI={addProxyURI} users={pickerUsers}
+        nodes={nodes} bindings={bindings} initial={createInitial} onAddProxyURI={addProxyURI} users={pickerUsers}
         onSubmit={async (form) => {
           const res = await api.post('/rules', ruleFormToPayload(form))
           toast('规则已创建'); setCreateOpen(false)
@@ -239,7 +238,7 @@ export default function RulesList() {
 
       <RuleFormModal
         open={!!editRule} onClose={() => setEditRule(null)} title="编辑规则" submitLabel="保存并重下发"
-        nodes={nodes} landingNodes={landingNodes} bindings={bindings} initial={editRule ? ruleToForm(editRule) : null} onAddProxyURI={addProxyURI} users={pickerUsers}
+        nodes={nodes} bindings={bindings} initial={editRule ? ruleToForm(editRule) : null} onAddProxyURI={addProxyURI} users={pickerUsers}
         onSubmit={async (form) => {
           await api.put(`/rules/${editRule.id}`, ruleFormToPayload(form))
           toast('已保存并重下发'); setEditRule(null); load()

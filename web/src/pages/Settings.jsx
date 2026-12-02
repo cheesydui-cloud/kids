@@ -210,7 +210,6 @@ export default function Settings() {
       }
       await api.post('/settings', body)
       toast('设置已保存')
-      return true
       const data = await api.get('/settings')
       applySession({ panel_name: form.panel_name, monitor_url: data.monitor_url || '', panel_skin: data.panel_skin || 'xuan' })
       setForm(f => ({
@@ -234,6 +233,7 @@ export default function Settings() {
         po0_fw_configured: !!data.po0_fw_configured,
         po0_clear_fw: false,
       }))
+      return true
     } catch (err) {
       setError(err.message)
       return false
