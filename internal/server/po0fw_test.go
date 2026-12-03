@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"nft/internal/db"
@@ -360,3 +362,205 @@ func TestPo0FWModuleInstallsPhoneAndRouterSeparately(t *testing.T) {
 		t.Fatal("old module link still worked after rotate")
 	}
 }
+
+func TestParsePo0FWStatusKeepsEachLimit(t *testing.T) {
+	enabled, limit, entries, err := parsePo0FWStatus([]byte(`{"enabled":true,"whitelist":[{"ip":"1.2.3.0/24","slot":1}]}`))
+	if err != nil || !enabled || limit != nil || len(entries) != 1 || entries[0].Slot == nil || *entries[0].Slot != 1 {
+		t.Fatalf("missing limit: enabled=%v limit=%v entries=%+v err=%v", enabled, limit, entries, err)
+	}
+	for _, n := range []int{5, 6, 7, 8} {
+		_, limit, _, err = parsePo0FWStatus([]byte(`{"enabled":true,"limit":` + strconv.Itoa(n) + `,"whitelist":[]}`))
+		if err != nil || limit == nil || *limit != n {
+			t.Fatalf("limit %d parsed as %v err=%v", n, limit, err)
+		}
+	}
+	_, limit, entries, err = parsePo0FWStatus([]byte(`{"enabled":false,"limit":null,"currentIp":"203.0.113.8","whitelist":[{"ip":"9.9.9.0/24","slot":null}]}`))
+	if err != nil || limit != nil || len(entries) != 1 || entries[0].Slot != nil {
+		t.Fatalf("null limit: limit=%v entries=%+v err=%v", limit, entries, err)
+	}
+}
+
+func TestPo0FWStatusURLIsReadOnly(t *testing.T) {
+	got, err := po0FWStatusRequestURL("https://124.221.69.228/", "pgnfw_homeTokenValue@3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "https://124.221.69.228/api/firewall/pgnfw_homeTokenValue" || strings.Contains(got, "/add") || strings.Contains(got, "slot=") {
+		t.Fatalf("url=%s", got)
+	}
+}
+
+func TestPo0FWWhitelistReadsLimitPerMachine(t *testing.T) {
+	var mu sync.Mutex
+	var hits int
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || strings.Contains(r.URL.Path, "/add") || r.URL.RawQuery != "" || strings.Contains(r.URL.Path, "@") {
+			t.Errorf("upstream %s %s?%s", r.Method, r.URL.Path, r.URL.RawQuery)
+		}
+		mu.Lock()
+		hits++
+		mu.Unlock()
+		switch {
+		case strings.Contains(r.URL.Path, "pgnfw_homeTokenValue"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"enabled": true,
+				"limit": 8,
+				"currentIp": "203.0.113.50",
+				"whitelist": [
+					{"ip": "1.2.3.0/24", "slot": null},
+					{"ip": "5.6.7.0/24", "slot": 2},
+					{"ip": "8.8.8.0/24", "slot": 0},
+					{"ip": "7.7.7.0/24"},
+					{"ip": "6.6.6.0/24", "slot": 1},
+					"ignore-me",
+					{"ip": "4.4.4.0/24", "slot": 3},
+					{"ip": "3.3.3.0/24", "slot": null}
+				]
+			}`))
+		case strings.Contains(r.URL.Path, "pgnfw_eastTokenValue"):
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("pgnfw_eastTokenValue"))
+		case strings.Contains(r.URL.Path, "pgnfw_southTokenValue"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"enabled":true,"whitelist":[{"ip":"2.2.2.0/24","slot":null}]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	prev := po0FWStatusBase
+	po0FWStatusBase = upstream.URL
+	t.Cleanup(func() { po0FWStatusBase = prev })
+
+	d := openDB(t)
+	s := newServer(t, d)
+	admin := loginAsAdmin(t, d)
+	_, userCookie := loginAsUser(t, d, 1)
+
+	req := newTestRequest("GET", "/api/settings/po0-whitelist", nil)
+	req.AddCookie(userCookie)
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "pgnfw_") {
+		t.Fatalf("user: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = newTestRequest("GET", "/api/settings/po0-whitelist", nil)
+	req.AddCookie(admin)
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "pgnfw_") {
+		t.Fatalf("empty: %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	if hits != 0 {
+		t.Fatalf("empty settings called upstream %d times", hits)
+	}
+	mu.Unlock()
+
+	body, _ := json.Marshal(map[string]any{
+		"panel_url":  "http://127.0.0.1:7788",
+		"po0_fw_set": true,
+		"po0_fw_items": []map[string]string{
+			{"name": "广州入口", "token": "pgnfw_homeTokenValue@0"},
+			{"name": "华东", "token": "pgnfw_eastTokenValue"},
+			{"name": "华南", "token": "pgnfw_southTokenValue"},
+		},
+	})
+	req = newTestRequest("POST", "/api/settings", strings.NewReader(string(body)))
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(admin)
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", rec.Code, rec.Body.String())
+	}
+
+	req = newTestRequest("GET", "/api/settings/po0-whitelist", nil)
+	req.AddCookie(admin)
+	rec = httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("whitelist: %d %s", rec.Code, rec.Body.String())
+	}
+	raw := rec.Body.String()
+	for _, leak := range []string{"pgnfw_", "homeTokenValue", "eastTokenValue", "southTokenValue", "203.0.113.50", "/add"} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("response leaked %q", leak)
+		}
+	}
+	var resp struct {
+		Machines []struct {
+			Name    string `json:"name"`
+			Enabled bool   `json:"enabled"`
+			Limit   *int   `json:"limit"`
+			Count   int    `json:"count"`
+			Entries []struct {
+				IP   string `json:"ip"`
+				Slot *int   `json:"slot"`
+			} `json:"entries"`
+			Error string `json:"error"`
+		} `json:"machines"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Machines) != 3 {
+		t.Fatalf("machines=%d", len(resp.Machines))
+	}
+	byName := map[string]int{}
+	for i, m := range resp.Machines {
+		byName[m.Name] = i
+	}
+	home := resp.Machines[byName["广州入口"]]
+	if !home.Enabled || home.Limit == nil || *home.Limit != 8 || home.Count != 7 || home.Error != "" {
+		t.Fatalf("home=%+v", home)
+	}
+	want := []struct {
+		ip   string
+		slot *int
+	}{
+		{"8.8.8.0/24", intPtr(0)},
+		{"6.6.6.0/24", intPtr(1)},
+		{"5.6.7.0/24", intPtr(2)},
+		{"4.4.4.0/24", intPtr(3)},
+		{"1.2.3.0/24", nil},
+		{"7.7.7.0/24", nil},
+		{"3.3.3.0/24", nil},
+	}
+	if len(home.Entries) != len(want) {
+		t.Fatalf("entries=%+v", home.Entries)
+	}
+	for i, w := range want {
+		got := home.Entries[i]
+		if got.IP != w.ip || (w.slot == nil) != (got.Slot == nil) || (w.slot != nil && *got.Slot != *w.slot) {
+			t.Fatalf("entry %d got %+v", i, got)
+		}
+	}
+	east := resp.Machines[byName["华东"]]
+	if east.Error != "读取失败（HTTP 500）" || east.Limit != nil || east.Count != 0 {
+		t.Fatalf("east=%+v", east)
+	}
+	south := resp.Machines[byName["华南"]]
+	if south.Error != "" || south.Limit != nil || south.Count != 1 || len(south.Entries) != 1 || south.Entries[0].IP != "2.2.2.0/24" {
+		t.Fatalf("south=%+v", south)
+	}
+
+	auditRows, err := d.Query(`SELECT payload FROM audit_logs`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer auditRows.Close()
+	for auditRows.Next() {
+		var payload string
+		if err := auditRows.Scan(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(payload, "pgnfw_") || strings.Contains(payload, "TokenValue") {
+			t.Fatalf("audit leaked credential: %s", payload)
+		}
+	}
+}
+
+func intPtr(n int) *int { return &n }

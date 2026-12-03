@@ -718,6 +718,7 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/settings", s.apiGetSettings)
 			r.Post("/settings", s.apiSaveSettings)
+			r.Get("/settings/po0-whitelist", s.apiPo0FWWhitelist)
 			r.Post("/settings/po0-module", s.apiIssuePo0FWModule)
 			r.Post("/settings/logo", s.apiUploadPanelLogo)
 			r.Delete("/settings/logo", s.apiClearPanelLogo)

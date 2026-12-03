@@ -717,9 +717,78 @@ function Po0Pre({ children }) {
   )
 }
 
+function Po0WhitelistView({ machine, busy }) {
+  if (!machine) {
+    if (busy) return <p className="text-[12px] text-ink-mut m-0 mt-1">正在读取白名单…</p>
+    return null
+  }
+  if (machine.error) {
+    return <p className="text-[12px] text-rose-700 dark:text-rose-300 m-0 mt-1">{machine.error}</p>
+  }
+  const entries = machine.entries || []
+  const count = Number.isInteger(machine.count) ? machine.count : entries.length
+  const hasLimit = machine.limit !== null && machine.limit !== undefined
+  return (
+    <div className="mt-1.5 rounded-[10px] border border-line bg-raised px-3 py-2">
+      <div className="mb-1 flex items-center justify-between gap-2 text-[12px] text-ink-soft">
+        <span>白名单</span>
+        <span className="font-mono">{hasLimit ? `${count} / ${machine.limit}` : String(count)}</span>
+      </div>
+      {machine.enabled === false && (
+        <p className="text-[12px] text-ink-mut m-0 mb-1">这台防火墙未开启。</p>
+      )}
+      {!hasLimit && (
+        <p className="text-[12px] text-ink-mut m-0 mb-1">这台没有返回槽位上限。</p>
+      )}
+      {entries.length === 0 ? (
+        <p className="text-[12px] text-ink-mut m-0">还没有白名单。</p>
+      ) : (
+        <ul className="m-0 list-none space-y-1 p-0">
+          {entries.map((entry, index) => (
+            <li key={`${entry.ip}-${index}`} className="flex items-center justify-between gap-2 font-mono text-[12px] text-ink-soft">
+              <span className="break-all">{entry.ip}</span>
+              {(entry.slot === 0 || Number.isInteger(entry.slot)) && (
+                <span className="shrink-0 font-sans text-ink-mut">槽位 {entry.slot}</span>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
 function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
   const rows = form.po0_rows || []
   const [busy, setBusy] = useState(false)
+  const [lists, setLists] = useState(null)
+  const [listBusy, setListBusy] = useState(false)
+  const [listErr, setListErr] = useState('')
+  const [listTick, setListTick] = useState(0)
+  const listSeq = useRef(0)
+  const savedKey = rows.map(r => r.keepName).filter(Boolean).join('\n')
+
+  useEffect(() => {
+    if (!savedKey) {
+      setLists(null)
+      setListErr('')
+      return
+    }
+    const seq = ++listSeq.current
+    let cancel = false
+    setListBusy(true)
+    setListErr('')
+    api.get('/settings/po0-whitelist').then(data => {
+      if (cancel || seq !== listSeq.current) return
+      setLists(Array.isArray(data && data.machines) ? data.machines : [])
+    }).catch(err => {
+      if (cancel || seq !== listSeq.current) return
+      setListErr((err && err.message) || '读取失败')
+    }).finally(() => {
+      if (!cancel && seq === listSeq.current) setListBusy(false)
+    })
+    return () => { cancel = true }
+  }, [savedKey, listTick])
   const patch = (key, field, value) => {
     set('po0_rows', rows.map(r => (r.key === key ? { ...r, [field]: value } : r)))
   }
@@ -781,8 +850,19 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
   return (
     <div className="space-y-8">
       <div>
-        <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">加白凭证</h3>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。</p>
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-[15px] font-semibold text-ink m-0">加白凭证</h3>
+          <button
+            type="button"
+            className="btn-secondary px-3 text-xs"
+            disabled={listBusy || !savedKey}
+            onClick={() => setListTick(n => n + 1)}
+          >{listBusy ? '读取中…' : '刷新'}</button>
+        </div>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。已保存的每台下面列出当前白名单，网段按 /24，钉住的带槽位号，条数用这台自己返回的上限。这一栏只读，面板不会代发。</p>
+        {listErr && (
+          <p className="text-[12px] text-rose-700 dark:text-rose-300 m-0 mb-3">{listErr}</p>
+        )}
         {rows.map(row => (
           <div key={row.key} className="mb-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -818,6 +898,12 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
             </div>
             {row.inModule && rowLooksPinned(row) && (
               <p className="text-[12px] text-rose-700 dark:text-rose-300 m-0 mt-1">这台钉了槽位。写进手机会把家宽地址顶掉。</p>
+            )}
+            {row.keepName && (
+              <Po0WhitelistView
+                machine={(lists || []).find(item => item.name === row.keepName) || null}
+                busy={listBusy && !(lists || []).some(item => item.name === row.keepName)}
+              />
             )}
           </div>
         ))}
