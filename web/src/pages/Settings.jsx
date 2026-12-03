@@ -746,7 +746,10 @@ function Po0WhitelistView({ machine, busy }) {
         <ul className="m-0 list-none space-y-1 p-0">
           {entries.map((entry, index) => (
             <li key={`${entry.ip}-${index}`} className="flex items-center justify-between gap-2 font-mono text-[12px] text-ink-soft">
-              <span className="break-all">{entry.ip}</span>
+              <span className="min-w-0 break-all">
+                {entry.ip}
+                {entry.place ? <span className="ml-2 font-sans text-ink-mut">{entry.place}</span> : null}
+              </span>
               {(entry.slot === 0 || Number.isInteger(entry.slot)) && (
                 <span className="shrink-0 font-sans text-ink-mut">槽位 {entry.slot}</span>
               )}
@@ -859,7 +862,7 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
             onClick={() => setListTick(n => n + 1)}
           >{listBusy ? '读取中…' : '刷新'}</button>
         </div>
-        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。已保存的每台下面列出当前白名单，网段按 /24，钉住的带槽位号，条数用这台自己返回的上限。这一栏只读，面板不会代发。</p>
+        <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">一台一行。机器名用来区分，例如广州入口、华东。凭证从这台机器的防火墙卡片复制，每台不一样。家宽钉槽位写在凭证后面，如 pgnfw_…@0。保存后只显示机器名和掩码。已保存的每台下面列出当前白名单，网段按 /24，后面是这段地址的地点，钉住的带槽位号，条数用这台自己返回的上限。这一栏只读，面板不会代发。</p>
         {listErr && (
           <p className="text-[12px] text-rose-700 dark:text-rose-300 m-0 mb-3">{listErr}</p>
         )}

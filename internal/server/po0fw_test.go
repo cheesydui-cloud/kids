@@ -432,6 +432,14 @@ func TestPo0FWWhitelistReadsLimitPerMachine(t *testing.T) {
 	prev := po0FWStatusBase
 	po0FWStatusBase = upstream.URL
 	t.Cleanup(func() { po0FWStatusBase = prev })
+	prevPlace := po0FWPlaceLookup
+	po0FWPlaceLookup = func(ip string) string {
+		if ip == "8.8.8.0/24" {
+			return "测试地点"
+		}
+		return ""
+	}
+	t.Cleanup(func() { po0FWPlaceLookup = prevPlace })
 
 	d := openDB(t)
 	s := newServer(t, d)
@@ -497,8 +505,9 @@ func TestPo0FWWhitelistReadsLimitPerMachine(t *testing.T) {
 			Limit   *int   `json:"limit"`
 			Count   int    `json:"count"`
 			Entries []struct {
-				IP   string `json:"ip"`
-				Slot *int   `json:"slot"`
+				IP    string `json:"ip"`
+				Slot  *int   `json:"slot"`
+				Place string `json:"place"`
 			} `json:"entries"`
 			Error string `json:"error"`
 		} `json:"machines"`
@@ -537,6 +546,13 @@ func TestPo0FWWhitelistReadsLimitPerMachine(t *testing.T) {
 		if got.IP != w.ip || (w.slot == nil) != (got.Slot == nil) || (w.slot != nil && *got.Slot != *w.slot) {
 			t.Fatalf("entry %d got %+v", i, got)
 		}
+		wantPlace := ""
+		if w.ip == "8.8.8.0/24" {
+			wantPlace = "测试地点"
+		}
+		if got.Place != wantPlace {
+			t.Fatalf("entry %d place %q", i, got.Place)
+		}
 	}
 	east := resp.Machines[byName["华东"]]
 	if east.Error != "读取失败（HTTP 500）" || east.Limit != nil || east.Count != 0 {
@@ -564,3 +580,45 @@ func TestPo0FWWhitelistReadsLimitPerMachine(t *testing.T) {
 }
 
 func intPtr(n int) *int { return &n }
+
+func TestPo0FWPlaceLabel(t *testing.T) {
+	cases := []struct {
+		region string
+		want   string
+	}{
+		{"中国|福建省|福州市|中国电信|CN", "福建 福州"},
+		{"中国|北京市|北京市|联通|CN", "北京"},
+		{"中国|广东省|深圳市|电信|CN", "广东 深圳"},
+		{"中国|0|0|中国电信|CN", ""},
+		{"Australia|Queensland|0|0|AU", "Australia Queensland"},
+		{"Reserved|Reserved|Reserved|0|0", ""},
+	}
+	for _, c := range cases {
+		if got := po0FWPlaceLabel(c.region); got != c.want {
+			t.Fatalf("%q: got %q want %q", c.region, got, c.want)
+		}
+	}
+	if po0FWPlaceQueryIP("222.140.170.0/24") != "222.140.170.1" {
+		t.Fatal("query address")
+	}
+	if po0FWPlaceQueryIP("10.1.2.3") != "10.1.2.3" || po0FWPlaceQueryIP("not-an-ip") != "" {
+		t.Fatal("query parse")
+	}
+}
+
+func TestPo0FWPlaceLookup(t *testing.T) {
+	if got := lookupPo0FWPlace("10.1.2.0/24"); got != "" {
+		t.Fatalf("private place %q", got)
+	}
+	if got := lookupPo0FWPlace("not-an-ip"); got != "" {
+		t.Fatalf("bad place %q", got)
+	}
+	got := lookupPo0FWPlace("1.0.8.0/24")
+	if got != "广东 广州" {
+		t.Fatalf("guangzhou place %q", got)
+	}
+	nanjing := lookupPo0FWPlace("114.114.114.114")
+	if !strings.Contains(nanjing, "南京") {
+		t.Fatalf("nanjing place %q", nanjing)
+	}
+}

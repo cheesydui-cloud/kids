@@ -32,8 +32,9 @@ var (
 )
 
 type po0FWWhitelistEntry struct {
-	IP   string `json:"ip"`
-	Slot *int   `json:"slot"`
+	IP    string `json:"ip"`
+	Slot  *int   `json:"slot"`
+	Place string `json:"place,omitempty"`
 }
 
 type po0FWWhitelistMachine struct {
@@ -109,7 +110,11 @@ func parsePo0FWWhitelist(raw json.RawMessage) []po0FWWhitelistEntry {
 		if ip == "" {
 			continue
 		}
-		out = append(out, po0FWWhitelistEntry{IP: ip, Slot: parsePo0FWSlot(obj.Slot)})
+		out = append(out, po0FWWhitelistEntry{
+			IP:    ip,
+			Slot:  parsePo0FWSlot(obj.Slot),
+			Place: po0FWPlaceLookup(ip),
+		})
 	}
 	return out
 }
