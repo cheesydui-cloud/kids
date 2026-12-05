@@ -1105,11 +1105,13 @@ function Po0Panel({ form, set, saving, onSave, toast, confirm }) {
         <Po0Steps>
           <li>先保存要加白的机器。这条命令会给全部已保存的机器加白，钉了槽位的保持钉住，没钉的按普通白名单写入。</li>
           <li>「面板」页填写面板地址。路由器要能打开这个地址，定时任务才能装上。</li>
+          <li>软路由开着 PassWall 时，先到「服务 → PassWall → 基本设置」，关掉「本机代理」，保存并应用。这一项只影响路由器自己发出的请求，手机和电脑照常走 PassWall。PassWall 2 的「本机代理」默认经常是开的。必须开着本机代理时，在分流规则最前面加一条，IP 填 <Po0Code>{PO0_FW_HOST}</Po0Code>，目标选直连。运行模式是全局时，没有这条，加白会进节点。</li>
+          <li>PassWall 和 OpenClash 不要同时开。只用 OpenClash 时，打开「绕过本机」，并把 Clash 那条直连规则放在规则最前面。否则定时加白仍会从节点出去。</li>
           <li>点「复制安装命令」。SSH 登录软路由，把整行粘贴进去执行。不要拆成几段。命令本身不会退出 SSH。</li>
           <li>执行完会装上 <Po0Code>/usr/bin/po0fw</Po0Code>，并写入每 10 分钟的 cron。WAN 或 PPPoE 重连后大约 5 秒会再加一次。第一次执行结束时已经加过一次白。</li>
-          <li>再执行 <Po0Code>cat /tmp/po0fw.log</Po0Code>。成功时能看到返回里的 <Po0Code>whitelist</Po0Code> 和 <Po0Code>currentIp</Po0Code>。<Po0Code>currentIp</Po0Code> 应是路由器现在的公网段。</li>
+          <li>再执行 <Po0Code>cat /tmp/po0fw.log</Po0Code>。成功时能看到返回里的 <Po0Code>whitelist</Po0Code> 和 <Po0Code>currentIp</Po0Code>。<Po0Code>currentIp</Po0Code> 应是路由器现在的公网段。对上的是节点出口时，本机代理还在接管，回到 PassWall 那一步，改完再执行一次 <Po0Code>/usr/bin/po0fw</Po0Code>。</li>
           <li>以后只改凭证或机器名，不用重装。下一次定时会向面板要新凭证。点过「更换链接」后，旧命令失效，要重新复制再执行一次。</li>
-          <li>软路由同时开着 OpenClash 时，打开「绕过本机」，并把 Clash 那条直连规则放在规则最前面。否则定时加白仍会从节点出去。</li>
+          <li>这段白名单只覆盖从这台软路由网卡直接出去的连接。局域网设备被 PassWall 送到远程节点、再由节点去连防火墙时，记下的是节点地址。那种线路把加白放在出口那台机器上。</li>
           <li>安装命令不要发给别人。</li>
         </Po0Steps>
         {!form.panel_url.trim() && (
