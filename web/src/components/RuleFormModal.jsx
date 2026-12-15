@@ -15,9 +15,11 @@ const EMPTY = { node_id: '', owner_id: 0, name: '', proto: 'tcp', exit: '', exit
 
    When `landingNodes` is provided (the user side passes the merged landing-node
    list — admin-assigned plus the user's own browser-local URIs, even when
-   empty), the exit gains a custom/landing toggle: a landing exit picks a node's
-   host:port, a custom exit takes a host:port. The user's proxy URIs never leave
-   the browser, so the modal only deals in host:port here; the rules page
+   empty), the exit row gains a 落地出口 / 自定义转发 toggle: landing mode picks
+   a node's host:port from the list, custom mode takes a free-form host:port
+   target that the node forwards to directly (plain port forwarding — no proxy
+   protocol, no landing-exit quota). The user's proxy URIs never leave the
+   browser, so the modal only deals in host:port here; the rules page
    resolves the relay URI client-side. Admin callers omit the prop and keep the
    plain host:port box. */
 export function RuleFormModal({ open, onClose, title, submitLabel = '保存', nodes = [], landingNodes, bindings = [], initial, onSubmit, onAddProxyURI, showStack = true, users }) {
@@ -30,20 +32,35 @@ export function RuleFormModal({ open, onClose, title, submitLabel = '保存', no
   useEffect(() => {
     if (!open) return
     const seed = { ...EMPTY, ...(initial || {}) }
-    // A landing exit whose node no longer resolves stays in landing mode
-    // so the picker shows empty and the user can re-select.
-    if (seed.exit_kind === 'landing' && landingEnabled &&
-        !landingNodes.some(n => `${n.host}:${n.port}` === seed.exit)) {
-      // keep as landing — the picker will show empty
-    }
-    // When landing is enabled, force default to landing (no custom option)
-    if (landingEnabled && seed.exit_kind === 'custom') {
-      seed.exit_kind = 'landing'
+    if (landingEnabled) {
+      // The seeded exit decides the mode: an exit that matches one of the
+      // landing nodes is a landing exit; any other non-empty exit is a
+      // custom forward target and must echo back in custom mode (this also
+      // covers a landing node that has since been removed — the server
+      // classifies it "custom" too). A fresh create has no exit yet and
+      // defaults to landing, as before.
+      const exit = (seed.exit || '').trim()
+      if (exit) {
+        seed.exit_kind = landingNodes.some(n => `${n.host}:${n.port}` === exit) ? 'landing' : 'custom'
+      } else if (!initial?.exit_kind) {
+        seed.exit_kind = 'landing'
+      }
     }
     setForm(seed)
   }, [open])
 
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
+
+  // Switching the exit mode keeps the typed value only when it belongs to
+  // the mode being switched to: a landing host:port is a proxy endpoint, not
+  // a raw forward target, and a custom target has no landing picker entry —
+  // carrying either across would silently change what the rule dials.
+  const pickExitKind = (kind) => setForm(f => {
+    if (kind === f.exit_kind) return f
+    const isLandingVal = (landingNodes || []).some(n => `${n.host}:${n.port}` === f.exit)
+    const keep = !f.exit || isLandingVal === (kind === 'landing')
+    return { ...f, exit_kind: kind, exit: keep ? f.exit : '' }
+  })
 
   // Switching the entry invalidates any chosen middle-layer chain — the
   // binding graph downstream of the old entry has nothing to do with the
@@ -79,6 +96,10 @@ export function RuleFormModal({ open, onClose, title, submitLabel = '保存', no
     if (!form.node_id) { toast('请选择节点', 'error'); return }
     if (tailNoDirect) { toast(`节点 ${tailNode.name} 禁止直接转发，必须在其后选择线路层`, 'error'); return }
     if (landingEnabled && form.exit_kind === 'landing' && !form.exit) { toast('请选择出口节点', 'error'); return }
+    if (form.exit_kind === 'custom') {
+      const err = customExitError(form.exit)
+      if (err) { toast(err, 'error'); return }
+    }
     setLoading(true)
     try {
       await onSubmit(form)
@@ -285,18 +306,43 @@ export function RuleFormModal({ open, onClose, title, submitLabel = '保存', no
           {landingEnabled ? (
             <>
               <label className="fl">落地IP</label>
-              <div className="flex items-center gap-3">
-                {landingOptions.length ? (
-                  <Select value={form.exit} onChange={v => set('exit', v)} placeholder="-- 选择落地IP --" searchable options={landingOptions} className="flex-1" />
+              <div className="space-y-2.5">
+                <div className="inline-flex rounded-lg border-[1.5px] border-line overflow-hidden" role="group" aria-label="出口类型">
+                  {[{ v: 'landing', t: '落地出口' }, { v: 'custom', t: '自定义转发' }].map(o => (
+                    <button key={o.v} type="button" aria-pressed={form.exit_kind === o.v} onClick={() => pickExitKind(o.v)}
+                      className={`text-xs px-3 py-1.5 transition-colors ${form.exit_kind === o.v ? 'bg-[color:var(--brand-from)] text-white font-semibold' : 'bg-surface text-ink-soft hover:text-ink'}`}>
+                      {o.t}
+                    </button>
+                  ))}
+                </div>
+                {form.exit_kind === 'landing' ? (
+                  <div className="flex items-center gap-3">
+                    {landingOptions.length ? (
+                      <Select value={form.exit} onChange={v => set('exit', v)} placeholder="-- 选择落地IP --" searchable options={landingOptions} className="flex-1" />
+                    ) : (
+                      <div className="text-xs text-ink-mut flex-1">尚无可用落地IP，请联系管理员分配落地节点或订阅来源；或切换到「自定义转发」直接填目标地址。</div>
+                    )}
+                    <ProbeButton
+                      target={form.exit}
+                      nodeId={tailNode?.id ?? form.node_id}
+                      disabled={!form.node_id || !form.exit}
+                      disabledTitle={!form.node_id ? '请先选择线路' : '请先选择落地IP'}
+                    />
+                  </div>
                 ) : (
-                  <div className="text-xs text-ink-mut flex-1">尚无可用落地IP，请联系管理员分配落地节点或订阅来源。</div>
+                  <>
+                    <div className="flex items-center gap-3">
+                      <input className="input-field font-mono flex-1 min-w-0" value={form.exit} onChange={e => set('exit', e.target.value)} onBlur={handleExitBlur} required placeholder="目标 host:port，如 1.2.3.4:51820" />
+                      <ProbeButton
+                        target={form.exit}
+                        nodeId={tailNode?.id ?? form.node_id}
+                        disabled={!form.node_id || !form.exit}
+                        disabledTitle={!form.node_id ? '请先选择线路' : '请先填写转发目标 host:port'}
+                      />
+                    </div>
+                    <div className="text-xs text-ink-mut">线路节点直接把流量转发到这个地址（纯端口转发，不走代理协议），不扣落地出口配额。</div>
+                  </>
                 )}
-                <ProbeButton
-                  target={form.exit}
-                  nodeId={tailNode?.id ?? form.node_id}
-                  disabled={!form.node_id || !form.exit}
-                  disabledTitle={!form.node_id ? '请先选择线路' : '请先选择落地IP'}
-                />
               </div>
             </>
           ) : (
@@ -324,6 +370,53 @@ export function RuleFormModal({ open, onClose, title, submitLabel = '保存', no
       </form>
     </Modal>
   )
+}
+
+/* Client mirror of the server's parseExit (internal/server/shared.go) plus
+   resolver.PlausibleHostname: a custom exit must be host:port with a literal
+   IP or a plausible hostname and a port in 1-65535; a bare IPv6 literal needs
+   brackets. This only saves a round trip — the server re-checks the same
+   rules and stays authoritative. Returns an error string, or null when valid.
+   A pasted proxy URI (contains "://") passes here: handleExitBlur converts it
+   into a landing exit, and anything left over is the server's call. */
+function customExitError(raw) {
+  const val = (raw || '').trim()
+  if (!val) return '请填写转发目标 host:port'
+  if (val.includes('://')) return null
+  let host, portStr
+  if (val.startsWith('[')) {
+    const close = val.indexOf(']')
+    if (close < 0 || val[close + 1] !== ':') return 'IPv6 地址需要用方括号包裹，例如 [::1]:1080'
+    host = val.slice(1, close)
+    portStr = val.slice(close + 2)
+  } else {
+    const colons = (val.match(/:/g) || []).length
+    if (colons > 1) return 'IPv6 地址需要用方括号包裹，例如 [::1]:1080'
+    if (colons === 0) return '转发目标需为 host:port 形式'
+    const i = val.indexOf(':')
+    host = val.slice(0, i)
+    portStr = val.slice(i + 1)
+  }
+  if (!/^\d+$/.test(portStr) || Number(portStr) < 1 || Number(portStr) > 65535) return '目标端口非法（1-65535）'
+  if (!host) return '目标地址不能为空'
+  if (!isIPLiteral(host) && !plausibleHostname(host)) return `目标地址非法：「${host}」不是合法 IP 或域名`
+  return null
+}
+
+function isIPLiteral(host) {
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return host.split('.').every(p => Number(p) <= 255)
+  // Bracketed IPv6 body: hex groups and colons (zone ids etc. stay invalid,
+  // matching net.ParseIP).
+  return host.includes(':') && /^[0-9a-fA-F:]+$/.test(host) && !host.includes(':::')
+}
+
+function plausibleHostname(s) {
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(s)) return false // IP-shaped but not a valid quad
+  if (!/^[A-Za-z0-9._-]+$/.test(s)) return false
+  const t = s.endsWith('.') ? s.slice(0, -1) : s
+  if (!t) return false
+  const last = t.split('.').pop()
+  return !!last && !/^\d+$/.test(last)
 }
 
 /* Map a rule into the form's editable fields. The rule-list row carries split
