@@ -1,0 +1,68 @@
+name: Docker Hub
+
+on:
+  push:
+    branches:
+      - "main"
+    paths:
+      - "CHANGELOG.md"
+      - ".github/workflows/dockerhub.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version to build, for example v0.24.0 (must match the top CHANGELOG heading)"
+        required: true
+        default: "v0.24.0"
+
+permissions:
+  contents: read
+
+jobs:
+  push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: ver
+        run: |
+          set -euo pipefail
+          VERSION="${{ github.event.inputs.tag }}"
+          if [[ -z "${VERSION}" ]]; then
+            VERSION="$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | sed 's/^## //')"
+          fi
+          if [[ -z "${VERSION}" ]]; then
+            echo "Could not resolve a version from the input or the CHANGELOG top heading." >&2
+            exit 1
+          fi
+          if ! grep -q "^## ${VERSION} " CHANGELOG.md; then
+            echo "CHANGELOG top section is not ${VERSION}; refusing to build a mismatched image." >&2
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "bare=${VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${DOCKERHUB_USERNAME}" || -z "${DOCKERHUB_TOKEN}" ]]; then
+            echo "DOCKERHUB_USERNAME or DOCKERHUB_TOKEN is empty. Image was not pushed." >&2
+            exit 1
+          fi
+          echo "$DOCKERHUB_TOKEN" | docker login -u "$DOCKERHUB_USERNAME" --password-stdin
+          version="${{ steps.ver.outputs.version }}"
+          bare="${{ steps.ver.outputs.bare }}"
+          docker buildx build --platform linux/amd64 --push \
+            --build-arg VERSION="${version}" \
+            -t "${DOCKERHUB_USERNAME}/kids:${version}" \
+            -t "${DOCKERHUB_USERNAME}/kids:${bare}" \
+            -t "${DOCKERHUB_USERNAME}/kids:latest" \
+            -f docker/panel/Dockerfile .
+          echo "pushed ${DOCKERHUB_USERNAME}/kids:${version}, :${bare} and :latest"
