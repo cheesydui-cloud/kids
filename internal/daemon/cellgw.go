@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -713,6 +714,61 @@ func (m *CellgwManager) reconcileNftLocked() {
 // used to make Status claim "running" indefinitely after a restart).
 const statusFileStale = 30 * time.Second
 
+// localIPv4Addrs returns this machine's own IPv4 interface addresses
+// (loopback excluded), sorted and deduplicated. It is the evidence
+// base for the panel card's NAT-shape hint (v0.25.9): a public
+// gateway IP missing from this list means the node's public address
+// lives on the provider's NAT, not on any local NIC.
+func localIPv4Addrs() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var all []net.Addr
+	for _, ifc := range ifaces {
+		if ifc.Name == "lo" {
+			continue
+		}
+		addrs, err := ifc.Addrs()
+		if err != nil {
+			continue
+		}
+		all = append(all, addrs...)
+	}
+	return ipv4AddrStrings(all)
+}
+
+// ipv4AddrStrings extracts the sorted, deduplicated IPv4 strings out
+// of a raw address list (pure, so tests can feed synthetic sets).
+func ipv4AddrStrings(addrs []net.Addr) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil {
+			continue
+		}
+		ip4 := ip.To4()
+		if ip4 == nil || ip4.IsLoopback() {
+			continue
+		}
+		s := ip4.String()
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // Status builds the cellgw_status payload for the panel: supervisor
 // counters from here, the child's self-report from its status file,
 // plus this manager's nftables apply state merged into the status JSON
@@ -726,6 +782,7 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	nftWarnings := m.nftWarnings
 	certDelivery := m.certDelivery
 	precheck := m.precheck
+	cfgRaw := m.cfgRaw
 	m.mu.Unlock()
 	st := &wsproto.CellgwStatus{}
 	if sup != nil {
@@ -777,6 +834,27 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	if m.dist != nil {
 		merged["singbox_dist"] = m.dist.State()
 		dirty = true
+	}
+	// v0.25.9: ship the evidence for the NAT-shape diagnosis in the
+	// status itself — this machine's own IPv4 interface addresses
+	// (loopback excluded) and the effective GatewayIP of the applied
+	// config. The card shows the NIC list and, when the public gateway
+	// IP is not among them, spells out that the node is 1:1 NAT and
+	// the takeover matches by local address instead. Both keys are
+	// additive: older panels ignore them, older agents simply never
+	// send them (the card renders nothing then).
+	if addrs := localIPv4Addrs(); len(addrs) > 0 {
+		merged["local_addrs"] = addrs
+		dirty = true
+	}
+	if len(cfgRaw) > 0 {
+		var cfg cellgw.NodeConfig
+		if err := json.Unmarshal(cfgRaw, &cfg); err == nil {
+			if p, ok := cfg.Profile("default"); ok && p.GatewayIP != "" {
+				merged["gateway_ip"] = p.GatewayIP
+				dirty = true
+			}
+		}
 	}
 	if certDelivery != nil {
 		merged["cert_delivery"] = certDelivery

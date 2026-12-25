@@ -45,7 +45,7 @@ const PROFILE_DEFAULTS = {
   cf_record_ip_source: '',
   cf_record_ip_host: '',
   dot_addr: ':853',
-  takeover_addr: '127.0.0.1:15001',
+  takeover_addr: '0.0.0.0:15001',
   cert_file: '',
   key_file: '',
   cert_source: 'manual',
@@ -248,6 +248,11 @@ export default function CellgwCard({ nodeId }) {
   const agentPrecheck = child.precheck || null
   const probe = child.probe || {}
   const nft = child.nft || {}
+  // v0.25.9: agent-reported own NIC addresses + the effective gateway
+  // IP, for the NAT-shape diagnosis. Old agents never send them —
+  // absent means "unknown", render nothing (never guess).
+  const localAddrs = Array.isArray(child.local_addrs) && child.local_addrs.length ? child.local_addrs : null
+  const gwIP = child.gateway_ip || f.gateway_ip || ''
   const sbDist = child.singbox_dist || null
   const observed = child.observed_segments || []
 
@@ -510,6 +515,14 @@ export default function CellgwCard({ nodeId }) {
               <><br /><span className="text-rose-700 dark:text-rose-300">最近一次 TLS 握手失败：{counters.dot_handshake_last_error}</span></>
             )}
           </div>
+          {localAddrs && (
+            <div className="col-span-2"><span className="text-ink-mut">本机网卡</span><br /><span className="font-mono">{localAddrs.join(', ')}</span></div>
+          )}
+        </div>
+      )}
+      {localAddrs && gwIP && !localAddrs.includes(gwIP) && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-amber-500/45 rounded-xl text-[12.5px] text-amber-800 dark:text-amber-300">
+          本机为 NAT 形态（公网 IP 不在网卡上），接管按本地地址匹配——这是 1:1 NAT 节点的正常形态，国外流量照常接管，不用处理。
         </div>
       )}
       {sbDist?.error && (
@@ -727,14 +740,14 @@ export default function CellgwCard({ nodeId }) {
           <Field label="DoT 监听地址">
             <input className="input-field font-mono w-full" value={f.dot_addr} onChange={e => set('dot_addr', e.target.value)} />
           </Field>
-          <Field label="接管监听地址（nftables REDIRECT 落点）" hint="默认绑回环最安全。改成 0.0.0.0 等非回环地址会把接管口直接暴露在公网——nftables 规则未生效时等于开放代理，不要改">
+          <Field label="接管监听地址（nftables REDIRECT 落点）" hint="必须保持通配 0.0.0.0：REDIRECT 把目标改写成入接口的地址（如节点公网 IP），不是 127.0.0.1，绑回环永远收不到接管连接。外网直打接管口由 nftables 的 ct mark 规则 drop、代理自身再复查来源白名单，不构成开放代理">
             <input className="input-field font-mono w-full" value={f.takeover_addr} onChange={e => set('takeover_addr', e.target.value)} />
           </Field>
           {(() => {
-            const host = String(f.takeover_addr || '').replace(/:\d+$/, '')
-            return host && host !== '127.0.0.1' && host !== '::1' && host !== 'localhost' ? (
+            const host = String(f.takeover_addr || '').replace(/:\d+$/, '').replace(/^\[|\]$/g, '')
+            return host === '127.0.0.1' || host === '::1' || host === 'localhost' ? (
               <p className="mt-[-6px] mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300 md:col-span-2">
-                ⚠ 当前接管监听地址不是回环地址：接管口将直接监听在 {host} 上。接管代理自身会复查来源白名单，但仍强烈建议保持 127.0.0.1。
+                ⚠ 当前接管监听地址是回环地址：nftables REDIRECT 的落点是入接口地址（节点公网 IP），绑回环时接管连接会被内核直接拒绝、国外流量全通不过去。请改回 0.0.0.0（保存后节点侧也会自动把回环值改写为通配）。
               </p>
             ) : null
           })()}

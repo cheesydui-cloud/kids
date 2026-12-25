@@ -182,9 +182,18 @@ type ProfileConfig struct {
 	// Listen addresses. DoTAddr is the DNS-over-TLS listener (default
 	// :853). PlainDNSAddr optionally serves unencrypted DNS (tests and
 	// trusted LANs only; empty disables). TakeoverAddr is where nftables
-	// REDIRECT lands taken-over TCP (default 127.0.0.1:15001 — REDIRECT
-	// rewrites the destination to the local address, so loopback bind
-	// is correct and keeps the listener off the public interface).
+	// REDIRECT lands taken-over TCP (default 0.0.0.0:15001). It MUST be
+	// a wildcard bind: REDIRECT rewrites the destination to the
+	// INCOMING INTERFACE's primary address (e.g. the node's public IP),
+	// not to 127.0.0.1 — the pre-v0.25.9 default of 127.0.0.1:15001
+	// left redirected packets with no socket to land on, so the kernel
+	// reset them and the takeover never saw a single connection on a
+	// real node (the drill never exercised a real nft REDIRECT path).
+	// The wildcard bind is not an exposure: the input chain accepts
+	// the takeover port only for connections the prerouting chain
+	// ct-marked as redirected (plus loopback) and drops every direct
+	// external hit, and the proxy re-checks the source whitelist
+	// itself (audit S2/M5).
 	DoTAddr      string `json:"dot_addr"`
 	PlainDNSAddr string `json:"plain_dns_addr,omitempty"`
 	TakeoverAddr string `json:"takeover_addr"`
@@ -246,7 +255,7 @@ func DefaultProfile() ProfileConfig {
 		MaxConnsPerSource:     64,
 		ExitKind:              ExitDirect,
 		DoTAddr:               ":853",
-		TakeoverAddr:          "127.0.0.1:15001",
+		TakeoverAddr:          "0.0.0.0:15001",
 		ProbeURL:              "https://www.gstatic.com/generate_204",
 		ProbeInterval:         60,
 		ProbeFailures:         3,
@@ -303,6 +312,20 @@ func (p *ProfileConfig) withDefaults() {
 	}
 	if p.TakeoverAddr == "" {
 		p.TakeoverAddr = d.TakeoverAddr
+	}
+	// v0.25.9 self-heal for stored configs: every profile saved before
+	// this version carries the old loopback takeover address (it was
+	// the shipped default, in the Go defaults and in the panel form),
+	// and a loopback-bound takeover listener can never receive a
+	// REDIRECTed connection (see the TakeoverAddr field comment).
+	// There is no legitimate loopback takeover configuration — the
+	// redirect path never targets loopback — so rewrite any loopback
+	// host to the wildcard on the same port instead of leaving
+	// upgraded nodes silently broken until someone re-saves.
+	if host, port, err := net.SplitHostPort(p.TakeoverAddr); err == nil {
+		if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+			p.TakeoverAddr = net.JoinHostPort("0.0.0.0", port)
+		}
 	}
 	if p.ProbeURL == "" {
 		p.ProbeURL = d.ProbeURL
