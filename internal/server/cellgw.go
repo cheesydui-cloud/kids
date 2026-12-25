@@ -24,11 +24,30 @@ import (
 // (.mobileconfig) generation behind a random, expiring download path.
 // The frontend card is a later phase; these endpoints are its backend.
 
+// cellgwMinAgentVersion is the first agent release carrying the
+// cellgw child + frame handling. Enabling the gateway on an older
+// agent would silently do nothing there (old agents ignore unknown
+// frames), so the save path refuses with an explicit error instead
+// (audit L5).
+const cellgwMinAgentVersion = "v0.25.0"
+
+// agentSupportsCellgw reports whether the node's reported agent
+// version can run the gateway. An empty/unparseable version fails:
+// unknown is not "new enough".
+func agentSupportsCellgw(version string) bool {
+	if version == "" {
+		return false
+	}
+	return semverGE(version, cellgwMinAgentVersion)
+}
+
 type cellgwNodeView struct {
-	NodeID  int64               `json:"node_id"`
-	Enabled bool                `json:"enabled"`
-	Config  json.RawMessage     `json:"config,omitempty"`
-	Status  *db.CellgwStatusRow `json:"status,omitempty"`
+	NodeID       int64               `json:"node_id"`
+	Enabled      bool                `json:"enabled"`
+	Config       json.RawMessage     `json:"config,omitempty"`
+	Status       *db.CellgwStatusRow `json:"status,omitempty"`
+	AgentVersion string              `json:"agent_version,omitempty"`
+	AgentOK      bool                `json:"agent_ok"`
 }
 
 // pushCellgwConfig sends the node's stored gateway config to its agent
@@ -60,6 +79,24 @@ func (h *Hub) pushCellgwConfig(nodeID int64) {
 	}
 }
 
+// pushCellgwRestore sends the one-shot "restore configured exit"
+// command to the node's agent (audit M4: the probe fallback latch had
+// no recovery path at all). Never-configured nodes get no frame, same
+// as config pushes.
+func (h *Hub) pushCellgwRestore(nodeID int64) {
+	enabled, raw, err := db.GetCellgwConfig(h.DB, nodeID)
+	if err != nil || (!enabled && raw == "") {
+		return
+	}
+	env := wsproto.Envelope{Type: wsproto.TypeCellgwRestore, Payload: json.RawMessage(`{}`)}
+	h.mu.RLock()
+	ac := h.conns[nodeID]
+	h.mu.RUnlock()
+	if ac != nil {
+		ac.enqueueWrite(env)
+	}
+}
+
 // handleCellgwStatus stores one agent status report.
 func (h *Hub) handleCellgwStatus(ac *agentConn, env wsproto.Envelope) {
 	var st wsproto.CellgwStatus
@@ -77,7 +114,8 @@ func (s *Server) apiGetCellgwNode(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "bad id")
 		return
 	}
-	if _, err := db.GetNode(s.DB, id); err != nil {
+	node, err := db.GetNode(s.DB, id)
+	if err != nil {
 		jsonErr(w, http.StatusNotFound, "节点不存在")
 		return
 	}
@@ -86,7 +124,7 @@ func (s *Server) apiGetCellgwNode(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	view := cellgwNodeView{NodeID: id, Enabled: enabled}
+	view := cellgwNodeView{NodeID: id, Enabled: enabled, AgentVersion: node.AgentVersion, AgentOK: agentSupportsCellgw(node.AgentVersion)}
 	if raw != "" {
 		view.Config = json.RawMessage(raw)
 	}
@@ -117,6 +155,15 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	// Agent version gate (audit L5): enabling on an agent older than
+	// the first cellgw release would be a silent no-op on the node —
+	// the frame is ignored and no status ever comes back. Refuse here,
+	// loudly, before anything is stored or pushed. (Saving a disabled
+	// config stays allowed: turning things OFF must always work.)
+	if req.Enabled && !agentSupportsCellgw(node.AgentVersion) {
+		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("节点 Agent 版本过低或未上报版本（当前 %q），无法启用蜂窝网关：请先把 Agent 升级到 %s 或更高版本", node.AgentVersion, cellgwMinAgentVersion))
+		return
+	}
 	// Validate the document the same way the child will, so a bad
 	// config is refused here instead of crash-looping on the node.
 	if len(req.Config) > 0 {
@@ -141,6 +188,33 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Hub.pushCellgwConfig(id)
+	jsonOK(w, map[string]any{"ok": true})
+}
+
+// apiCellgwRestoreExit is the panel card's "恢复所选出口" button
+// (audit M4): after the probe state machine latched the exit to
+// direct, this is the ONLY way back to the configured exit — manual
+// on purpose, so a flapping node cannot oscillate the gateway.
+func (s *Server) apiCellgwRestoreExit(w http.ResponseWriter, r *http.Request) {
+	id, err := urlParamInt64(r, "id")
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if _, err := db.GetNode(s.DB, id); err != nil {
+		jsonErr(w, http.StatusNotFound, "节点不存在")
+		return
+	}
+	enabled, raw, err := db.GetCellgwConfig(s.DB, id)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !enabled || raw == "" {
+		jsonErr(w, http.StatusBadRequest, "该节点未启用蜂窝网关，无需恢复出口")
+		return
+	}
+	s.Hub.pushCellgwRestore(id)
 	jsonOK(w, map[string]any{"ok": true})
 }
 

@@ -142,6 +142,10 @@ type DialerConfig struct {
 	// feature entirely (old builds, tests).
 	OnCellgwConfig func(push wsproto.CellgwConfig)
 
+	// OnCellgwRestore is called when the panel sends a cellgw_restore
+	// frame (operator pressed "restore configured exit"). Nil = ignored.
+	OnCellgwRestore func()
+
 	// CellgwStatusFn returns the gateway child's status for the
 	// periodic telemetry tick, or nil when there is nothing to report.
 	CellgwStatusFn func() *wsproto.CellgwStatus
@@ -809,6 +813,10 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 				}
 				if d.cfg.OnCellgwConfig != nil {
 					d.cfg.OnCellgwConfig(push)
+				}
+			case wsproto.TypeCellgwRestore:
+				if d.cfg.OnCellgwRestore != nil {
+					d.cfg.OnCellgwRestore()
 				}
 			case wsproto.TypeRuleCmdAck:
 				var ack wsproto.RuleCmdAck

@@ -588,6 +588,9 @@ func (d *Daemon) newPanelDialer() *Dialer {
 			}
 			d.cellgwManager().Apply(push)
 		},
+		OnCellgwRestore: func() {
+			d.cellgwManager().RestoreExit()
+		},
 		CellgwStatusFn: func() *wsproto.CellgwStatus {
 			return d.cellgwManager().Status()
 		},

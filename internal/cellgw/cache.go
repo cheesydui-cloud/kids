@@ -38,7 +38,10 @@ func (c *answerCache) get(name string, qtype uint16) *dns.Msg {
 	if !ok || c.now().After(e.expires) {
 		return nil
 	}
-	return e.msg
+	// Copy on the way out (audit L2): the stored message is shared, and
+	// callers stamp their own query Id onto what they return — handing
+	// out the pointer let concurrent queries rewrite each other's Id.
+	return e.msg.Copy()
 }
 
 func (c *answerCache) put(name string, qtype uint16, m *dns.Msg) {
@@ -64,6 +67,78 @@ func (c *answerCache) put(name string, qtype uint16, m *dns.Msg) {
 		c.entries = map[string]answerEntry{}
 	}
 	c.entries[answerKey(name, qtype)] = answerEntry{msg: m, expires: c.now().Add(time.Duration(ttl) * time.Second)}
+}
+
+// verdictCache remembers the split-horizon DECISION for an unlisted
+// name (domestic vs foreign), never the upstream answer itself. Audit
+// S1: Decide used to consult the raw answer cache and replay the real
+// foreign answer to the phone on the second query, silently bypassing
+// the gateway. The raw answers stay in answerCache, which only
+// ResolveReal (takeover dialing) may read.
+type verdictCache struct {
+	mu      sync.Mutex
+	entries map[string]verdictEntry
+	max     int
+	now     func() time.Time
+}
+
+type verdictEntry struct {
+	isCN    bool
+	expires time.Time
+}
+
+func newVerdictCache(max int) *verdictCache {
+	return &verdictCache{entries: map[string]verdictEntry{}, max: max, now: time.Now}
+}
+
+func (c *verdictCache) get(name string) (isCN bool, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, hit := c.entries[strings.ToLower(name)]
+	if !hit || c.now().After(e.expires) {
+		return false, false
+	}
+	return e.isCN, true
+}
+
+func (c *verdictCache) put(name string, isCN bool, ttl time.Duration) {
+	if ttl <= 0 {
+		return
+	}
+	if ttl > 5*time.Minute {
+		ttl = 5 * time.Minute
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= c.max {
+		// Bounded like the answer cache: drop expired first, then all.
+		now := c.now()
+		for k, e := range c.entries {
+			if now.After(e.expires) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= c.max {
+			c.entries = map[string]verdictEntry{}
+		}
+	}
+	c.entries[strings.ToLower(name)] = verdictEntry{isCN: isCN, expires: c.now().Add(ttl)}
+}
+
+// verdictTTL derives a decision TTL from an upstream answer: the
+// smallest answer TTL, floored at 30s (a 0/negative TTL upstream answer
+// should not make every query re-resolve) and capped by put().
+func verdictTTL(m *dns.Msg) time.Duration {
+	ttl := uint32(300)
+	for _, rr := range m.Answer {
+		if h := rr.Header(); h.Ttl < ttl {
+			ttl = h.Ttl
+		}
+	}
+	if ttl < 30 {
+		ttl = 30
+	}
+	return time.Duration(ttl) * time.Second
 }
 
 // assocCache records, per client source IP, the foreign domains that

@@ -143,6 +143,7 @@ func (s *Service) Run(ctx context.Context) error {
 	go func() { errCh <- s.proxy.ListenAndServe(ctx) }()
 	go s.exits.Run(ctx, s.profile)
 	go s.statusLoop(ctx, singboxState)
+	go s.watchRestoreRequests(ctx)
 
 	select {
 	case <-ctx.Done():
@@ -213,6 +214,62 @@ func (s *Service) Status() Status {
 func (s *Service) RestoreExit() {
 	if s.exits != nil {
 		s.exits.Restore()
+	}
+}
+
+// RestoreRequestFile is the name of the control file the agent drops
+// into the child's WorkDir to ask for an exit restore. The child is a
+// separate process with no control channel of its own; a file drop is
+// the simplest reliable signal (audit M4: RestoreExit used to be dead
+// code — no frame, no API, no path from the panel to this process).
+const RestoreRequestFile = "restore.request"
+
+// RestoreRequestPath is where the agent writes the restore request
+// for a child rooted at workDir.
+func RestoreRequestPath(workDir string) string {
+	return filepath.Join(workDir, RestoreRequestFile)
+}
+
+// RequestRestore asks a running child rooted at workDir to switch back
+// to its configured exit. Writing the file is the whole protocol; the
+// child polls for it, consumes it, and restores. Safe to call when no
+// child is running — the request is then consumed (as a no-op) by the
+// next child that starts with this WorkDir.
+func RequestRestore(workDir string) error {
+	if workDir == "" {
+		return fmt.Errorf("cellgw: restore request needs a work dir")
+	}
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		return err
+	}
+	tmp := RestoreRequestPath(workDir) + ".tmp"
+	if err := os.WriteFile(tmp, []byte("restore\n"), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, RestoreRequestPath(workDir))
+}
+
+// watchRestoreRequests polls for the restore control file and applies
+// it. One-second polling of a single stat is cheap and keeps the
+// worst-case panel-to-gateway latency at ~1s.
+func (s *Service) watchRestoreRequests(ctx context.Context) {
+	if s.cfg.WorkDir == "" {
+		return
+	}
+	path := RestoreRequestPath(s.cfg.WorkDir)
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := os.Stat(path); err == nil {
+				_ = os.Remove(path)
+				log.Printf("cellgw: exit restore requested via control file; switching back to configured exit")
+				s.RestoreExit()
+			}
+		}
 	}
 }
 

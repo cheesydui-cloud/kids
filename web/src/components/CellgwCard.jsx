@@ -26,7 +26,13 @@ const PROFILE_DEFAULTS = {
   custom_direct: [],
   custom_proxy: [],
   cn_upstream_doh: 'https://dns.alidns.com/dns-query',
+  cn_upstream_doh_backup: 'https://doh.pub/dns-query',
   foreign_upstream: '8.8.8.8:53',
+  foreign_upstream_backup: '1.1.1.1:53',
+  query_rate_per_sec: 50,
+  query_burst: 100,
+  max_takeover_conns: 512,
+  max_conns_per_source: 64,
   exit_kind: 'direct',
   exit_chain_addr: '',
   exit_node_link: '',
@@ -179,6 +185,19 @@ export default function CellgwCard({ nodeId }) {
     } finally { setBusy(false) }
   }
 
+  // 出口探活回退直出后唯一的恢复路径：手动切回所选出口（不自动切回，
+  // 防节点抖动时来回跳）。服务端下发 cellgw_restore 帧到节点执行。
+  const restoreExit = async () => {
+    setBusy(true)
+    try {
+      await api.post(`/nodes/${nodeId}/cellgw/restore-exit`, {})
+      toast('已下发恢复指令，稍后刷新状态确认实际出口')
+      setTimeout(load, 1500)
+    } catch (e) {
+      toast(e.message || '恢复出口失败', 'error')
+    } finally { setBusy(false) }
+  }
+
   const downloadProfile = async (variant) => {
     try {
       const d = await api.post(`/nodes/${nodeId}/cellgw/profile-token`, { variant })
@@ -212,6 +231,9 @@ export default function CellgwCard({ nodeId }) {
           : <Badge color="gray">未启用</Badge>}
         {probe.fell_back && <Badge color="red">出口已回退直出</Badge>}
         <span className="flex-1" />
+        {probe.fell_back && (
+          <button onClick={restoreExit} disabled={busy} className="btn-primary text-xs">恢复所选出口</button>
+        )}
         <button onClick={load} className="btn-secondary text-xs">刷新状态</button>
         {enabled
           ? <button onClick={disable} disabled={busy} className="btn-danger text-xs">停用网关</button>
@@ -220,6 +242,11 @@ export default function CellgwCard({ nodeId }) {
       <p className="m-0 mb-4 text-[12.5px] text-ink-mut">
         自用功能：手机装描述文件后，蜂窝数据自动分流（国内直连、国外走所选出口、广告 DNS 拦截）。配置改完点「保存配置」才会下发到节点。
       </p>
+      {view && view.agent_ok === false && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-amber-500/45 rounded-xl text-[12.5px] text-amber-800 dark:text-amber-300">
+          节点 Agent 版本过低或未上报版本{view.agent_version ? `（当前 ${view.agent_version}）` : ''}：低于 v0.25.0 的 Agent 不认识网关配置，启用会被直接拒绝（不会假装生效）。请先升级该节点 Agent 再启用蜂窝网关。
+        </div>
+      )}
 
       {/* ---- 状态区 ---- */}
       {st && (
@@ -239,7 +266,7 @@ export default function CellgwCard({ nodeId }) {
               : '—'}
           </div>
           <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
-            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)}
+            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)}
           </div>
         </div>
       )}
@@ -262,6 +289,7 @@ export default function CellgwCard({ nodeId }) {
       {/* ---- 已知边界（如实文案） ---- */}
       <div className="mb-4 px-3 py-2 bg-transparent border-[1.5px] border-amber-500/45 rounded-xl text-amber-800 dark:text-amber-300 text-[12.5px] leading-relaxed">
         已知边界：蜂窝版描述文件仅在蜂窝数据下生效，连接 Wi-Fi 时自动停用；数据面仅 IPv4；无 SNI 且无法靠查询记录关联的少数 App 可能不兼容；直接连接 IP 的 App 不经过网关；UDP 应用（游戏、语音）不走网关。网关域名必须有指向本节点的公共 DNS A 记录，否则描述文件装上也连不上。另有「蜂窝+WiFi」全网版描述文件：Wi-Fi 下同样走网关分流，但酒店、机场等需登录页的公共 Wi-Fi 装这份会弹不出登录页，少数封 853 端口的 Wi-Fi 会断解析，只建议在自己的 Wi-Fi 使用。
+        <br />白名单的真实粒度（请知悉）：白名单只能锁到运营商 NAT 网段这一层，没法精确到你一个人——同段陌生人只要知道网关域名（它写在 DoT 证书里，可经证书公开日志查到），仍可能蹭用你的解析和出口流量。自用可接受，但请把 CIDR 收到尽量小的段。另外，无 SNI 连接靠「近期查询记录」猜目标：蜂窝出口 IP 是多人共享的 NAT 地址，极小概率会把别人的查询误关联到你的连接上（多义时一律拒绝，宁可断开不乱连），表现为个别 App 偶发连不上，重开即可。
       </div>
 
       {/* ---- 配置表单 ---- */}
@@ -285,19 +313,26 @@ export default function CellgwCard({ nodeId }) {
             <input className="input-field font-mono w-full" value={f.exit_node_link} onChange={e => set('exit_node_link', e.target.value)} placeholder="ss://…" />
           </Field>
         )}
-        <Field label="国内上游 DoH（带 ECS）">
+        <Field label="国内上游 DoH（带 ECS）" hint="主上游故障时自动切备用上游，单次查询不再卡 5 秒以上">
           <input className="input-field font-mono w-full" value={f.cn_upstream_doh} onChange={e => set('cn_upstream_doh', e.target.value)} />
         </Field>
-        <Field label="国外上游 DNS" hint="host:port，用于学国外域名真实地址与 geoip 兜底判定">
+        <Field label="国外上游 DNS" hint="host:port，用于学国外域名真实地址与 geoip 兜底判定；主上游故障自动切备用">
           <input className="input-field font-mono w-full" value={f.foreign_upstream} onChange={e => set('foreign_upstream', e.target.value)} />
         </Field>
         <div className="flex items-center justify-between gap-3">
           <div className="text-[13px] text-ink-soft">广告拦截（DNS 层 NXDOMAIN）</div>
           <Switch checked={!!f.ads_block} onChange={v => set('ads_block', v)} />
         </div>
-        <div className="flex items-center justify-between gap-3">
-          <div className="text-[13px] text-ink-soft">观察模式（不拦白名单外来源，只记录来源段）</div>
-          <Switch checked={!!f.observe_only} onChange={v => set('observe_only', v)} />
+        <div>
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-[13px] text-ink-soft">观察模式（不拦白名单外来源，只记录来源段）</div>
+            <Switch checked={!!f.observe_only} onChange={v => set('observe_only', v)} />
+          </div>
+          {f.observe_only && (
+            <p className="mt-1.5 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
+              ⚠ 观察模式期间网关对全网开放：任何人都能用你的解析与出口。它只用于头几天收集自己的来源段，收集完请立刻关掉观察模式并把白名单收紧。
+            </p>
+          )}
         </div>
         <Field label="自定义直连域名（一行一个，后缀匹配）">
           <textarea className="input-field font-mono w-full" rows={3} value={f.custom_direct_text} onChange={e => set('custom_direct_text', e.target.value)} placeholder={'example.cn'} />
@@ -325,7 +360,7 @@ export default function CellgwCard({ nodeId }) {
       </div>
 
       <button type="button" onClick={() => setAdvOpen(!advOpen)} className="mt-4 text-[12.5px] link-accent cursor-pointer bg-transparent border-0 p-0">
-        {advOpen ? '收起高级设置' : '高级设置（证书 / 监听 / 探活）'}
+        {advOpen ? '收起高级设置' : '高级设置（证书 / 监听 / 探活 / 上游 / 限速）'}
       </button>
       {advOpen && (
         <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
@@ -338,8 +373,34 @@ export default function CellgwCard({ nodeId }) {
           <Field label="DoT 监听地址">
             <input className="input-field font-mono w-full" value={f.dot_addr} onChange={e => set('dot_addr', e.target.value)} />
           </Field>
-          <Field label="接管监听地址（nftables REDIRECT 落点）">
+          <Field label="接管监听地址（nftables REDIRECT 落点）" hint="默认绑回环最安全。改成 0.0.0.0 等非回环地址会把接管口直接暴露在公网——nftables 规则未生效时等于开放代理，不要改">
             <input className="input-field font-mono w-full" value={f.takeover_addr} onChange={e => set('takeover_addr', e.target.value)} />
+          </Field>
+          {(() => {
+            const host = String(f.takeover_addr || '').replace(/:\d+$/, '')
+            return host && host !== '127.0.0.1' && host !== '::1' && host !== 'localhost' ? (
+              <p className="mt-[-6px] mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300 md:col-span-2">
+                ⚠ 当前接管监听地址不是回环地址：接管口将直接监听在 {host} 上。接管代理自身会复查来源白名单，但仍强烈建议保持 127.0.0.1。
+              </p>
+            ) : null
+          })()}
+          <Field label="备用国内上游 DoH（主上游故障时切换）">
+            <input className="input-field font-mono w-full" value={f.cn_upstream_doh_backup} onChange={e => set('cn_upstream_doh_backup', e.target.value)} />
+          </Field>
+          <Field label="备用国外上游 DNS（host:port）">
+            <input className="input-field font-mono w-full" value={f.foreign_upstream_backup} onChange={e => set('foreign_upstream_backup', e.target.value)} />
+          </Field>
+          <Field label="每来源查询限速（次/秒，令牌桶）" hint="防单个来源（失控 App 或同段陌生人）打满 DoT；正常手机远用不到默认值">
+            <input className="input-field font-mono w-full" type="number" min="1" value={f.query_rate_per_sec} onChange={e => set('query_rate_per_sec', Number(e.target.value) || 0)} />
+          </Field>
+          <Field label="查询突发上限（令牌桶容量）">
+            <input className="input-field font-mono w-full" type="number" min="1" value={f.query_burst} onChange={e => set('query_burst', Number(e.target.value) || 0)} />
+          </Field>
+          <Field label="接管总并发上限（条）">
+            <input className="input-field font-mono w-full" type="number" min="1" value={f.max_takeover_conns} onChange={e => set('max_takeover_conns', Number(e.target.value) || 0)} />
+          </Field>
+          <Field label="单来源接管连接上限（条）">
+            <input className="input-field font-mono w-full" type="number" min="1" value={f.max_conns_per_source} onChange={e => set('max_conns_per_source', Number(e.target.value) || 0)} />
           </Field>
           <Field label="探活 URL（经出口请求，连续失败回退直出）">
             <input className="input-field font-mono w-full" value={f.probe_url} onChange={e => set('probe_url', e.target.value)} />

@@ -698,6 +698,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/nodes/{id}/cellgw", s.apiGetCellgwNode)
 			r.Post("/nodes/{id}/cellgw", s.apiSaveCellgwNode)
 			r.Post("/nodes/{id}/cellgw/profile-token", s.apiCellgwProfileToken)
+			r.Post("/nodes/{id}/cellgw/restore-exit", s.apiCellgwRestoreExit)
 			r.Get("/cellgw/profile/{token}", s.apiCellgwProfileDownload)
 			r.Post("/nodes/{id}/owner", s.apiUpdateNodeOwner)
 			r.Post("/nodes/reorder", s.apiReorderNodes)

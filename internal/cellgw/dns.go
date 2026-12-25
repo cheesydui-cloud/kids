@@ -3,6 +3,7 @@ package cellgw
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -30,6 +31,7 @@ type Counters struct {
 	GatewayAnswers atomic.Uint64
 	AdsBlocked     atomic.Uint64
 	Refused        atomic.Uint64 // non-whitelisted sources
+	RateLimited    atomic.Uint64 // sources over the per-source query rate
 	TakeoverConns  atomic.Uint64
 	TakeoverBytes  atomic.Uint64
 }
@@ -40,6 +42,7 @@ type CountersSnapshot struct {
 	GatewayAnswers uint64 `json:"gateway_answers"`
 	AdsBlocked     uint64 `json:"ads_blocked"`
 	Refused        uint64 `json:"refused"`
+	RateLimited    uint64 `json:"rate_limited"`
 	TakeoverConns  uint64 `json:"takeover_conns"`
 	TakeoverBytes  uint64 `json:"takeover_bytes"`
 }
@@ -51,6 +54,7 @@ func (c *Counters) Snapshot() CountersSnapshot {
 		GatewayAnswers: c.GatewayAnswers.Load(),
 		AdsBlocked:     c.AdsBlocked.Load(),
 		Refused:        c.Refused.Load(),
+		RateLimited:    c.RateLimited.Load(),
 		TakeoverConns:  c.TakeoverConns.Load(),
 		TakeoverBytes:  c.TakeoverBytes.Load(),
 	}
@@ -68,8 +72,10 @@ type Engine struct {
 	cn      Resolver // domestic DoH (ECS)
 	foreign Resolver // foreign plain resolver
 
-	answers *answerCache
-	assoc   *assocCache
+	answers  *answerCache
+	verdicts *verdictCache
+	assoc    *assocCache
+	qps      *sourceRateLimiter
 
 	Counters Counters
 
@@ -79,14 +85,21 @@ type Engine struct {
 }
 
 // NewEngine wires an engine. cn/foreign may be nil to build them from
-// the profile's configured upstreams.
+// the profile's configured upstreams (each primary wrapped with its
+// configured backup, audit L3).
 func NewEngine(cfg ProfileConfig, sets RuleSets, cn, foreign Resolver) *Engine {
 	cfg.withDefaults()
 	if cn == nil {
 		cn = NewDoHResolver(cfg.CNUpstreamDoH)
+		if cfg.CNUpstreamDoHBackup != "" && cfg.CNUpstreamDoHBackup != cfg.CNUpstreamDoH {
+			cn = NewFailoverResolver(cn, NewDoHResolver(cfg.CNUpstreamDoHBackup))
+		}
 	}
 	if foreign == nil {
 		foreign = NewUDPResolver(cfg.ForeignUpstream)
+		if cfg.ForeignUpstreamBackup != "" && cfg.ForeignUpstreamBackup != cfg.ForeignUpstream {
+			foreign = NewFailoverResolver(foreign, NewUDPResolver(cfg.ForeignUpstreamBackup))
+		}
 	}
 	e := &Engine{
 		cfg:       cfg,
@@ -97,7 +110,9 @@ func NewEngine(cfg ProfileConfig, sets RuleSets, cn, foreign Resolver) *Engine {
 		cn:        cn,
 		foreign:   foreign,
 		answers:   newAnswerCache(4096),
+		verdicts:  newVerdictCache(4096),
 		assoc:     newAssocCache(cfg.assocWindow(), 4096),
+		qps:       newSourceRateLimiter(cfg.QueryRatePerSec, cfg.QueryBurst, 8192),
 		observed:  map[string]struct{}{},
 	}
 	if cfg.GatewayIP != "" {
@@ -138,6 +153,13 @@ func (e *Engine) allowedSource(src net.IP) bool {
 	return e.whitelist.Contains(src)
 }
 
+// AllowedSource is the exported whitelist check. The takeover proxy
+// re-checks every connection against the same list the DNS side uses
+// (audit M5): nftables is the first wall, not the only one — if the
+// takeover address is ever exposed without the rules (or the rules
+// fail to apply), the proxy must still refuse strangers itself.
+func (e *Engine) AllowedSource(src net.IP) bool { return e.allowedSource(src) }
+
 // Decide is the pure decision core for one A question, separated from
 // the wire so tests can drive it without sockets. It returns the
 // response message to send (already addressed as a reply to q).
@@ -154,6 +176,14 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 	}
 	if !e.allowedSource(srcIP) {
 		e.Counters.Refused.Add(1)
+		resp.Rcode = dns.RcodeRefused
+		return resp
+	}
+	// Per-source query rate limit (audit L1). Over-rate queries get the
+	// same REFUSED a non-whitelisted source gets: cheap to generate,
+	// and a well-behaved resolver backs off.
+	if !e.qps.Allow(srcIP) {
+		e.Counters.RateLimited.Add(1)
 		resp.Rcode = dns.RcodeRefused
 		return resp
 	}
@@ -201,9 +231,18 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 	// 5. Unlisted: resolve via the foreign resolver, then geoip-check
 	// the result; a domestic IP still goes direct (re-answered through
 	// the domestic DoH so CDN localization uses the phone's area).
-	if cached := e.answers.get(name, dns.TypeA); cached != nil {
-		cached.Id = q.Id
-		return cached
+	//
+	// Audit S1: this path must NEVER hand the phone the cached real
+	// answer. What is cached here is the DECISION (verdicts), and the
+	// answer is re-generated from it on every query: domestic →
+	// directAnswer, foreign → gatewayAnswer (gateway IP, TTL 60). The
+	// raw upstream answer goes only into the answers cache, which just
+	// ResolveReal (takeover dialing) reads.
+	if isCN, ok := e.verdicts.get(name); ok {
+		if isCN {
+			return e.directAnswer(ctx, q, resp, srcIP)
+		}
+		return e.gatewayAnswer(q, resp, srcIP, name)
 	}
 	up, err := e.foreign.Exchange(ctx, q, nil)
 	if err != nil || up == nil {
@@ -211,6 +250,12 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 		return resp
 	}
 	ips := aRecords(up)
+	if len(ips) == 0 {
+		// NODATA/NXDOMAIN from upstream: pass it through untouched and
+		// do not cache a decision (there is nothing to decide).
+		up.Id = q.Id
+		return up
+	}
 	isCN := false
 	for _, ip := range ips {
 		if e.sets.GeoIPCN.Contains(ip) {
@@ -218,27 +263,31 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 			break
 		}
 	}
+	e.verdicts.put(name, isCN, verdictTTL(up))
 	if isCN {
 		return e.directAnswer(ctx, q, resp, srcIP)
 	}
-	if len(ips) == 0 {
-		// NODATA/NXDOMAIN from upstream: pass it through untouched.
-		up.Id = q.Id
-		return up
-	}
 	// 6. Foreign: point at the gateway and remember the association.
-	e.answers.put(name, dns.TypeA, up) // real answer cached for the proxy
+	e.answers.put(name, dns.TypeA, up) // real answer cached for the proxy only
 	return e.gatewayAnswer(q, resp, srcIP, name)
 }
 
 // directAnswer resolves through the domestic DoH resolver with ECS set
-// to the client's /24 (design §2).
+// to the client's /24 (design §2). If the domestic path fails entirely,
+// it falls back to the foreign resolver's answer rather than failing
+// the query (audit L3: with a single CN upstream, its outage used to
+// SERVFAIL every domestic name and the phone looked fully offline).
+// The fallback answer is still a real address for the name — the phone
+// connects directly either way; only CDN localization is degraded.
 func (e *Engine) directAnswer(ctx context.Context, q *dns.Msg, resp *dns.Msg, srcIP net.IP) *dns.Msg {
 	e.Counters.DirectAnswers.Add(1)
 	up, err := e.cn.Exchange(ctx, q, clientSubnetOf(srcIP))
 	if err != nil || up == nil {
-		resp.Rcode = dns.RcodeServerFailure
-		return resp
+		up, err = e.foreign.Exchange(ctx, q, nil)
+		if err != nil || up == nil {
+			resp.Rcode = dns.RcodeServerFailure
+			return resp
+		}
 	}
 	up.Id = q.Id
 	return up
@@ -320,34 +369,47 @@ type Servers struct {
 // listener (only when PlainDNSAddr is set — tests / trusted LAN).
 // tlsCfg supplies the gateway certificate (hot-reloadable via
 // tls.Config.GetCertificate).
+//
+// Listeners are bound SYNCHRONOUSLY before serving (audit L10): the
+// old code launched ListenAndServe in a goroutine, slept 50ms, then
+// probed with a second bind — racy (go test -race flags the Listener
+// field access) and able to miss a taken port on a slow machine,
+// leaving a silently dead gateway. Now a port conflict is a plain
+// error return from this function, every time.
 func (e *Engine) StartServers(tlsCfg *tls.Config) (*Servers, error) {
-	s := &Servers{}
-	dot := &dns.Server{
-		Addr:      e.cfg.DoTAddr,
-		Net:       "tcp-tls",
-		TLSConfig: tlsCfg,
-		Handler:   e,
+	if tlsCfg == nil {
+		return nil, fmt.Errorf("cellgw: DoT needs a TLS config")
 	}
+	s := &Servers{}
+	tcpLn, err := net.Listen("tcp", e.cfg.DoTAddr)
+	if err != nil {
+		return nil, fmt.Errorf("cellgw: DoT listen %s: %w", e.cfg.DoTAddr, err)
+	}
+	dot := &dns.Server{Net: "tcp-tls", TLSConfig: tlsCfg, Handler: e}
+	// miekg/dns wraps the plain listener itself for tcp-tls; mirror
+	// exactly what its ListenAndServe does, just bound up front.
+	dot.Listener = tls.NewListener(tcpLn, tlsCfg)
 	s.dot = dot
-	go func() { _ = dot.ListenAndServe() }()
+	go func() { _ = dot.ActivateAndServe() }()
 
 	if e.cfg.PlainDNSAddr != "" {
-		for _, network := range []string{"udp", "tcp"} {
-			srv := &dns.Server{Addr: e.cfg.PlainDNSAddr, Net: network, Handler: e}
-			s.plain = append(s.plain, srv)
-			go func(srv *dns.Server) { _ = srv.ListenAndServe() }(srv)
-		}
-	}
-	// Give listeners a moment to bind so a port conflict surfaces here
-	// instead of as a silent dead gateway.
-	time.Sleep(50 * time.Millisecond)
-	if dot.Listener == nil && dot.PacketConn == nil {
-		// ListenAndServe is still racing; do a direct bind check.
-		ln, err := tls.Listen("tcp", e.cfg.DoTAddr, tlsCfg)
+		pc, err := net.ListenPacket("udp", e.cfg.PlainDNSAddr)
 		if err != nil {
-			return nil, err
+			s.Shutdown()
+			return nil, fmt.Errorf("cellgw: plain DNS listen %s (udp): %w", e.cfg.PlainDNSAddr, err)
 		}
-		_ = ln.Close()
+		udpSrv := &dns.Server{Net: "udp", PacketConn: pc, Handler: e}
+		s.plain = append(s.plain, udpSrv)
+		go func() { _ = udpSrv.ActivateAndServe() }()
+
+		ln, err := net.Listen("tcp", e.cfg.PlainDNSAddr)
+		if err != nil {
+			s.Shutdown()
+			return nil, fmt.Errorf("cellgw: plain DNS listen %s (tcp): %w", e.cfg.PlainDNSAddr, err)
+		}
+		tcpSrv := &dns.Server{Net: "tcp", Listener: ln, Handler: e}
+		s.plain = append(s.plain, tcpSrv)
+		go func() { _ = tcpSrv.ActivateAndServe() }()
 	}
 	return s, nil
 }

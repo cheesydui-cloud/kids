@@ -39,6 +39,7 @@ const (
 	TypeConfigUpdate       = "config_update"
 	TypeCellgwConfig       = "cellgw_config"
 	TypeCellgwStatus       = "cellgw_status"
+	TypeCellgwRestore      = "cellgw_restore"
 )
 
 // Envelope wraps every frame. ID is required for req/resp pairs
@@ -300,6 +301,13 @@ type CellgwConfig struct {
 	Enabled bool            `json:"enabled"`
 	Config  json.RawMessage `json:"config,omitempty"`
 }
+
+// CellgwRestore is a panel → agent one-shot command: the operator
+// pressed "restore configured exit" on the node card after the probe
+// state machine fell back to direct (design §4 — recovery is manual,
+// never automatic). It carries no payload; the agent drops a control
+// file into the cellgw child's work dir and the child consumes it.
+type CellgwRestore struct{}
 
 // CellgwStatus is an agent → panel notification carrying the gateway
 // child's self-report (cellgw.Status JSON verbatim) plus the child's

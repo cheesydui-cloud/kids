@@ -231,8 +231,10 @@ func TestIntegrationEndToEnd(t *testing.T) {
 	if string(buf) != "hello-cellgw" {
 		t.Fatalf("echo mismatch: %q", buf)
 	}
-	if md.seen != "example.test" {
-		t.Fatalf("exit dialed host %q, want example.test", md.seen)
+	// Audit M3: the exit is dialed BY VALIDATED IP, never by name —
+	// the dial must consume the same resolution ValidateTarget checked.
+	if md.seen != "93.184.216.34" {
+		t.Fatalf("exit dialed host %q, want validated IP 93.184.216.34", md.seen)
 	}
 	snap := engine.Counters.Snapshot()
 	if snap.TakeoverConns < 1 || snap.GatewayAnswers < 1 || snap.DirectAnswers < 1 {

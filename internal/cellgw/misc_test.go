@@ -78,8 +78,15 @@ func TestRenderRulesSnapshot(t *testing.T) {
 		"table inet cellgw {",
 		"ip saddr { 10.0.0.0/8, 100.64.0.0/10 } tcp dport 853 accept",
 		"tcp dport 853 drop",
+		// S2: redirected flows are recognised by their conntrack mark,
+		// not by iifname (redirected packets keep the physical NIC).
+		"ct mark 0xce110000 tcp dport 15001 accept",
 		"iifname \"lo\" tcp dport 15001 accept",
-		"ip saddr { 10.0.0.0/8, 100.64.0.0/10 } ip daddr 203.0.113.7 tcp dport != 15001 redirect to :15001",
+		// M1: strictly before the forwarding dstnat chain (-100).
+		"type nat hook prerouting priority -110; policy accept;",
+		// S2: the redirect must exclude the DoT port as well as the
+		// takeover port, and stamp the mark before redirecting.
+		"ip saddr { 10.0.0.0/8, 100.64.0.0/10 } ip daddr 203.0.113.7 tcp dport != { 853, 15001 } meta mark set 0xce110000 ct mark set meta mark redirect to :15001",
 		"ip daddr 203.0.113.7 udp dport 443 drop",
 	}
 	for _, w := range want {

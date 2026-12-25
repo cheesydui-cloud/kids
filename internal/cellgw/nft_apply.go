@@ -46,9 +46,10 @@ func (ExecNftRunner) RunScript(script string) error {
 // probes are fields so tests can simulate a non-root agent or a
 // missing nft binary.
 type NftApplier struct {
-	Runner       NftRunner
-	IsRoot       func() bool
-	NftAvailable func() bool
+	Runner        NftRunner
+	IsRoot        func() bool
+	NftAvailable  func() bool
+	TableExistsFn func() (bool, error)
 }
 
 // NewNftApplier returns the production applier (real exec, real
@@ -111,6 +112,33 @@ func (a *NftApplier) Apply(cfg ProfileConfig, existing map[int]string) (warnings
 		return warnings, fmt.Errorf("cellgw nft: 应用规则失败: %w", err)
 	}
 	return warnings, nil
+}
+
+// TableExists reports whether the cellgw table is actually present in
+// the kernel right now. The daemon uses it to reconcile its in-memory
+// "applied" flag with reality after an agent restart (audit M6: the
+// flag used to reset to false on restart, so a later Stop skipped the
+// delete and the table leaked forever). TableExistsFn is injectable
+// for tests; the production probe runs `nft list table`.
+func (a *NftApplier) TableExists() (bool, error) {
+	if a.TableExistsFn != nil {
+		return a.TableExistsFn()
+	}
+	if _, isExec := a.Runner.(ExecNftRunner); !isExec {
+		// A fake runner (tests) has no kernel to ask; report "unknown"
+		// as (false, nil) so callers simply skip reconciliation.
+		return false, nil
+	}
+	cmd := exec.Command("nft", "list", "table", "inet", CellgwTable)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		if strings.Contains(string(out), "No such file or directory") ||
+			strings.Contains(string(out), "does not exist") {
+			return false, nil
+		}
+		return false, fmt.Errorf("nft list table inet %s: %v: %s", CellgwTable, err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
 }
 
 // Remove deletes the cellgw table. Idempotent: the add + delete pair

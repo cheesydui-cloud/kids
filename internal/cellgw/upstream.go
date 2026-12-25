@@ -32,7 +32,10 @@ type DoHResolver struct {
 }
 
 func NewDoHResolver(url string) *DoHResolver {
-	return &DoHResolver{URL: url, Client: &http.Client{Timeout: 5 * time.Second}}
+	// 2s per attempt (was 5s): with the primary/backup pair below, a
+	// dead upstream fails over fast instead of stalling every phone
+	// query for 5–6s (audit L3).
+	return &DoHResolver{URL: url, Client: &http.Client{Timeout: 2 * time.Second}}
 }
 
 func (r *DoHResolver) Exchange(ctx context.Context, q *dns.Msg, clientSubnet net.IP) (*dns.Msg, error) {
@@ -85,7 +88,7 @@ func NewUDPResolver(addr string) *UDPResolver {
 		net_ = "tcp"
 		addr = strings.TrimPrefix(addr, "tcp://")
 	}
-	return &UDPResolver{Addr: addr, Client: &dns.Client{Net: net_, Timeout: 5 * time.Second}}
+	return &UDPResolver{Addr: addr, Client: &dns.Client{Net: net_, Timeout: 2 * time.Second}}
 }
 
 func (r *UDPResolver) Exchange(ctx context.Context, q *dns.Msg, clientSubnet net.IP) (*dns.Msg, error) {
@@ -96,6 +99,34 @@ func (r *UDPResolver) Exchange(ctx context.Context, q *dns.Msg, clientSubnet net
 	}
 	resp, _, err := r.Client.ExchangeContext(ctx, m, r.Addr)
 	return resp, err
+}
+
+// failoverResolver tries the primary resolver and falls back to the
+// backup only when the primary errors or returns nothing usable. Each
+// attempt carries the resolver's own short (2s) timeout, so a dead
+// primary adds at most ~2s before the backup answers — versus the old
+// single-upstream behaviour where one dead resolver stalled every
+// query for the full 5–6s (audit L3).
+type failoverResolver struct {
+	primary Resolver
+	backup  Resolver
+}
+
+// NewFailoverResolver wraps primary with backup; a nil/identical backup
+// returns primary unwrapped.
+func NewFailoverResolver(primary, backup Resolver) Resolver {
+	if backup == nil || backup == primary {
+		return primary
+	}
+	return &failoverResolver{primary: primary, backup: backup}
+}
+
+func (r *failoverResolver) Exchange(ctx context.Context, q *dns.Msg, clientSubnet net.IP) (*dns.Msg, error) {
+	resp, err := r.primary.Exchange(ctx, q, clientSubnet)
+	if err == nil && resp != nil {
+		return resp, nil
+	}
+	return r.backup.Exchange(ctx, q, clientSubnet)
 }
 
 // setECS attaches an EDNS0 CLIENT-SUBNET option carrying the client's

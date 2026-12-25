@@ -64,8 +64,24 @@ type ProfileConfig struct {
 	// addresses of foreign names (for takeover dialing and the geoip
 	// second-stage check). It is queried directly by cellgw and never
 	// flows back through this engine (loop prevention, design §2).
-	CNUpstreamDoH   string `json:"cn_upstream_doh"`
-	ForeignUpstream string `json:"foreign_upstream"`
+	// The Backup fields are second upstreams consulted only when the
+	// primary fails (audit L3: a single upstream is a single point of
+	// failure whose slow timeout used to stall every query 5–6s).
+	CNUpstreamDoH         string `json:"cn_upstream_doh"`
+	CNUpstreamDoHBackup   string `json:"cn_upstream_doh_backup,omitempty"`
+	ForeignUpstream       string `json:"foreign_upstream"`
+	ForeignUpstreamBackup string `json:"foreign_upstream_backup,omitempty"`
+
+	// Abuse guards (audit L1). QueryRatePerSec/QueryBurst bound the
+	// per-source DoT query rate (token bucket); MaxTakeoverConns caps
+	// concurrent taken-over connections globally and MaxConnsPerSource
+	// per client IP. Defaults are deliberately generous — they exist to
+	// stop a runaway app or a segment neighbour from exhausting the
+	// child, not to shape normal phone traffic.
+	QueryRatePerSec   int `json:"query_rate_per_sec"`   // default 50
+	QueryBurst        int `json:"query_burst"`          // default 100
+	MaxTakeoverConns  int `json:"max_takeover_conns"`   // default 512
+	MaxConnsPerSource int `json:"max_conns_per_source"` // default 64
 
 	ExitKind string `json:"exit_kind"`
 	// ExitChainAddr is the SOCKS5 host:port for ExitChain.
@@ -121,14 +137,22 @@ func DefaultProfile() ProfileConfig {
 		AdsBlock:        true,
 		CNUpstreamDoH:   "https://dns.alidns.com/dns-query",
 		ForeignUpstream: "8.8.8.8:53",
-		ExitKind:        ExitDirect,
-		DoTAddr:         ":853",
-		TakeoverAddr:    "127.0.0.1:15001",
-		ProbeURL:        "https://www.gstatic.com/generate_204",
-		ProbeInterval:   60,
-		ProbeFailures:   3,
-		AssocWindowSec:  120,
-		MemLimitMB:      256,
+		// Backup upstreams (different operators, so one provider's
+		// outage does not take both down).
+		CNUpstreamDoHBackup:   "https://doh.pub/dns-query",
+		ForeignUpstreamBackup: "1.1.1.1:53",
+		QueryRatePerSec:       50,
+		QueryBurst:            100,
+		MaxTakeoverConns:      512,
+		MaxConnsPerSource:     64,
+		ExitKind:              ExitDirect,
+		DoTAddr:               ":853",
+		TakeoverAddr:          "127.0.0.1:15001",
+		ProbeURL:              "https://www.gstatic.com/generate_204",
+		ProbeInterval:         60,
+		ProbeFailures:         3,
+		AssocWindowSec:        120,
+		MemLimitMB:            256,
 	}
 }
 
@@ -151,8 +175,26 @@ func (p *ProfileConfig) withDefaults() {
 	if p.CNUpstreamDoH == "" {
 		p.CNUpstreamDoH = d.CNUpstreamDoH
 	}
+	if p.CNUpstreamDoHBackup == "" {
+		p.CNUpstreamDoHBackup = d.CNUpstreamDoHBackup
+	}
 	if p.ForeignUpstream == "" {
 		p.ForeignUpstream = d.ForeignUpstream
+	}
+	if p.ForeignUpstreamBackup == "" {
+		p.ForeignUpstreamBackup = d.ForeignUpstreamBackup
+	}
+	if p.QueryRatePerSec <= 0 {
+		p.QueryRatePerSec = d.QueryRatePerSec
+	}
+	if p.QueryBurst <= 0 {
+		p.QueryBurst = d.QueryBurst
+	}
+	if p.MaxTakeoverConns <= 0 {
+		p.MaxTakeoverConns = d.MaxTakeoverConns
+	}
+	if p.MaxConnsPerSource <= 0 {
+		p.MaxConnsPerSource = d.MaxConnsPerSource
 	}
 	if p.ExitKind == "" {
 		p.ExitKind = d.ExitKind

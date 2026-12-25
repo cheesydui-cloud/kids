@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"nft/internal/cellgw"
 	"nft/internal/wsproto"
@@ -43,6 +44,7 @@ type CellgwManager struct {
 	nftApplied  bool
 	nftErr      string
 	nftWarnings []cellgw.PortConflict
+	reconciled  bool // kernel table existence probed once (audit M6)
 }
 
 // cellgwManager lazily creates the daemon's CellgwManager, rooted next
@@ -127,6 +129,7 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 		return
 	}
 	m.mu.Lock()
+	m.reconcileNftLocked()
 	changed := string(normalized) != string(m.cfgRaw)
 	running := m.sup != nil
 	nftApplied := m.nftApplied
@@ -224,17 +227,37 @@ func (m *CellgwManager) stopChild() {
 	m.sup = nil
 }
 
+// RestoreExit forwards the panel's "restore configured exit" command
+// to the child: it drops the control file the child polls for
+// (cellgw.RequestRestore). The child may be down (supervisor restart
+// window); the file is then consumed by the next child start, where a
+// restore is a harmless no-op. Audit M4: this path did not exist and
+// Service.RestoreExit was unreachable dead code.
+func (m *CellgwManager) RestoreExit() {
+	if err := cellgw.RequestRestore(m.dir); err != nil {
+		log.Printf("cellgw: write restore request: %v", err)
+		return
+	}
+	log.Printf("cellgw: restore-exit requested by panel")
+}
+
 // Stop terminates the child and removes the nftables table (panel
 // disabled the gateway, or the config went away).
 func (m *CellgwManager) Stop() {
 	m.stopChild()
 	m.mu.Lock()
 	m.cfgRaw = nil
-	wasApplied := m.nftApplied
 	m.nftApplied = false
 	m.mu.Unlock()
-	if wasApplied && m.applier != nil {
-		if err := m.applier.Remove(); err != nil {
+	// Remove is attempted UNCONDITIONALLY (audit M6): the in-memory
+	// nftApplied flag resets when the agent restarts, and v0.25.0
+	// skipped the delete whenever the flag was false — leaking a live
+	// table (853 locked down, REDIRECTs into a dead port) after any
+	// agent restart followed by a panel disable. Remove is an
+	// idempotent add+delete pair, so calling it when nothing was ever
+	// applied is harmless.
+	if m.applier != nil {
+		if err := m.nftApplier().Remove(); err != nil {
 			log.Printf("cellgw: nft remove on stop: %v", err)
 			m.mu.Lock()
 			m.nftErr = err.Error()
@@ -248,12 +271,38 @@ func (m *CellgwManager) Stop() {
 	m.mu.Unlock()
 }
 
+// reconcileNftLocked probes the kernel once for the actual cellgw
+// table and corrects the in-memory applied flag (audit M6): after an
+// agent restart the flag starts false even when a previous incarnation
+// left the table installed, which used to make Stop skip the delete
+// and Status under-report. Caller must hold m.mu.
+func (m *CellgwManager) reconcileNftLocked() {
+	if m.reconciled {
+		return
+	}
+	m.reconciled = true
+	if m.nftApplied {
+		return
+	}
+	if exists, err := m.nftApplier().TableExists(); err == nil && exists {
+		m.nftApplied = true
+		log.Printf("cellgw: found leftover nft table from a previous agent run; tracking it as applied")
+	}
+}
+
+// statusFileStale reports whether the child's status file is too old
+// to testify that the child is alive. The child rewrites it every
+// 10s; 30s of silence means the writer is gone (audit M6: a stale file
+// used to make Status claim "running" indefinitely after a restart).
+const statusFileStale = 30 * time.Second
+
 // Status builds the cellgw_status payload for the panel: supervisor
 // counters from here, the child's self-report from its status file,
 // plus this manager's nftables apply state merged into the status JSON
 // under "nft" so the panel card can show it without a schema change.
 func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	m.mu.Lock()
+	m.reconcileNftLocked()
 	sup := m.sup
 	nftApplied := m.nftApplied
 	nftErr := m.nftErr
@@ -268,12 +317,18 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	if b, err := os.ReadFile(m.statusPath()); err == nil {
 		st.Status = json.RawMessage(b)
 		if !st.Running {
-			// Status file exists from a live child even if the
-			// supervisor handle was lost (daemon restart).
+			// The status file may testify for a live child whose
+			// supervisor handle was lost (daemon restart) — but only
+			// while it is fresh. A stale file is a dead child's
+			// leftover, not evidence of life.
+			fresh := false
+			if fi, serr := os.Stat(m.statusPath()); serr == nil {
+				fresh = time.Since(fi.ModTime()) < statusFileStale
+			}
 			var probe struct {
 				Running bool `json:"running"`
 			}
-			if json.Unmarshal(b, &probe) == nil && probe.Running {
+			if fresh && json.Unmarshal(b, &probe) == nil && probe.Running {
 				st.Running = true
 			}
 		}
