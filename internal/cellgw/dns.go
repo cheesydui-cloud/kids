@@ -34,29 +34,60 @@ type Counters struct {
 	RateLimited    atomic.Uint64 // sources over the per-source query rate
 	TakeoverConns  atomic.Uint64
 	TakeoverBytes  atomic.Uint64
+	// DoT listener observability (v0.25.7): until these existed, a
+	// client dying inside the TLS handshake was indistinguishable
+	// from a client that never connected — the panel just showed
+	// queries=0 with no layer to blame.
+	DoTConns            atomic.Uint64 // TCP accepts on the DoT listener
+	DoTHandshakeFails   atomic.Uint64 // accepted, but TLS handshake never completed
+	dotLastHandshakeErr atomic.Value  // string: most recent handshake failure reason
+}
+
+// noteDoTHandshakeFailure records a failed DoT TLS handshake and
+// keeps the reason for the panel.
+func (c *Counters) noteDoTHandshakeFailure(err error) {
+	c.DoTHandshakeFails.Add(1)
+	if err != nil {
+		c.dotLastHandshakeErr.Store(err.Error())
+	}
+}
+
+func (c *Counters) lastDoTHandshakeError() string {
+	if v := c.dotLastHandshakeErr.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			return s
+		}
+	}
+	return ""
 }
 
 type CountersSnapshot struct {
-	Queries        uint64 `json:"queries"`
-	DirectAnswers  uint64 `json:"direct_answers"`
-	GatewayAnswers uint64 `json:"gateway_answers"`
-	AdsBlocked     uint64 `json:"ads_blocked"`
-	Refused        uint64 `json:"refused"`
-	RateLimited    uint64 `json:"rate_limited"`
-	TakeoverConns  uint64 `json:"takeover_conns"`
-	TakeoverBytes  uint64 `json:"takeover_bytes"`
+	Queries               uint64 `json:"queries"`
+	DirectAnswers         uint64 `json:"direct_answers"`
+	GatewayAnswers        uint64 `json:"gateway_answers"`
+	AdsBlocked            uint64 `json:"ads_blocked"`
+	Refused               uint64 `json:"refused"`
+	RateLimited           uint64 `json:"rate_limited"`
+	TakeoverConns         uint64 `json:"takeover_conns"`
+	TakeoverBytes         uint64 `json:"takeover_bytes"`
+	DoTConns              uint64 `json:"dot_conns"`
+	DoTHandshakeFails     uint64 `json:"dot_handshake_failures"`
+	DoTHandshakeLastError string `json:"dot_handshake_last_error,omitempty"`
 }
 
 func (c *Counters) Snapshot() CountersSnapshot {
 	return CountersSnapshot{
-		Queries:        c.Queries.Load(),
-		DirectAnswers:  c.DirectAnswers.Load(),
-		GatewayAnswers: c.GatewayAnswers.Load(),
-		AdsBlocked:     c.AdsBlocked.Load(),
-		Refused:        c.Refused.Load(),
-		RateLimited:    c.RateLimited.Load(),
-		TakeoverConns:  c.TakeoverConns.Load(),
-		TakeoverBytes:  c.TakeoverBytes.Load(),
+		Queries:               c.Queries.Load(),
+		DirectAnswers:         c.DirectAnswers.Load(),
+		GatewayAnswers:        c.GatewayAnswers.Load(),
+		AdsBlocked:            c.AdsBlocked.Load(),
+		Refused:               c.Refused.Load(),
+		RateLimited:           c.RateLimited.Load(),
+		TakeoverConns:         c.TakeoverConns.Load(),
+		TakeoverBytes:         c.TakeoverBytes.Load(),
+		DoTConns:              c.DoTConns.Load(),
+		DoTHandshakeFails:     c.DoTHandshakeFails.Load(),
+		DoTHandshakeLastError: c.lastDoTHandshakeError(),
 	}
 }
 
@@ -359,6 +390,47 @@ func remoteIP(a net.Addr) net.IP {
 	return nil
 }
 
+// dotHandshakeTimeout bounds one eager TLS handshake. A peer that
+// connects and stalls (port scanners do exactly this) can park the
+// accept loop for at most this long; real DoT clients finish in
+// well under a second.
+const dotHandshakeTimeout = 10 * time.Second
+
+// dotListener terminates TLS for the DoT server with observability.
+// tls.NewListener handshakes lazily inside the serve goroutine,
+// where a failure just looks like a dead connection: before v0.25.7
+// the panel could not distinguish "no phone ever knocked" from
+// "phones knock and die in the handshake" — both showed queries=0.
+// Here every accepted TCP connection is counted, the handshake is
+// performed eagerly, and a failure is counted with its reason kept
+// on the Counters for the status report. Successful handshakes
+// return the *tls.Conn miekg/dns expects from a tcp-tls listener,
+// so the serve path downstream is unchanged.
+type dotListener struct {
+	net.Listener
+	tlsCfg *tls.Config
+	stats  *Counters
+}
+
+func (l *dotListener) Accept() (net.Conn, error) {
+	for {
+		raw, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		l.stats.DoTConns.Add(1)
+		conn := tls.Server(raw, l.tlsCfg)
+		_ = conn.SetReadDeadline(time.Now().Add(dotHandshakeTimeout))
+		if err := conn.Handshake(); err != nil {
+			l.stats.noteDoTHandshakeFailure(err)
+			_ = conn.Close()
+			continue
+		}
+		_ = conn.SetReadDeadline(time.Time{})
+		return conn, nil
+	}
+}
+
 // Servers bundles the running DNS listeners of one engine.
 type Servers struct {
 	dot   *dns.Server
@@ -387,8 +459,14 @@ func (e *Engine) StartServers(tlsCfg *tls.Config) (*Servers, error) {
 	}
 	dot := &dns.Server{Net: "tcp-tls", TLSConfig: tlsCfg, Handler: e}
 	// miekg/dns wraps the plain listener itself for tcp-tls; mirror
-	// exactly what its ListenAndServe does, just bound up front.
-	dot.Listener = tls.NewListener(tcpLn, tlsCfg)
+	// exactly what its ListenAndServe does, just bound up front —
+	// with one deliberate difference (v0.25.7): a dotListener
+	// terminates TLS eagerly instead of tls.NewListener's lazy
+	// handshake, so connection attempts and handshake failures are
+	// counted (see dotListener). The bind itself is unchanged and
+	// still synchronous: a taken port is an error return above,
+	// before any of this runs.
+	dot.Listener = &dotListener{Listener: tcpLn, tlsCfg: tlsCfg, stats: &e.Counters}
 	s.dot = dot
 	go func() { _ = dot.ActivateAndServe() }()
 

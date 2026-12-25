@@ -176,7 +176,7 @@ func (s *Service) Run(ctx context.Context) error {
 	s.proxy = NewProxy(s.profile, s.engine, s.exits.Active)
 	s.startedAt = time.Now()
 
-	servers, err := s.engine.StartServers(s.certs.TLSConfig())
+	servers, err := s.engine.StartServers(s.certs.DoTTLSConfig())
 	if err != nil {
 		return fmt.Errorf("cellgw: start dns: %w", err)
 	}

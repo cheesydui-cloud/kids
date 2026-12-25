@@ -505,7 +505,10 @@ export default function CellgwCard({ nodeId }) {
               : '—'}
           </div>
           <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
-            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)}
+            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)} · DoT 连接 {counters.dot_conns ?? 0} · TLS 握手失败 {counters.dot_handshake_failures ?? 0}
+            {counters.dot_handshake_last_error && (
+              <><br /><span className="text-rose-700 dark:text-rose-300">最近一次 TLS 握手失败：{counters.dot_handshake_last_error}</span></>
+            )}
           </div>
         </div>
       )}

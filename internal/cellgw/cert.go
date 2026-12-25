@@ -73,6 +73,23 @@ func (s *CertStore) TLSConfig() *tls.Config {
 	}
 }
 
+// DoTTLSConfig is the TLS config for the DoT listener (RFC 7858):
+// the base config plus the "dot" ALPN protocol. It exists separately
+// from TLSConfig on purpose. iOS's DoT client requires ALPN
+// negotiation and aborts the handshake when the server selects no
+// protocol; Go clients (everything the drills ever used) don't care —
+// which is exactly how a real iPhone could be locked out while every
+// test stayed green (v0.25.7 main suspect). The takeover proxy is NOT
+// a consumer: it never terminates TLS (it relays raw bytes by peeked
+// SNI), and any future TLS-terminating consumer of TLSConfig must not
+// inherit "dot" — announcing it on an ordinary HTTPS endpoint would
+// corrupt h2 negotiation there.
+func (s *CertStore) DoTTLSConfig() *tls.Config {
+	cfg := s.TLSConfig()
+	cfg.NextProtos = []string{"dot"}
+	return cfg
+}
+
 // Status returns the last-known certificate status.
 func (s *CertStore) Status() CertStatus {
 	_ = s.reloadIfChanged()

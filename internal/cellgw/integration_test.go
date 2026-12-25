@@ -169,7 +169,7 @@ func TestIntegrationEndToEnd(t *testing.T) {
 	}
 	engine := NewEngine(cfg, sets, cn, foreign)
 	certs := NewCertStore(gwCert, gwKey)
-	servers, err := engine.StartServers(certs.TLSConfig())
+	servers, err := engine.StartServers(certs.DoTTLSConfig())
 	if err != nil {
 		t.Fatalf("start dns servers: %v", err)
 	}
