@@ -3,10 +3,12 @@ package cellgw
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -406,18 +408,76 @@ const dotHandshakeTimeout = 10 * time.Second
 // on the Counters for the status report. Successful handshakes
 // return the *tls.Conn miekg/dns expects from a tcp-tls listener,
 // so the serve path downstream is unchanged.
+//
+// Accept errors get the same "name the layer" treatment (v0.25.8):
+// miekg/dns's serveTCP only retries an Accept error that is a
+// Temporary net.Error and treats every other one as fatal — it
+// returns, and its deferred Close tears the listener down. A
+// queued connection the peer resets before accept (port scanners
+// and flaky carrier NATs produce these constantly) can surface
+// from the raw listener as ECONNABORTED / ECONNRESET, whose
+// Temporary() classification is not guaranteed. dotListener
+// therefore swallows the transient class itself, with a capped
+// backoff, and only ever hands serveTCP a connection or a
+// genuinely fatal error (listener closed, bad fd, ...).
 type dotListener struct {
 	net.Listener
 	tlsCfg *tls.Config
 	stats  *Counters
 }
 
+// Backoff bounds for retrying a transient Accept error inside
+// dotListener. The ceiling matters: a persistent resource error
+// (EMFILE) must degrade to slow retries, not a hot spin — and not
+// a dead listener either, since the condition can clear.
+const (
+	dotAcceptBackoffMin = 10 * time.Millisecond
+	dotAcceptBackoffMax = time.Second
+)
+
+// isTransientAcceptError reports whether an Accept error from the
+// raw listener is the transient class a long-lived listener must
+// survive: a peer that vanished before accept (ECONNABORTED /
+// ECONNRESET), a signal interruption, or momentary resource
+// exhaustion (EMFILE / ENFILE). A closed listener is NOT
+// transient: shutdown must stay fatal so serveTCP exits.
+func isTransientAcceptError(err error) bool {
+	if errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		switch errno {
+		case syscall.ECONNABORTED, syscall.ECONNRESET,
+			syscall.EINTR, syscall.EAGAIN,
+			syscall.EMFILE, syscall.ENFILE:
+			return true
+		}
+	}
+	var ne net.Error
+	if errors.As(err, &ne) {
+		return ne.Temporary()
+	}
+	return false
+}
+
 func (l *dotListener) Accept() (net.Conn, error) {
+	var backoff time.Duration
 	for {
 		raw, err := l.Listener.Accept()
 		if err != nil {
+			if isTransientAcceptError(err) {
+				if backoff == 0 {
+					backoff = dotAcceptBackoffMin
+				} else if backoff *= 2; backoff > dotAcceptBackoffMax {
+					backoff = dotAcceptBackoffMax
+				}
+				time.Sleep(backoff)
+				continue
+			}
 			return nil, err
 		}
+		backoff = 0
 		l.stats.DoTConns.Add(1)
 		conn := tls.Server(raw, l.tlsCfg)
 		_ = conn.SetReadDeadline(time.Now().Add(dotHandshakeTimeout))

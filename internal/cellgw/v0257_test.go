@@ -153,25 +153,49 @@ func TestV0257HandshakeFailuresAreCounted(t *testing.T) {
 		t.Fatal("wrong-name dial unexpectedly succeeded")
 	}
 
-	// Failure 2: connect and vanish without a ClientHello (port
-	// scanner shape — portchecker.co does this in the field).
+	// Port-scanner shape: connect and vanish without a ClientHello
+	// (portchecker.co does this in the field). This knock is
+	// deliberately NOT counted on: production semantics are that a
+	// connection is counted when the accept loop takes it, and a
+	// peer that resets before accept may legitimately never be
+	// taken (the kernel/runtime can drop it from the backlog).
+	// Asserting an exact count for this shape asserts something
+	// the platform does not guarantee — v0.25.8 learned that the
+	// hard way when this test flaked under CI load. It stays here
+	// only to prove the counting path survives the shape.
+	if c, err := net.Dial("tcp", addr); err != nil {
+		t.Fatalf("bare dial: %v", err)
+	} else {
+		_ = c.Close()
+	}
+
+	// Failures 2-3: knocks made deterministic. Each writes one byte
+	// of a truncated ClientHello and holds the connection briefly,
+	// so the accept loop is certain to take it before it goes away:
+	// the connection is counted, then the handshake fails on the
+	// truncated record and that failure is counted too.
 	for i := 0; i < 2; i++ {
 		c, err := net.Dial("tcp", addr)
 		if err != nil {
-			t.Fatalf("bare dial: %v", err)
+			t.Fatalf("knock dial: %v", err)
 		}
+		if _, err := c.Write([]byte{0x16}); err != nil { // TLS record type: handshake, alone
+			t.Fatalf("knock write: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
 		_ = c.Close()
 	}
 
 	// The failures happen in the accept loop, asynchronously to the
-	// client calls above; poll briefly.
+	// client calls above; poll briefly. Every quantity asserted
+	// below is part of the poll predicate: the counters are booked
+	// serially inside Accept, so a value the poll did not wait for
+	// can legitimately still be in flight when an earlier one lands
+	// (that was the other half of the v0.25.7 CI flake).
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		snap := engine.Counters.Snapshot()
-		if snap.DoTHandshakeFails >= 2 && snap.DoTHandshakeLastError != "" {
-			if snap.DoTConns < 3 {
-				t.Fatalf("dot_conns = %d, want >= 3 (every knock counted)", snap.DoTConns)
-			}
+		if snap.DoTHandshakeFails >= 2 && snap.DoTHandshakeLastError != "" && snap.DoTConns >= 3 {
 			if snap.Queries != 0 {
 				t.Fatalf("queries = %d, want 0 (nothing handshaked, nothing may be answered)", snap.Queries)
 			}
