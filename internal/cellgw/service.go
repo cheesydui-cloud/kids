@@ -25,8 +25,17 @@ type Status struct {
 	Probe          ProbeState       `json:"probe"`
 	Counters       CountersSnapshot `json:"counters"`
 	Observed       []string         `json:"observed_segments,omitempty"`
-	SingBox        string           `json:"singbox,omitempty"` // "running" / "not-installed" / "disabled"
-	LastError      string           `json:"last_error,omitempty"`
+	SingBox        string           `json:"singbox,omitempty"` // "running" / "native" / "not-installed" / "disabled"
+	// SingBoxVersion is the version of the sing-box binary actually
+	// in use (probed from the binary, never just the wanted version).
+	SingBoxVersion string `json:"singbox_version,omitempty"`
+	// ExitMode says which path the configured link exit really takes:
+	// "singbox" (full protocol via sing-box) or "native" (native
+	// fallback, ss/socks only). Empty for direct/chain exits.
+	ExitMode string `json:"exit_mode,omitempty"`
+	// ExitProtocol is the share-link scheme of the configured exit.
+	ExitProtocol string `json:"exit_protocol,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
 }
 
 // Service is one cellgw child process: DNS servers + takeover proxy +
@@ -43,6 +52,7 @@ type Service struct {
 	proxy     *Proxy
 	servers   *Servers
 	singbox   *SingBoxExit
+	exitRT    exitRuntime
 	startedAt time.Time
 
 	mu     sync.Mutex
@@ -73,40 +83,70 @@ func NewService(cfg NodeConfig) (*Service, error) {
 	return s, nil
 }
 
-// buildExit constructs the configured exit dialer, starting the
-// sing-box grandchild when needed. A missing sing-box binary is not
-// fatal: it degrades to direct with the reason recorded in status.
-func (s *Service) buildExit(ctx context.Context) (ExitDialer, string, error) {
+// exitRuntime describes how the configured exit is really served,
+// for the status report. SingBoxState keeps the historic values and
+// adds "native" for the native fallback mode.
+type exitRuntime struct {
+	SingBoxState string
+	Mode         string // "singbox" | "native" | ""
+	Protocol     string
+	Version      string
+}
+
+// resolveSingBoxBinary finds a usable sing-box binary: the configured
+// path (the daemon's distributor fills it with the managed binary)
+// wins, then PATH. A configured path that does not exist counts as
+// missing — never as a reason to pretend.
+func (s *Service) resolveSingBoxBinary() string {
+	if s.cfg.SingBoxPath != "" {
+		if _, err := os.Stat(s.cfg.SingBoxPath); err == nil {
+			return s.cfg.SingBoxPath
+		}
+		return ""
+	}
+	if p, err := exec.LookPath("sing-box"); err == nil {
+		return p
+	}
+	return ""
+}
+
+// buildExit constructs the configured exit dialer. Link exits prefer
+// the sing-box path (full protocol). With no sing-box binary on the
+// node they fall back to the native dialer (ss/socks only); a link
+// whose protocol needs sing-box then refuses to start with the gap
+// spelled out — v0.25.0 silently degraded such exits to direct,
+// which sent "proxied" traffic out unproxied.
+func (s *Service) buildExit(ctx context.Context) (ExitDialer, exitRuntime, error) {
 	prof := s.profile
 	switch prof.ExitKind {
 	case ExitDirect:
-		return NewDirectDialer(), "disabled", nil
+		return NewDirectDialer(), exitRuntime{SingBoxState: "disabled"}, nil
 	case ExitChain:
 		d, err := NewSocksDialer(ExitChain, prof.ExitChainAddr)
-		return d, "disabled", err
+		return d, exitRuntime{SingBoxState: "disabled"}, err
 	case ExitSingBox:
+		scheme := linkScheme(prof.ExitNodeLink)
+		bin := s.resolveSingBoxBinary()
+		if bin == "" {
+			d, nerr := NativeDialerForLink(prof.ExitNodeLink)
+			if nerr == nil {
+				log.Printf("cellgw: no sing-box binary; exit runs in native fallback mode (ss/socks only)")
+				return d, exitRuntime{SingBoxState: "native", Mode: "native", Protocol: scheme}, nil
+			}
+			return nil, exitRuntime{SingBoxState: "not-installed", Protocol: scheme},
+				fmt.Errorf("cellgw: exit protocol %q needs sing-box, but no sing-box binary is available on this node (distribution failed or not installed): %v", scheme, nerr)
+		}
 		socksAddr := "127.0.0.1:16080"
 		cfgJSON, err := SingBoxConfigJSON(prof.ExitNodeLink, socksAddr)
 		if err != nil {
-			return nil, "disabled", err
-		}
-		bin := s.cfg.SingBoxPath
-		if bin == "" {
-			if p, err := exec.LookPath("sing-box"); err == nil {
-				bin = p
-			}
-		}
-		if bin == "" {
-			// Degrade honestly: report and run direct.
-			log.Printf("cellgw: sing-box binary not found; exit falls back to direct")
-			return NewDirectDialer(), "not-installed", nil
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme}, err
 		}
 		cfgPath := filepath.Join(s.cfg.WorkDir, "singbox.json")
 		if err := os.MkdirAll(s.cfg.WorkDir, 0o755); err != nil {
-			return nil, "disabled", err
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme}, err
 		}
 		if err := os.WriteFile(cfgPath, cfgJSON, 0o600); err != nil {
-			return nil, "disabled", err
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme}, err
 		}
 		sup := &Supervisor{
 			Name: "sing-box",
@@ -117,17 +157,19 @@ func (s *Service) buildExit(ctx context.Context) (ExitDialer, string, error) {
 		// Give sing-box a moment to open its SOCKS inbound.
 		time.Sleep(300 * time.Millisecond)
 		d, err := NewSocksDialer(ExitSingBox, socksAddr)
-		return d, "running", err
+		rt := exitRuntime{SingBoxState: "running", Mode: "singbox", Protocol: scheme, Version: ProbeSingBoxVersion(bin)}
+		return d, rt, err
 	}
-	return NewDirectDialer(), "disabled", nil
+	return NewDirectDialer(), exitRuntime{SingBoxState: "disabled"}, nil
 }
 
 // Run starts everything and blocks until ctx is cancelled.
 func (s *Service) Run(ctx context.Context) error {
-	exit, singboxState, err := s.buildExit(ctx)
+	exit, rt, err := s.buildExit(ctx)
 	if err != nil {
 		return fmt.Errorf("cellgw: build exit: %w", err)
 	}
+	s.exitRT = rt
 	s.exits = NewExitManager(exit)
 	s.exits.SetProbeURL(s.profile.ProbeURL)
 	s.proxy = NewProxy(s.profile, s.engine, s.exits.Active)
@@ -142,7 +184,7 @@ func (s *Service) Run(ctx context.Context) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.proxy.ListenAndServe(ctx) }()
 	go s.exits.Run(ctx, s.profile)
-	go s.statusLoop(ctx, singboxState)
+	go s.statusLoop(ctx)
 	go s.watchRestoreRequests(ctx)
 
 	select {
@@ -158,10 +200,13 @@ func (s *Service) Run(ctx context.Context) error {
 
 // statusLoop refreshes the in-memory status and, when a status file
 // path is configured via WorkDir, writes it atomically every 10s.
-func (s *Service) statusLoop(ctx context.Context, singboxState string) {
+func (s *Service) statusLoop(ctx context.Context) {
 	write := func() {
 		st := s.Status()
-		st.SingBox = singboxState
+		st.SingBox = s.exitRT.SingBoxState
+		st.SingBoxVersion = s.exitRT.Version
+		st.ExitMode = s.exitRT.Mode
+		st.ExitProtocol = s.exitRT.Protocol
 		s.mu.Lock()
 		s.status = st
 		s.mu.Unlock()

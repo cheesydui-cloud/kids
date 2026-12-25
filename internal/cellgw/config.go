@@ -23,6 +23,12 @@ const (
 	ExitDirect  = "direct"  // dial from this node
 	ExitChain   = "chain"   // dial via a SOCKS5 endpoint that fronts a kids chain
 	ExitSingBox = "singbox" // dial via the supervised sing-box outbound (loopback SOCKS5)
+	// ExitRepo is a panel-side selection only: "use this landing-repo
+	// entry as the exit". The server resolves it at save time into
+	// ExitSingBox + a snapshot of the entry's share link (see
+	// ExitRepoEntryID), so the agent never sees this kind — Validate
+	// rejects it loudly if one slips through.
+	ExitRepo = "repo"
 )
 
 // ProfileConfig is one gateway profile. Phase 1 only ever instantiates
@@ -88,6 +94,25 @@ type ProfileConfig struct {
 	ExitChainAddr string `json:"exit_chain_addr,omitempty"`
 	// ExitNodeLink is a share link (ss://, vless://, ...) for ExitSingBox.
 	ExitNodeLink string `json:"exit_node_link,omitempty"`
+	// ExitRepoEntryID / ExitRepoEntryName record the landing-repo entry
+	// the admin picked when saving with ExitKind="repo". The server
+	// snapshots the entry's current share link into ExitNodeLink at
+	// save time and rewrites the kind to ExitSingBox; later edits to
+	// the repo entry do NOT propagate until the config is saved again
+	// (snapshot semantics, stated on the panel card).
+	ExitRepoEntryID   int64  `json:"exit_repo_entry_id,omitempty"`
+	ExitRepoEntryName string `json:"exit_repo_entry_name,omitempty"`
+
+	// Cloudflare sync state for the gateway Domain (server-managed;
+	// the agent ignores these). Written by the panel's "从 Cloudflare
+	// 选择" action after a successful A-record upsert through the same
+	// CF token the landing repo uses. CFRecordIP / CFRecordSyncedAt are
+	// what the card shows as 同步状态; they are only ever written after
+	// the CF API confirmed the record — never optimistically.
+	CFZoneID         string `json:"cf_zone_id,omitempty"`
+	CFZoneName       string `json:"cf_zone_name,omitempty"`
+	CFRecordIP       string `json:"cf_record_ip,omitempty"`
+	CFRecordSyncedAt int64  `json:"cf_record_synced_at,omitempty"`
 
 	// Listen addresses. DoTAddr is the DNS-over-TLS listener (default
 	// :853). PlainDNSAddr optionally serves unencrypted DNS (tests and
@@ -125,7 +150,16 @@ type NodeConfig struct {
 	// geosite/ads snapshot the agent is running.
 	RulesetVersion string `json:"ruleset_version,omitempty"`
 	// SingBoxPath overrides the sing-box binary lookup ("" = PATH).
+	// The daemon's distributor fills this with the managed binary's
+	// path when it is empty (see SingBoxVersion).
 	SingBoxPath string `json:"singbox_path,omitempty"`
+	// SingBoxVersion is the sing-box release the agent's distributor
+	// should install from the official SagerNet releases
+	// ("" = DefaultSingBoxVersion). SingBoxSHA256 optionally pins the
+	// release archive's sha256; when set it must agree with the
+	// digest GitHub publishes for the asset.
+	SingBoxVersion string `json:"singbox_version,omitempty"`
+	SingBoxSHA256  string `json:"singbox_sha256,omitempty"`
 	// WorkDir holds generated files (sing-box config, status file).
 	WorkDir string `json:"work_dir,omitempty"`
 }
@@ -256,6 +290,10 @@ func (p ProfileConfig) Validate() error {
 		if p.ExitNodeLink == "" {
 			return fmt.Errorf("cellgw: exit_kind=singbox needs exit_node_link")
 		}
+	case ExitRepo:
+		// Panel-side selection only — the server resolves it to
+		// singbox + snapshot link before anything is stored or pushed.
+		return fmt.Errorf("cellgw: exit_kind=repo must be resolved by the server before dispatch")
 	default:
 		return fmt.Errorf("cellgw: unknown exit_kind %q", p.ExitKind)
 	}

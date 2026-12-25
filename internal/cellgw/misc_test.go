@@ -151,7 +151,13 @@ func TestSSOutboundFromLink(t *testing.T) {
 			t.Errorf("sing-box config missing %s\n%s", want, s)
 		}
 	}
+	// v0.25.2: vless is supported via sing-box; a garbage UUID must
+	// still be refused at generation time, and a protocol sing-box
+	// does not have (snell) must error rather than silently pass.
 	if _, err := outboundFromLink("vless://x@y:443"); err == nil {
+		t.Fatal("vless with a non-UUID id must error")
+	}
+	if _, err := outboundFromLink("snell://psk@1.2.3.4:443"); err == nil {
 		t.Fatal("unsupported scheme must error, not silently pass")
 	}
 }

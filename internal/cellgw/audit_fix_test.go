@@ -200,14 +200,80 @@ func TestS2RenderedRulesPassNftCheck(t *testing.T) {
 		cmd := exec.Command("nft", "--check", "-f", "-")
 		cmd.Stdin = strings.NewReader(script)
 		out, err := cmd.CombinedOutput()
-		if err != nil && strings.Contains(string(out), "Unable to initialize Netlink") {
-			// The sandbox forbids netlink even for --check; the netns
-			// drill (scripts/cellgw-netns-check.sh) covers this for real.
-			t.Skipf("nft cannot initialise netlink in this environment: %s", out)
+		if err != nil && nftCheckEnvBlocked(out, err) {
+			// This environment cannot run nft at all (sandbox seccomp
+			// blocks the netlink socket; the CI runner lacks
+			// CAP_NET_ADMIN), so --check never reaches rule
+			// validation. The netns drill
+			// (scripts/cellgw-netns-check.sh) covers this for real.
+			t.Skipf("nft --check blocked by environment, ruleset not validated here: %v: %s", err, out)
 		}
 		if err != nil {
 			t.Fatalf("%s: nft --check rejected the ruleset: %v\n%s\n--- script ---\n%s", name, err, out, script)
 		}
+	}
+}
+
+// nftCheckEnvBlocked reports whether an `nft --check` failure is the
+// environment refusing to run nft (netlink socket init, missing
+// privilege) rather than nft rejecting the ruleset itself. Rule
+// rejections are syntax/semantic errors ("Error: syntax error,
+// unexpected …") and must still fail the test — only the known
+// environment/permission signatures skip. (v0.25.1 CI went red because
+// the runner's permission error did not contain the one sandbox
+// string this used to match.)
+func nftCheckEnvBlocked(out []byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		// The binary could not even be started (missing helper,
+		// exec format, fork limits) — environment, not rules.
+		return true
+	}
+	s := strings.ToLower(string(out))
+	for _, frag := range []string{
+		"unable to initialize netlink",
+		"cannot open netlink",
+		"netlink socket",
+		"operation not permitted",
+		"permission denied",
+		"protocol not supported",
+		"you must be root",
+		"must be root",
+	} {
+		if strings.Contains(s, frag) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestNftCheckEnvBlockedClassification(t *testing.T) {
+	exitErr := &exec.ExitError{}
+	envOuts := []string{
+		"Unable to initialize Netlink socket: Operation not permitted",
+		"Operation not permitted (you must be root or net admin)",
+		"Cannot open netlink socket: Protocol not supported",
+		"Permission denied",
+	}
+	for _, o := range envOuts {
+		if !nftCheckEnvBlocked([]byte(o), exitErr) {
+			t.Errorf("output %q should classify as environment-blocked", o)
+		}
+	}
+	ruleOuts := []string{
+		"/dev/stdin:1:1-2: Error: syntax error, unexpected string",
+		"Error: No such file or directory; did you mean chain ‘x’?",
+	}
+	for _, o := range ruleOuts {
+		if nftCheckEnvBlocked([]byte(o), exitErr) {
+			t.Errorf("output %q is a genuine ruleset rejection and must NOT skip", o)
+		}
+	}
+	if nftCheckEnvBlocked([]byte("anything"), nil) {
+		t.Error("nil error must never classify as blocked")
 	}
 }
 

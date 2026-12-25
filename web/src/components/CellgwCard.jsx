@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback } from 'react'
 import { api } from '../lib/api'
 import { fmtTime, fmtBytes } from '../lib/fmt'
 import { useToast } from './Layout'
-import { Badge, Select, useConfirm } from './ui'
+import { Badge, Select, Modal, useConfirm } from './ui'
 
 const card = 'bg-surface border border-line rounded-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)]'
 
@@ -36,6 +36,12 @@ const PROFILE_DEFAULTS = {
   exit_kind: 'direct',
   exit_chain_addr: '',
   exit_node_link: '',
+  exit_repo_entry_id: 0,
+  exit_repo_entry_name: '',
+  cf_zone_id: '',
+  cf_zone_name: '',
+  cf_record_ip: '',
+  cf_record_synced_at: 0,
   dot_addr: ':853',
   takeover_addr: '127.0.0.1:15001',
   cert_file: '',
@@ -50,8 +56,14 @@ const PROFILE_DEFAULTS = {
 const EXIT_OPTIONS = [
   { value: 'direct', label: '本机直出' },
   { value: 'chain', label: '中转链（SOCKS5 入口）' },
-  { value: 'singbox', label: '节点链接（sing-box 出站）' },
+  { value: 'singbox', label: '节点链接（手贴链接）' },
+  { value: 'repo', label: '落地仓库（选现有落地条目）' },
 ]
+
+const SB_DIST_LABEL = {
+  current: '已就绪', installed: '已安装', 'not-installed': '未安装',
+  unmanaged: '使用面板指定路径（非分发管理）', 'checksum-mismatch': '校验失败', error: '分发失败',
+}
 
 function Switch({ checked, onChange, disabled }) {
   return (
@@ -99,9 +111,16 @@ export default function CellgwCard({ nodeId }) {
     setF({
       ...PROFILE_DEFAULTS,
       ...prof,
+      // A stored repo import reads back as kind=singbox + a repo entry
+      // id; the form shows it as the「落地仓库」mode it was saved from.
+      exit_kind: prof.exit_kind === 'singbox' && prof.exit_repo_entry_id > 0 ? 'repo' : (prof.exit_kind || 'direct'),
       client_cidrs_text: lines(prof.client_cidrs),
       custom_direct_text: lines(prof.custom_direct),
       custom_proxy_text: lines(prof.custom_proxy),
+      // Node-level sing-box distribution settings (document fields,
+      // not profile fields — buildConfig writes them back to the doc).
+      _sb_version: cfg.singbox_version || '',
+      _sb_sha256: cfg.singbox_sha256 || '',
       // Keep the rest of the stored document (other profiles, sing-box
       // path…) so a save round-trips it untouched.
       _doc: cfg,
@@ -114,6 +133,60 @@ export default function CellgwCard({ nodeId }) {
       .catch(e => setLoadErr(e?.message || '加载失败'))
   }, [nodeId, applyView])
   useEffect(() => { load() }, [load])
+
+  // ---- 落地仓库出口（快照口径：保存时服务端解析条目为链接） ----
+  const [repoExits, setRepoExits] = useState(null)
+  useEffect(() => {
+    if (!f || f.exit_kind !== 'repo' || repoExits) return
+    api.get(`/nodes/${nodeId}/cellgw/repo-exits`)
+      .then(d => setRepoExits(d?.entries || []))
+      .catch(e => { setRepoExits([]); toast(e.message || '落地仓库条目加载失败', 'error') })
+  }, [f?.exit_kind, nodeId]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const pickRepoExit = (id) => {
+    const e = (repoExits || []).find(x => x.id === Number(id))
+    if (!e) return
+    if (!e.usable) { toast(`该条目不可用作出口：${e.reason || '链接无法转换'}`, 'error'); return }
+    setF(prev => ({ ...prev, exit_repo_entry_id: e.id, exit_repo_entry_name: e.name }))
+  }
+
+  // ---- Cloudflare 同步（凭据复用落地仓库的 CF 配置） ----
+  const [cfOpen, setCfOpen] = useState(false)
+  const [cfState, setCfState] = useState(null) // { configured, zones, hint }
+  const [cfZoneId, setCfZoneId] = useState('')
+  const [cfPrefix, setCfPrefix] = useState('gw')
+  const [cfBusy, setCfBusy] = useState(false)
+
+  const openCf = () => {
+    setCfOpen(true)
+    setCfState(null)
+    api.get(`/nodes/${nodeId}/cellgw/cf-zones`)
+      .then(d => {
+        setCfState(d)
+        if (d?.zones?.length) setCfZoneId(d.zones[0].id)
+      })
+      .catch(e => setCfState({ configured: false, zones: [], hint: e.message || '读取 Cloudflare 域名失败' }))
+  }
+
+  const doCfSync = async () => {
+    const zone = (cfState?.zones || []).find(z => z.id === cfZoneId)
+    if (!zone) { toast('先选择一个域名', 'error'); return }
+    setCfBusy(true)
+    try {
+      const r = await api.post(`/nodes/${nodeId}/cellgw/cf-sync`, { zone_id: zone.id, zone_name: zone.name, prefix: cfPrefix.trim() })
+      setF(prev => ({
+        ...prev,
+        domain: r.domain,
+        cf_zone_id: zone.id, cf_zone_name: zone.name,
+        cf_record_ip: r.ip, cf_record_synced_at: r.synced_at,
+      }))
+      toast(`已同步：${r.domain} → ${r.ip}（记得保存配置，域名才会下发）`)
+      setCfOpen(false)
+    } catch (e) {
+      toast(e.message || 'Cloudflare 同步失败', 'error')
+    } finally { setCfBusy(false) }
+  }
+
 
   if (loadErr) {
     return (
@@ -139,18 +212,30 @@ export default function CellgwCard({ nodeId }) {
   const cert = child.cert || {}
   const probe = child.probe || {}
   const nft = child.nft || {}
+  const sbDist = child.singbox_dist || null
   const observed = child.observed_segments || []
 
   const buildConfig = (enabledFlag) => {
     const prof = {
       ...PROFILE_DEFAULTS,
-      ...Object.fromEntries(Object.entries(f).filter(([k]) => !k.endsWith('_text') && k !== '_doc')),
+      ...Object.fromEntries(Object.entries(f).filter(([k]) => !k.endsWith('_text') && !k.startsWith('_'))),
       enabled: enabledFlag,
       client_cidrs: parseLines(f.client_cidrs_text),
       custom_direct: parseLines(f.custom_direct_text),
       custom_proxy: parseLines(f.custom_proxy_text),
     }
+    //「落地仓库」is an input mode: stored as a sing-box link exit whose
+    // link the server re-resolves from the repo entry at save time.
+    if (f.exit_kind === 'repo') {
+      prof.exit_kind = 'singbox'
+    } else {
+      prof.exit_repo_entry_id = 0
+      prof.exit_repo_entry_name = ''
+      if (f.exit_kind !== 'singbox') prof.exit_node_link = prof.exit_node_link || ''
+    }
     const doc = { ...(f._doc || {}) }
+    doc.singbox_version = f._sb_version || ''
+    doc.singbox_sha256 = f._sb_sha256 || ''
     const profiles = [...(doc.profiles || [])]
     if (profiles.length) profiles[0] = prof
     else profiles.push(prof)
@@ -265,9 +350,28 @@ export default function CellgwCard({ nodeId }) {
               ? <>配置 {probe.configured_kind} · 实际 {probe.active_kind}{probe.fell_back ? ` · ${fmtTime(probe.fell_back_at)} 回退` : ''}</>
               : '—'}
           </div>
+          <div><span className="text-ink-mut">出口路径</span><br />
+            {child.exit_mode === 'singbox'
+              ? <>sing-box 全协议{child.exit_protocol ? `（${child.exit_protocol}）` : ''}{child.singbox_version ? ` · v${child.singbox_version}` : ''}</>
+              : child.exit_mode === 'native'
+                ? <span className="text-amber-800 dark:text-amber-300">原生兼容模式（仅 ss/socks）</span>
+                : '—'}
+          </div>
+          <div><span className="text-ink-mut">sing-box 分发</span><br />
+            {sbDist
+              ? <>{SB_DIST_LABEL[sbDist.state] || sbDist.state}
+                  {sbDist.installed_version ? ` · 已装 v${sbDist.installed_version}` : ''}
+                  {sbDist.want_version && sbDist.want_version !== sbDist.installed_version ? ` · 目标 v${sbDist.want_version}` : ''}</>
+              : '—'}
+          </div>
           <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
             查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)}
           </div>
+        </div>
+      )}
+      {sbDist?.error && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
+          sing-box 分发未成功：{sbDist.error}（已装版本照常运行，不会冒充新版本）
         </div>
       )}
       {nft.error && (
@@ -295,7 +399,15 @@ export default function CellgwCard({ nodeId }) {
       {/* ---- 配置表单 ---- */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
         <Field label="网关域名" hint="如 gw.example.com；其公共 A 记录必须指向本节点">
-          <input className="input-field font-mono w-full" value={f.domain} onChange={e => set('domain', e.target.value)} placeholder="gw.example.com" />
+          <div className="flex gap-2">
+            <input className="input-field font-mono w-full" value={f.domain} onChange={e => set('domain', e.target.value)} placeholder="gw.example.com" />
+            <button type="button" onClick={openCf} className="btn-secondary text-xs whitespace-nowrap px-3">从 Cloudflare 选择</button>
+          </div>
+          {f.cf_record_ip && (
+            <p className="mt-1.5 mb-0 text-[12px] text-ink-mut">
+              CF 已同步：A 记录 → <span className="font-mono">{f.cf_record_ip}</span>{f.cf_record_synced_at ? ` · ${fmtTime(f.cf_record_synced_at)}` : ''}{f.cf_zone_name ? `（${f.cf_zone_name}）` : ''}
+            </p>
+          )}
         </Field>
         <Field label="网关公网 IP" hint="国外域名回答给手机的地址；留空用节点对外地址">
           <input className="input-field font-mono w-full" value={f.gateway_ip} onChange={e => set('gateway_ip', e.target.value)} placeholder="留空自动" />
@@ -309,8 +421,28 @@ export default function CellgwCard({ nodeId }) {
           </Field>
         )}
         {f.exit_kind === 'singbox' && (
-          <Field label="节点分享链接" hint="ss:// 等链接，节点上的 sing-box 出站使用；无 sing-box 二进制时回退直出并在状态里标明">
+          <Field label="节点分享链接" hint="支持 ss / vmess / vless（含 REALITY）/ trojan / hysteria2 / tuic / socks，经节点上的 sing-box 出站（全协议）；sing-box 不可用时 ss/socks 走原生兼容模式，其他协议会明确报错，不会假装生效">
             <input className="input-field font-mono w-full" value={f.exit_node_link} onChange={e => set('exit_node_link', e.target.value)} placeholder="ss://…" />
+          </Field>
+        )}
+        {f.exit_kind === 'repo' && (
+          <Field label="落地仓库条目" hint="保存时服务端把条目解析成节点链接快照下发，与手贴链接走同一条出口路径">
+            {repoExits === null
+              ? <div className="text-[12.5px] text-ink-mut py-2">加载落地仓库条目中…</div>
+              : repoExits.length === 0
+                ? <div className="text-[12.5px] text-amber-800 dark:text-amber-300 py-2">落地仓库里还没有条目：先去「落地仓库」添加落地节点，再回来选。</div>
+                : <Select
+                    value={f.exit_repo_entry_id || ''}
+                    onChange={pickRepoExit}
+                    placeholder="选择一个落地条目"
+                    options={repoExits.map(e => ({
+                      value: e.id,
+                      label: `${e.name} — ${e.host}:${e.port}${e.usable ? '' : `（不可用：${e.reason || '链接无法转换'}）`}`,
+                    }))}
+                  />}
+            <p className="mt-1.5 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
+              快照口径：条目内容变更后，需重新保存一次本配置才生效（不会实时同步）。
+            </p>
           </Field>
         )}
         <Field label="国内上游 DoH（带 ECS）" hint="主上游故障时自动切备用上游，单次查询不再卡 5 秒以上">
@@ -408,6 +540,12 @@ export default function CellgwCard({ nodeId }) {
           <Field label="子进程内存上限 MB">
             <input className="input-field font-mono w-full" type="number" min="32" value={f.mem_limit_mb} onChange={e => set('mem_limit_mb', Number(e.target.value) || 0)} />
           </Field>
+          <Field label="sing-box 目标版本（Agent 分发）" hint="节点 Agent 从 sing-box 官方 GitHub 发布下载并校验后安装；留空用默认版本。实际在跑的版本看上方状态区，不以这里填的为准">
+            <input className="input-field font-mono w-full" value={f._sb_version} onChange={e => set('_sb_version', e.target.value)} placeholder="留空 = 默认版本" />
+          </Field>
+          <Field label="sing-box 发布包 SHA256（选填）" hint="钉住发布包校验值；填写后必须与官方发布 digest 一致，否则拒绝安装并在状态区报错">
+            <input className="input-field font-mono w-full" value={f._sb_sha256} onChange={e => set('_sb_sha256', e.target.value)} placeholder="留空 = 用官方 digest" />
+          </Field>
         </div>
       )}
 
@@ -420,6 +558,32 @@ export default function CellgwCard({ nodeId }) {
       <p className="mt-2 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
         ⚠「蜂窝+WiFi」全网版只建议在自己的 Wi-Fi 下使用：酒店、机场等需要登录页的公共 Wi-Fi 装这份会弹不出登录页；少数 Wi-Fi 封 853 端口时 DNS 会解析失败。出门在外请用蜂窝版。
       </p>
+
+      <Modal open={cfOpen} onClose={() => setCfOpen(false)} title="从 Cloudflare 同步网关域名">
+        {cfState === null && <div className="text-[13px] text-ink-mut">读取 Cloudflare 域名中…</div>}
+        {cfState && !cfState.configured && (
+          <div className="text-[13px] leading-relaxed text-amber-800 dark:text-amber-300">
+            {cfState.hint || '尚未配置 Cloudflare 凭据'}：请先到「落地仓库」页完成 Cloudflare 配置（蜂窝网关与落地仓库共用同一份 CF 凭据），再回来同步。
+          </div>
+        )}
+        {cfState?.configured && (
+          <div className="space-y-4">
+            <Field label="域名（Zone）">
+              <Select value={cfZoneId} onChange={setCfZoneId} options={(cfState.zones || []).map(z => ({ value: z.id, label: z.name }))} placeholder="选择域名" />
+            </Field>
+            <Field label="子域名前缀" hint="如 gw → gw.域名；留空表示直接用根域名">
+              <input className="input-field font-mono w-full" value={cfPrefix} onChange={e => setCfPrefix(e.target.value)} placeholder="gw" />
+            </Field>
+            <p className="m-0 text-[12.5px] text-ink-mut leading-relaxed">
+              同步会把 <span className="font-mono">{(cfPrefix.trim() ? cfPrefix.trim() + '.' : '') + ((cfState.zones || []).find(z => z.id === cfZoneId)?.name || '…')}</span> 的 A 记录创建/更新为本节点公网 IP（「网关公网 IP」填了用它，留空用节点对外地址），成功后回填到「网关域名」；失败会原样显示 Cloudflare 的报错。
+            </p>
+            <div className="flex gap-2.5">
+              <button type="button" onClick={doCfSync} disabled={cfBusy || !cfZoneId} className="btn-primary px-4 text-[13px]">{cfBusy ? '同步中…' : '同步 A 记录'}</button>
+              <button type="button" onClick={() => setCfOpen(false)} className="btn-secondary px-4 text-[13px]">取消</button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <div className="mt-4">
         <button type="button" onClick={() => setAndroidOpen(!androidOpen)} className="text-[12.5px] link-accent cursor-pointer bg-transparent border-0 p-0">

@@ -172,6 +172,22 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, "配置 JSON 无法解析: "+err.Error())
 			return
 		}
+		// "落地仓库" exits are resolved to their sing-box snapshot
+		// BEFORE validation/storage: what gets stored (and pushed) is
+		// the resolved document, so the stored config is exactly what
+		// the agent will run.
+		for i := range cfg.Profiles {
+			if cfg.Profiles[i].ExitKind == cellgw.ExitRepo {
+				if err := s.resolveCellgwRepoExit(&cfg.Profiles[i]); err != nil {
+					jsonErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+			}
+		}
+		// Re-marshal the (possibly rewritten) document for storage.
+		if out, err := json.Marshal(cfg); err == nil {
+			req.Config = out
+		}
 		for _, p := range cfg.Profiles {
 			pp := p
 			if pp.GatewayIP == "" && node.RelayHost != "" {

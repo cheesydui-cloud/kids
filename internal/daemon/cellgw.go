@@ -45,6 +45,19 @@ type CellgwManager struct {
 	nftErr      string
 	nftWarnings []cellgw.PortConflict
 	reconciled  bool // kernel table existence probed once (audit M6)
+
+	// dist owns the managed sing-box binary (official releases,
+	// checksum-verified) the child's full-protocol exit runs on.
+	dist *cellgw.SingBoxDistributor
+}
+
+// distributor lazily creates the sing-box distributor rooted under
+// the cellgw state dir.
+func (m *CellgwManager) distributor() *cellgw.SingBoxDistributor {
+	if m.dist == nil {
+		m.dist = cellgw.NewSingBoxDistributor(filepath.Join(m.dir, "singbox"))
+	}
+	return m.dist
 }
 
 // cellgwManager lazily creates the daemon's CellgwManager, rooted next
@@ -120,6 +133,32 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 		return
 	}
 	cfg.WorkDir = m.dir
+	// sing-box distribution: link exits run full-protocol through a
+	// managed sing-box. When the panel did not pin a binary path,
+	// ensure the wanted release is installed (official GitHub
+	// releases, sha256-verified against the published digest) and
+	// point the child at it. Ensure is a no-op when the wanted
+	// version is already installed, and on failure it returns the
+	// previous binary (or "") with a state the panel shows — the
+	// child then either runs the old version under its own label or
+	// falls back to native ss/socks dialing, never a silent fake.
+	needsSingBox := false
+	for _, p := range cfg.Profiles {
+		if p.ExitKind == cellgw.ExitSingBox {
+			needsSingBox = true
+		}
+	}
+	if needsSingBox && cfg.SingBoxPath == "" {
+		ectx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+		path, st := m.distributor().Ensure(ectx, cellgw.SingBoxWant{Version: cfg.SingBoxVersion, SHA256: cfg.SingBoxSHA256})
+		cancel()
+		if st.State == "error" || st.State == "checksum-mismatch" {
+			log.Printf("cellgw: sing-box distribution: %s (want v%s)", st.Error, st.WantVersion)
+		}
+		if path != "" {
+			cfg.SingBoxPath = path
+		}
+	}
 	// GatewayIP defaults to the node's declared relay host when the
 	// panel left it blank — filled by the caller through cfg already;
 	// here we only normalize and compare.
@@ -333,11 +372,15 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 			}
 		}
 	}
+	// Merge manager-owned state into the status JSON: the nftables
+	// apply result and the sing-box distribution state, same pattern
+	// as "nft" so the card needs no schema change.
+	merged := map[string]any{}
+	if len(st.Status) > 0 {
+		_ = json.Unmarshal(st.Status, &merged)
+	}
+	dirty := false
 	if nftApplied || nftErr != "" || len(nftWarnings) > 0 {
-		merged := map[string]any{}
-		if len(st.Status) > 0 {
-			_ = json.Unmarshal(st.Status, &merged)
-		}
 		nftObj := map[string]any{"applied": nftApplied}
 		if nftErr != "" {
 			nftObj["error"] = nftErr
@@ -346,11 +389,18 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 			nftObj["warnings"] = nftWarnings
 		}
 		merged["nft"] = nftObj
-		if b, err := json.Marshal(merged); err == nil {
-			st.Status = json.RawMessage(b)
-		}
+		dirty = true
 		if st.LastError == "" && nftErr != "" {
 			st.LastError = nftErr
+		}
+	}
+	if m.dist != nil {
+		merged["singbox_dist"] = m.dist.State()
+		dirty = true
+	}
+	if dirty && len(merged) > 0 {
+		if b, err := json.Marshal(merged); err == nil {
+			st.Status = json.RawMessage(b)
 		}
 	}
 	if !st.Running && st.Status == nil {

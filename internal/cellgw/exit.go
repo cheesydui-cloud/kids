@@ -77,8 +77,12 @@ type SingBoxExit struct {
 }
 
 // SingBoxConfigJSON renders the sing-box config for a share link.
-// Supported links: ss:// (SIP002), socks5://, http(s):// proxy links,
-// or a raw sing-box outbound JSON object (starts with '{').
+// Supported links: ss:// (SIP002), vmess://, vless:// (incl.
+// REALITY), trojan://, hysteria2:// / hy2://, tuic://, socks5://,
+// http(s):// proxy links, or a raw sing-box outbound JSON object
+// (starts with '{'). Conversion lives in exit.go (ss/socks/http) and
+// linkproto.go (the rest); anything not faithfully expressible fails
+// with a message naming the gap.
 func SingBoxConfigJSON(link, socksAddr string) ([]byte, error) {
 	outbound, err := outboundFromLink(link)
 	if err != nil {
@@ -116,6 +120,9 @@ func outboundFromLink(link string) (map[string]any, error) {
 		}
 		return m, nil
 	}
+	if strings.HasPrefix(link, "vmess://") {
+		return vmessOutbound(link)
+	}
 	u, err := url.Parse(link)
 	if err != nil {
 		return nil, fmt.Errorf("node link: %w", err)
@@ -123,6 +130,14 @@ func outboundFromLink(link string) (map[string]any, error) {
 	switch u.Scheme {
 	case "ss":
 		return ssOutbound(u)
+	case "vless":
+		return vlessOutbound(u)
+	case "trojan":
+		return trojanOutbound(u)
+	case "hysteria2", "hy2":
+		return hysteria2Outbound(u)
+	case "tuic":
+		return tuicOutbound(u)
 	case "socks5", "socks":
 		ob := map[string]any{"type": "socks", "tag": "out", "server": u.Hostname(), "version": "5"}
 		if p := u.Port(); p != "" {
@@ -150,14 +165,25 @@ func outboundFromLink(link string) (map[string]any, error) {
 		}
 		return ob, nil
 	default:
-		return nil, fmt.Errorf("node link scheme %q is not supported by the built-in config generator yet (supported: ss://, socks5://, http://, or a raw sing-box outbound JSON)", u.Scheme)
+		return nil, fmt.Errorf("node link scheme %q is not supported (supported: ss, vmess, vless, trojan, hysteria2/hy2, tuic, socks5, http proxy links, or a raw sing-box outbound JSON)", u.Scheme)
 	}
 }
 
-// ssOutbound parses a SIP002 ss:// link:
+// ssLink is a parsed SIP002 ss:// link, shared by the sing-box
+// outbound generator and the native fallback dialer.
+type ssLink struct {
+	Method   string
+	Password string
+	Host     string
+	Port     int
+	Plugin   string // raw SIP002 plugin value ("name;opt;opt"), "" if none
+}
+
+// parseSSLink parses a SIP002 ss:// link:
 // ss://base64(method:password)@host:port#name, or the legacy
 // ss://base64(method:password@host:port)#name form.
-func ssOutbound(u *url.URL) (map[string]any, error) {
+func parseSSLink(u *url.URL) (ssLink, error) {
+	var out ssLink
 	var method, password, hostport string
 	if u.User != nil {
 		// userinfo may itself be base64(method:password)
@@ -172,34 +198,56 @@ func ssOutbound(u *url.URL) (map[string]any, error) {
 	} else {
 		dec, err := b64decode(u.Host)
 		if err != nil {
-			return nil, fmt.Errorf("ss link: %w", err)
+			return out, fmt.Errorf("ss link: %w", err)
 		}
 		cred, hp, ok := strings.Cut(dec, "@")
 		if !ok {
-			return nil, fmt.Errorf("ss link: missing @ in decoded body")
+			return out, fmt.Errorf("ss link: missing @ in decoded body")
 		}
 		method, password, _ = strings.Cut(cred, ":")
 		hostport = hp
 	}
 	host, portStr, err := net.SplitHostPort(hostport)
 	if err != nil {
-		return nil, fmt.Errorf("ss link host: %w", err)
+		return out, fmt.Errorf("ss link host: %w", err)
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
-		return nil, fmt.Errorf("ss link port: %w", err)
+		return out, fmt.Errorf("ss link port: %w", err)
 	}
 	if method == "" || host == "" {
-		return nil, fmt.Errorf("ss link: method/host empty")
+		return out, fmt.Errorf("ss link: method/host empty")
 	}
-	return map[string]any{
+	out = ssLink{Method: method, Password: password, Host: host, Port: port}
+	if u.RawQuery != "" {
+		if q, err := url.ParseQuery(u.RawQuery); err == nil {
+			out.Plugin = q.Get("plugin")
+		}
+	}
+	return out, nil
+}
+
+func ssOutbound(u *url.URL) (map[string]any, error) {
+	l, err := parseSSLink(u)
+	if err != nil {
+		return nil, err
+	}
+	ob := map[string]any{
 		"type":        "shadowsocks",
 		"tag":         "out",
-		"server":      host,
-		"server_port": port,
-		"method":      method,
-		"password":    password,
-	}, nil
+		"server":      l.Host,
+		"server_port": l.Port,
+		"method":      l.Method,
+		"password":    l.Password,
+	}
+	if l.Plugin != "" {
+		name, opts, _ := strings.Cut(l.Plugin, ";")
+		ob["plugin"] = name
+		if opts != "" {
+			ob["plugin_opts"] = opts
+		}
+	}
+	return ob, nil
 }
 
 func b64decode(s string) (string, error) {
