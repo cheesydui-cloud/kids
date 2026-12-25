@@ -72,6 +72,36 @@ func resolveCellgwGatewayIP(node *db.Node, manual string) (string, string, strin
 	return "", "", ""
 }
 
+// fillCellgwGatewayIPs stamps the effective gateway IPv4 onto a
+// document that is ABOUT to be pushed to the agent (the formal config
+// push and the precheck probe share this). The stored document keeps
+// GatewayIP empty ("auto"); the server is the only side holding all
+// four resolution sources — in particular BackendIP, which the agent
+// has no access to — so the fill must happen here, on the pushed
+// copy, or a node whose IP lives only in BackendIP runs its gateway
+// with an empty GatewayIP (foreign names then have nothing to answer
+// with) and the agent-side port precheck reports that gap as a port
+// conflict (v0.25.6 root cause). A hand-filled GatewayIP is kept and
+// stamped "manual"; an unresolvable profile keeps the field empty
+// and the agent's own fallback (its declared relay host) still gets
+// its chance.
+func fillCellgwGatewayIPs(node *db.Node, cfg *cellgw.NodeConfig) {
+	for i := range cfg.Profiles {
+		p := &cfg.Profiles[i]
+		if strings.TrimSpace(p.GatewayIP) != "" {
+			if p.GatewayIPSource == "" {
+				p.GatewayIPSource = cellgwIPSourceManual
+			}
+			continue
+		}
+		if ip, source, host := resolveCellgwGatewayIP(node, ""); ip != "" {
+			p.GatewayIP = ip
+			p.GatewayIPSource = source
+			p.GatewayIPSourceHost = host
+		}
+	}
+}
+
 // cellgwIPSourceCN renders a source label for the card / messages.
 func cellgwIPSourceCN(source, host string) string {
 	switch source {

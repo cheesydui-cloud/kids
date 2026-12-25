@@ -70,6 +70,23 @@ type ProfileConfig struct {
 	// declared relay host, filled in by the agent before launch).
 	GatewayIP string `json:"gateway_ip"`
 
+	// GatewayIPSource / GatewayIPSourceHost are server-managed and
+	// only travel on PUSHED copies of this document (formal config and
+	// precheck probes): the stored document keeps GatewayIP empty
+	// (auto), and before a push the server fills the effective IPv4
+	// from its full source set (see server resolveCellgwGatewayIP) and
+	// stamps where it came from — "manual" (hand-filled in this
+	// document), "node" (an IPv4 the node reported: relay-host literal
+	// or BackendIP) or "resolved" (the relay domain was DNS-resolved;
+	// GatewayIPSourceHost then holds that domain). The agent echoes
+	// them back in its precheck report so the panel can reconcile the
+	// exact document the child will run (v0.25.6: until then the push
+	// paths never filled GatewayIP, and an agent whose only source —
+	// its --relay-host flag — could not yield the IP ran with an
+	// empty one even though the server had it in BackendIP).
+	GatewayIPSource     string `json:"gateway_ip_source,omitempty"`
+	GatewayIPSourceHost string `json:"gateway_ip_source_host,omitempty"`
+
 	// ClientCIDRs is the source whitelist (carrier NAT egress ranges).
 	// Empty means the gateway refuses everyone (design §6: default deny).
 	ClientCIDRs []string `json:"client_cidrs"`
@@ -313,6 +330,8 @@ func (p *ProfileConfig) Normalize() {
 	p.Name = strings.TrimSpace(p.Name)
 	p.Domain = strings.TrimSpace(p.Domain)
 	p.GatewayIP = strings.TrimSpace(p.GatewayIP)
+	p.GatewayIPSource = strings.TrimSpace(p.GatewayIPSource)
+	p.GatewayIPSourceHost = strings.TrimSpace(p.GatewayIPSourceHost)
 	p.CNUpstreamDoH = strings.TrimSpace(p.CNUpstreamDoH)
 	p.CNUpstreamDoHBackup = strings.TrimSpace(p.CNUpstreamDoHBackup)
 	p.ForeignUpstream = strings.TrimSpace(p.ForeignUpstream)

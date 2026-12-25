@@ -69,6 +69,16 @@ type agentPrecheck struct {
 		OK     bool   `json:"ok"`
 		Detail string `json:"detail"`
 	} `json:"exit"`
+	// Gateway echoes the GatewayIP (+ source) of the document the
+	// agent actually probed — including any fill the agent itself
+	// applied from its declared relay host (v0.25.6).
+	Gateway struct {
+		OK     bool   `json:"ok"`
+		IP     string `json:"ip"`
+		Source string `json:"source"`
+		Host   string `json:"host"`
+		Detail string `json:"detail"`
+	} `json:"gateway"`
 }
 
 func (s *Server) agentPrecheck(nodeID int64) *agentPrecheck {
@@ -168,8 +178,16 @@ func (s *Server) apiCellgwPrecheck(w http.ResponseWriter, r *http.Request) {
 			// was saved fine (v0.25.5 drill finding).
 			if err := s.resolveCellgwRepoExits(&cfg); err != nil {
 				repoErr = err.Error()
-			} else if out, merr := json.Marshal(cfg); merr == nil {
-				raw = string(out)
+			} else {
+				// Same fill as the formal config push (v0.25.6): the
+				// agent must probe the document it would actually
+				// run, with the effective GatewayIP the server
+				// resolved — its own fill only knows --relay-host
+				// and cannot see BackendIP.
+				fillCellgwGatewayIPs(node, &cfg)
+				if out, merr := json.Marshal(cfg); merr == nil {
+					raw = string(out)
+				}
 			}
 			prof = cfg.Profiles[0]
 			haveProf = true
@@ -265,6 +283,35 @@ func (s *Server) apiCellgwPrecheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items = append(items, domItem)
+
+	// 3b) Gateway public IP — the value the pushed document carries
+	// (v0.25.6). Until this version the agent-side port check folded
+	// "GatewayIP unknown" into the port item as a blocking conflict,
+	// hiding the real port verdict; it is its own item now. The
+	// server-side fill above is authoritative; the agent's fresh echo
+	// covers the case where only the agent's own fallback (its
+	// declared relay host) could produce an IP.
+	gwItem := precheckItem{Key: "gateway_ip", Label: "网关公网 IP"}
+	switch {
+	case !haveProf:
+		gwItem.OK = boolPtr(false)
+		gwItem.Detail = "还没有配置：先填好网关域名等基本项并保存一次"
+	case prof.GatewayIP != "":
+		gwItem.OK = boolPtr(true)
+		src := cellgwIPSourceCN(prof.GatewayIPSource, prof.GatewayIPSourceHost)
+		if src == "" {
+			src = "手填"
+		}
+		gwItem.Detail = fmt.Sprintf("%s · 来源：%s（下发给节点的就是这个值）", prof.GatewayIP, src)
+	case apcFresh && apc.Gateway.IP != "":
+		gwItem.OK = boolPtr(true)
+		gwItem.Detail = fmt.Sprintf("%s · 来源：%s（节点侧回执确认）", apc.Gateway.IP, cellgwIPSourceCN(apc.Gateway.Source, apc.Gateway.Host))
+	default:
+		gwItem.OK = boolPtr(false)
+		gwItem.Detail = "网关公网 IP 还定不下来：服务端与节点都没能解析出可用地址。国外域名会没法回答给手机——手机拿不到网关地址，网关也就接不到连接"
+		gwItem.Fix = "确认节点对外地址（域名）可解析，或在卡片里手填「网关公网 IP」"
+	}
+	items = append(items, gwItem)
 
 	// 4) Port conflicts (agent-side).
 	portItem := precheckItem{Key: "ports", Label: "端口冲突（853 / 443 / 80 / 接管口）"}

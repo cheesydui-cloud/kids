@@ -66,28 +66,7 @@ func (h *Hub) pushCellgwConfig(nodeID int64) {
 	if !enabled && raw == "" {
 		return
 	}
-	push := wsproto.CellgwConfig{Enabled: enabled}
-	if raw != "" {
-		push.Config = json.RawMessage(raw)
-		// ACME-sourced profiles get their issued pair attached to the
-		// frame (v0.25.5). The pair lives in dedicated settings keys,
-		// never in the config document above — that document is echoed
-		// to the browser by the GET endpoint, the key must not be.
-		var cfg cellgw.NodeConfig
-		if err := json.Unmarshal([]byte(raw), &cfg); err == nil {
-			for _, p := range cfg.Profiles {
-				if p.CertSourceOrDefault() != cellgw.CertSourceACME {
-					continue
-				}
-				certPEM, _ := db.GetSetting(h.DB, cellgwACMECertSetting(nodeID))
-				keyPEM, _ := db.GetSetting(h.DB, cellgwACMEKeySetting(nodeID))
-				if certPEM != "" && keyPEM != "" {
-					push.CertPEM, push.KeyPEM = certPEM, keyPEM
-				}
-				break
-			}
-		}
-	}
+	push := h.buildCellgwPush(nodeID, enabled, raw)
 	payload, err := json.Marshal(push)
 	if err != nil {
 		return
@@ -99,6 +78,52 @@ func (h *Hub) pushCellgwConfig(nodeID int64) {
 	if ac != nil {
 		ac.enqueueWrite(env)
 	}
+}
+
+// buildCellgwPush assembles the config frame for one node from its
+// stored document. Two rewrites happen on the pushed copy only (the
+// stored document is never mutated):
+//   - every profile's effective GatewayIP is filled from the server's
+//     full source set and stamped with its source (v0.25.6 — the
+//     agent's own fill only knows its --relay-host flag, so a node
+//     whose IP lives only in the server-side BackendIP otherwise ran
+//     with an empty GatewayIP);
+//   - ACME-sourced profiles get their issued pair attached to the
+//     frame (v0.25.5). The pair lives in dedicated settings keys,
+//     never in the config document — that document is echoed to the
+//     browser by the GET endpoint, the key must not be.
+func (h *Hub) buildCellgwPush(nodeID int64, enabled bool, raw string) wsproto.CellgwConfig {
+	push := wsproto.CellgwConfig{Enabled: enabled}
+	if raw == "" {
+		return push
+	}
+	var cfg cellgw.NodeConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		// Unparseable stored document: push it verbatim; the child
+		// will reject it with its own error, as before.
+		push.Config = json.RawMessage(raw)
+		return push
+	}
+	if node, err := db.GetNode(h.DB, nodeID); err == nil {
+		fillCellgwGatewayIPs(node, &cfg)
+	}
+	for _, p := range cfg.Profiles {
+		if p.CertSourceOrDefault() != cellgw.CertSourceACME {
+			continue
+		}
+		certPEM, _ := db.GetSetting(h.DB, cellgwACMECertSetting(nodeID))
+		keyPEM, _ := db.GetSetting(h.DB, cellgwACMEKeySetting(nodeID))
+		if certPEM != "" && keyPEM != "" {
+			push.CertPEM, push.KeyPEM = certPEM, keyPEM
+		}
+		break
+	}
+	if out, err := json.Marshal(cfg); err == nil {
+		push.Config = json.RawMessage(out)
+	} else {
+		push.Config = json.RawMessage(raw)
+	}
+	return push
 }
 
 // pushCellgwRestore sends the one-shot "restore configured exit"

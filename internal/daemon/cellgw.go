@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,10 +79,25 @@ type cellgwCertDelivery struct {
 // Node-side「启用前检查」result (merged into the status JSON under
 // "precheck"). All strings are operator-facing Chinese.
 type cellgwPrecheckResult struct {
-	At    int64              `json:"at"`
-	Ports cellgwPrecheckSect `json:"ports"`
-	Cert  cellgwPrecheckCert `json:"cert"`
-	Exit  cellgwPrecheckSect `json:"exit"`
+	At      int64                `json:"at"`
+	Ports   cellgwPrecheckSect   `json:"ports"`
+	Cert    cellgwPrecheckCert   `json:"cert"`
+	Exit    cellgwPrecheckSect   `json:"exit"`
+	Gateway cellgwPrecheckGateway `json:"gateway"`
+}
+
+// cellgwPrecheckGateway echoes the GatewayIP of the probed document
+// (after the server-side fill and this daemon's own declared-relay-
+// host fallback) so the panel can reconcile what the child would
+// actually run. It is reported as its OWN section: until v0.25.6 an
+// empty GatewayIP was folded into the ports section as a blocking
+// "conflict", hiding the real port verdict behind an IP problem.
+type cellgwPrecheckGateway struct {
+	OK     bool   `json:"ok"`
+	IP     string `json:"ip"`
+	Source string `json:"source,omitempty"`
+	Host   string `json:"host,omitempty"`
+	Detail string `json:"detail"`
 }
 
 type cellgwPrecheckSect struct {
@@ -430,10 +446,12 @@ func (m *CellgwManager) Precheck(rawCfg []byte) {
 		res.Ports = cellgwPrecheckSect{OK: false, Detail: "配置无法解析，检查不了端口"}
 		res.Cert = cellgwPrecheckCert{OK: false, Detail: "配置无法解析，检查不了证书"}
 		res.Exit = cellgwPrecheckSect{OK: false, Detail: "配置无法解析，检查不了出口"}
+		res.Gateway = cellgwPrecheckGateway{OK: false, Detail: "配置无法解析，检查不了网关公网 IP"}
 	} else {
 		res.Ports = m.precheckPorts(prof)
 		res.Cert = m.precheckCert(prof)
 		res.Exit = m.precheckExit(prof)
+		res.Gateway = precheckGateway(prof)
 	}
 	m.mu.Lock()
 	m.precheck = res
@@ -451,6 +469,24 @@ func portOfAddr(addr string, def int) int {
 		}
 	}
 	return def
+}
+
+// precheckGateway reports the probed document's GatewayIP as its
+// own verdict (v0.25.6). The value arrives already filled by the
+// server (its full source set) or by this daemon's declared-relay-
+// host fallback; what remains empty here is a genuine gap, reported
+// with its consequence — not as a port conflict.
+func precheckGateway(prof cellgw.ProfileConfig) cellgwPrecheckGateway {
+	if ip := strings.TrimSpace(prof.GatewayIP); ip != "" {
+		return cellgwPrecheckGateway{
+			OK: true, IP: ip, Source: prof.GatewayIPSource, Host: prof.GatewayIPSourceHost,
+			Detail: fmt.Sprintf("网关公网 IP 已定：%s（国外域名会回答这个地址）", ip),
+		}
+	}
+	return cellgwPrecheckGateway{
+		OK:     false,
+		Detail: "网关公网 IP 还定不下来：服务端下发与本机解析都没能给出节点公网地址，国外域名会没法回答给手机。请确认节点对外地址可解析，或在卡片里手填网关公网 IP",
+	}
 }
 
 func (m *CellgwManager) precheckPorts(prof cellgw.ProfileConfig) cellgwPrecheckSect {
@@ -472,9 +508,10 @@ func (m *CellgwManager) precheckPorts(prof cellgw.ProfileConfig) cellgwPrecheckS
 			sect.Warnings = append(sect.Warnings, fmt.Sprintf("端口 %d 有转发规则（%s）：启用网关后，从白名单来源发往网关 IP 的 %d 端口连接会被网关接管，不再走这条转发", p, who, p))
 		}
 	}
-	if prof.GatewayIP == "" {
-		sect.Blocking = append(sect.Blocking, "网关公网 IP 还定不下来（节点没有上报可用地址）：国外域名会没法回答给手机。请确认节点对外地址可解析，或在卡片里手填网关公网 IP")
-	}
+	// NOTE: an empty GatewayIP is NOT a port problem and is not
+	// reported here (v0.25.6) — it has its own precheck section
+	// (precheckGateway). Folding it in used to mask the real port
+	// verdict behind an unrelated IP gap.
 	// Socket probes: only when the gateway child is not already the
 	// one holding these ports.
 	m.mu.Lock()
