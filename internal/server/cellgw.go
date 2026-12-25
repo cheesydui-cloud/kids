@@ -182,6 +182,19 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 		// the resolved document, so the stored config is exactly what
 		// the agent will run.
 		for i := range cfg.Profiles {
+			// Compatibility with the v0.25.2/v0.25.3 card, whose
+			// buildConfig rewrote the「落地仓库」mode to
+			// exit_kind="singbox" while keeping the repo entry id
+			// and an empty link (v0.25.4 root cause): that shape is
+			// unambiguously a repo selection — a hand-pasted link
+			// exit never carries an entry id — so route it through
+			// the same resolution instead of letting validation
+			// reject it as an unfilled pasted link.
+			if cfg.Profiles[i].ExitKind == cellgw.ExitSingBox &&
+				cfg.Profiles[i].ExitRepoEntryID > 0 &&
+				cfg.Profiles[i].ExitNodeLink == "" {
+				cfg.Profiles[i].ExitKind = cellgw.ExitRepo
+			}
 			if cfg.Profiles[i].ExitKind == cellgw.ExitRepo {
 				if err := s.resolveCellgwRepoExit(&cfg.Profiles[i]); err != nil {
 					jsonErr(w, http.StatusBadRequest, err.Error())

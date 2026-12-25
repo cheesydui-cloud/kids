@@ -242,10 +242,16 @@ export default function CellgwCard({ nodeId }) {
       'exit_repo_entry_name', 'dot_addr', 'takeover_addr', 'cert_file', 'key_file', 'probe_url']) {
       if (typeof prof[k] === 'string') prof[k] = prof[k].trim()
     }
-    //「落地仓库」is an input mode: stored as a sing-box link exit whose
-    // link the server re-resolves from the repo entry at save time.
+    //「落地仓库」is an input mode, and the payload must say so: the
+    // server resolves exit_kind='repo' + entry id into a sing-box
+    // snapshot BEFORE validation. Rewriting the kind to 'singbox'
+    // here (v0.25.2's bug) skipped that resolution entirely, and
+    // validation then rejected the save for an empty pasted link the
+    // operator never had. Send 'repo' verbatim; the server fills in
+    // the snapshot link.
     if (f.exit_kind === 'repo') {
-      prof.exit_kind = 'singbox'
+      prof.exit_kind = 'repo'
+      prof.exit_node_link = ''
     } else {
       prof.exit_repo_entry_id = 0
       prof.exit_repo_entry_name = ''
