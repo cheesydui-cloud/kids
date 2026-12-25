@@ -1,0 +1,382 @@
+import { useState, useEffect, useCallback } from 'react'
+import { api } from '../lib/api'
+import { fmtTime, fmtBytes } from '../lib/fmt'
+import { useToast } from './Layout'
+import { Badge, Select, useConfirm } from './ui'
+
+const card = 'bg-surface border border-line rounded-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)]'
+
+// Absolute date for a future deadline (cert expiry): fmtTime renders
+// relative text, which reads wrong ("刚刚") for dates in the future.
+function fmtDate(unixSec) {
+  if (!unixSec) return ''
+  try { return new Date(unixSec * 1000).toLocaleDateString('zh-CN') } catch { return '' }
+}
+
+// Mirrors cellgw.DefaultProfile() on the agent — used only to prefill the
+// form for a node that has never been configured.
+const PROFILE_DEFAULTS = {
+  name: 'default',
+  enabled: false,
+  domain: '',
+  gateway_ip: '',
+  client_cidrs: [],
+  observe_only: false,
+  ads_block: true,
+  custom_direct: [],
+  custom_proxy: [],
+  cn_upstream_doh: 'https://dns.alidns.com/dns-query',
+  foreign_upstream: '8.8.8.8:53',
+  exit_kind: 'direct',
+  exit_chain_addr: '',
+  exit_node_link: '',
+  dot_addr: ':853',
+  takeover_addr: '127.0.0.1:15001',
+  cert_file: '',
+  key_file: '',
+  probe_url: 'https://www.gstatic.com/generate_204',
+  probe_interval_sec: 60,
+  probe_failures: 3,
+  assoc_window_sec: 120,
+  mem_limit_mb: 256,
+}
+
+const EXIT_OPTIONS = [
+  { value: 'direct', label: '本机直出' },
+  { value: 'chain', label: '中转链（SOCKS5 入口）' },
+  { value: 'singbox', label: '节点链接（sing-box 出站）' },
+]
+
+function Switch({ checked, onChange, disabled }) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} disabled={disabled}
+      className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors shrink-0 disabled:opacity-50 ${checked ? 'bg-[color:var(--brand-from)]' : 'bg-gray-500'}`}
+      onClick={() => onChange(!checked)}>
+      <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${checked ? 'translate-x-6' : 'translate-x-1'}`} />
+    </button>
+  )
+}
+
+function Field({ label, hint, children }) {
+  return (
+    <div>
+      <label className="block text-[12.5px] text-ink-soft mb-[7px] font-medium">{label}</label>
+      {hint && <p className="mt-[-2px] mb-[7px] text-[11.5px] text-ink-mut leading-snug">{hint}</p>}
+      {children}
+    </div>
+  )
+}
+
+const lines = (arr) => (arr || []).join('\n')
+const parseLines = (s) => (s || '').split('\n').map(x => x.trim()).filter(Boolean)
+
+// CellgwCard is the node-detail「蜂窝网关」card: config form + live status
+// for the per-node cellular gateway (cellgw). Phase 1 is self-use only —
+// one "default" profile per node.
+export default function CellgwCard({ nodeId }) {
+  const toast = useToast()
+  const confirm = useConfirm()
+  const [view, setView] = useState(null) // { enabled, config, status }
+  const [loadErr, setLoadErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [androidOpen, setAndroidOpen] = useState(false)
+  const [advOpen, setAdvOpen] = useState(false)
+
+  // Form state (flat; lists kept as newline text).
+  const [f, setF] = useState(null)
+  const set = (k, v) => setF(prev => ({ ...prev, [k]: v }))
+
+  const applyView = useCallback((v) => {
+    setView(v)
+    const cfg = v?.config || {}
+    const prof = (cfg.profiles && cfg.profiles[0]) || {}
+    setF({
+      ...PROFILE_DEFAULTS,
+      ...prof,
+      client_cidrs_text: lines(prof.client_cidrs),
+      custom_direct_text: lines(prof.custom_direct),
+      custom_proxy_text: lines(prof.custom_proxy),
+      // Keep the rest of the stored document (other profiles, sing-box
+      // path…) so a save round-trips it untouched.
+      _doc: cfg,
+    })
+  }, [])
+
+  const load = useCallback(() => {
+    api.get(`/nodes/${nodeId}/cellgw`)
+      .then(applyView)
+      .catch(e => setLoadErr(e?.message || '加载失败'))
+  }, [nodeId, applyView])
+  useEffect(() => { load() }, [load])
+
+  if (loadErr) {
+    return (
+      <section className={`${card} px-[26px] py-[22px]`}>
+        <h2 className="m-0 text-[15px] font-bold">蜂窝网关</h2>
+        <div className="mt-3 text-[13px] text-rose-700 dark:text-rose-300">加载失败：{loadErr}</div>
+      </section>
+    )
+  }
+  if (!f) {
+    return (
+      <section className={`${card} px-[26px] py-[22px]`}>
+        <h2 className="m-0 text-[15px] font-bold">蜂窝网关</h2>
+        <div className="mt-3 text-[13px] text-ink-mut">加载中…</div>
+      </section>
+    )
+  }
+
+  const enabled = !!view?.enabled
+  const st = view?.status || null          // db.CellgwStatusRow
+  const child = st?.status || {}           // cellgw.Status (+ nft merged by agent)
+  const counters = st?.counters || child.counters || {}
+  const cert = child.cert || {}
+  const probe = child.probe || {}
+  const nft = child.nft || {}
+  const observed = child.observed_segments || []
+
+  const buildConfig = (enabledFlag) => {
+    const prof = {
+      ...PROFILE_DEFAULTS,
+      ...Object.fromEntries(Object.entries(f).filter(([k]) => !k.endsWith('_text') && k !== '_doc')),
+      enabled: enabledFlag,
+      client_cidrs: parseLines(f.client_cidrs_text),
+      custom_direct: parseLines(f.custom_direct_text),
+      custom_proxy: parseLines(f.custom_proxy_text),
+    }
+    const doc = { ...(f._doc || {}) }
+    const profiles = [...(doc.profiles || [])]
+    if (profiles.length) profiles[0] = prof
+    else profiles.push(prof)
+    doc.profiles = profiles
+    return doc
+  }
+
+  const save = async (enabledFlag) => {
+    setBusy(true)
+    try {
+      await api.post(`/nodes/${nodeId}/cellgw`, { enabled: enabledFlag, config: buildConfig(enabledFlag) })
+      toast(enabledFlag ? '蜂窝网关已保存并启用' : '蜂窝网关配置已保存')
+      load()
+    } catch (e) {
+      toast(e.message || '保存失败', 'error')
+    } finally { setBusy(false) }
+  }
+
+  const disable = async () => {
+    if (!(await confirm({
+      title: '停用蜂窝网关',
+      message: '停用后节点上的网关子进程会停止、nftables 网关表会被删除，手机蜂窝分流立即失效（配置保留，可随时重新启用）。',
+      confirmText: '停用', danger: true,
+    }))) return
+    setBusy(true)
+    try {
+      await api.post(`/nodes/${nodeId}/cellgw`, { enabled: false, config: buildConfig(false) })
+      toast('蜂窝网关已停用')
+      load()
+    } catch (e) {
+      toast(e.message || '停用失败', 'error')
+    } finally { setBusy(false) }
+  }
+
+  const downloadProfile = async (variant) => {
+    try {
+      const d = await api.post(`/nodes/${nodeId}/cellgw/profile-token`, { variant })
+      if (d?.path) window.open(d.path, '_blank')
+      else toast('未拿到下载路径', 'error')
+    } catch (e) { toast(e.message || '生成下载链接失败', 'error') }
+  }
+
+  const addObserved = (seg) => {
+    const cur = parseLines(f.client_cidrs_text)
+    if (cur.includes(seg)) { toast(`${seg} 已在白名单里`); return }
+    set('client_cidrs_text', [...cur, seg].join('\n'))
+    toast(`已加入白名单（未保存）：${seg}`)
+  }
+  const addAllObserved = () => {
+    const cur = parseLines(f.client_cidrs_text)
+    const add = observed.filter(s => !cur.includes(s))
+    if (!add.length) { toast('没有新的来源段可加入'); return }
+    set('client_cidrs_text', [...cur, ...add].join('\n'))
+    toast(`已加入 ${add.length} 个来源段（未保存）`)
+  }
+
+  return (
+    <section className={`${card} px-[26px] py-[22px]`}>
+      <div className="flex items-center gap-2.5 flex-wrap mb-1.5">
+        <h2 className="m-0 text-[15px] font-bold">蜂窝网关</h2>
+        {enabled
+          ? (st?.running
+            ? <Badge color="green">运行中</Badge>
+            : <Badge color="amber">已启用 · 未运行</Badge>)
+          : <Badge color="gray">未启用</Badge>}
+        {probe.fell_back && <Badge color="red">出口已回退直出</Badge>}
+        <span className="flex-1" />
+        <button onClick={load} className="btn-secondary text-xs">刷新状态</button>
+        {enabled
+          ? <button onClick={disable} disabled={busy} className="btn-danger text-xs">停用网关</button>
+          : <button onClick={() => save(true)} disabled={busy} className="btn-primary text-xs px-4">{busy ? '保存中…' : '启用网关'}</button>}
+      </div>
+      <p className="m-0 mb-4 text-[12.5px] text-ink-mut">
+        自用功能：手机装描述文件后，蜂窝数据自动分流（国内直连、国外走所选出口、广告 DNS 拦截）。配置改完点「保存配置」才会下发到节点。
+      </p>
+
+      {/* ---- 状态区 ---- */}
+      {st && (
+        <div className="mb-4 grid grid-cols-2 md:grid-cols-4 gap-x-5 gap-y-2 text-[12.5px]">
+          <div><span className="text-ink-mut">子进程</span><br />{st.running ? '运行中' : '未运行'} · 重启 {st.restarts || 0} 次</div>
+          <div><span className="text-ink-mut">规则集版本</span><br /><span className="font-mono">{child.ruleset_version || '—'}</span></div>
+          <div><span className="text-ink-mut">nftables 表</span><br />{nft.applied ? '已应用' : (enabled ? '未应用' : '—')}</div>
+          <div><span className="text-ink-mut">状态更新</span><br />{fmtTime(st.updated_at)}</div>
+          <div><span className="text-ink-mut">证书</span><br />
+            {cert.present
+              ? <>到期 {fmtDate(cert.not_after)}（剩 {cert.days_left} 天）{cert.days_left <= 7 ? ' ⚠️' : ''}</>
+              : '未部署（手工放证书文件，ACME 自动签发未接入）'}
+          </div>
+          <div><span className="text-ink-mut">出口探活</span><br />
+            {probe.configured_kind
+              ? <>配置 {probe.configured_kind} · 实际 {probe.active_kind}{probe.fell_back ? ` · ${fmtTime(probe.fell_back_at)} 回退` : ''}</>
+              : '—'}
+          </div>
+          <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
+            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)}
+          </div>
+        </div>
+      )}
+      {nft.error && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
+          nftables 应用失败：{nft.error}
+        </div>
+      )}
+      {(nft.warnings || []).map((w, i) => (
+        <div key={i} className="mb-3 px-3 py-2 border-[1.5px] border-amber-500/45 rounded-xl text-[12.5px] text-amber-800 dark:text-amber-300 break-all">
+          规则提示（端口 {w.Port}）：{w.Reason}
+        </div>
+      ))}
+      {st?.last_error && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
+          子进程最近错误：{st.last_error}
+        </div>
+      )}
+
+      {/* ---- 已知边界（如实文案） ---- */}
+      <div className="mb-4 px-3 py-2 bg-transparent border-[1.5px] border-amber-500/45 rounded-xl text-amber-800 dark:text-amber-300 text-[12.5px] leading-relaxed">
+        已知边界：蜂窝版描述文件仅在蜂窝数据下生效，连接 Wi-Fi 时自动停用；数据面仅 IPv4；无 SNI 且无法靠查询记录关联的少数 App 可能不兼容；直接连接 IP 的 App 不经过网关；UDP 应用（游戏、语音）不走网关。网关域名必须有指向本节点的公共 DNS A 记录，否则描述文件装上也连不上。另有「蜂窝+WiFi」全网版描述文件：Wi-Fi 下同样走网关分流，但酒店、机场等需登录页的公共 Wi-Fi 装这份会弹不出登录页，少数封 853 端口的 Wi-Fi 会断解析，只建议在自己的 Wi-Fi 使用。
+      </div>
+
+      {/* ---- 配置表单 ---- */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
+        <Field label="网关域名" hint="如 gw.example.com；其公共 A 记录必须指向本节点">
+          <input className="input-field font-mono w-full" value={f.domain} onChange={e => set('domain', e.target.value)} placeholder="gw.example.com" />
+        </Field>
+        <Field label="网关公网 IP" hint="国外域名回答给手机的地址；留空用节点对外地址">
+          <input className="input-field font-mono w-full" value={f.gateway_ip} onChange={e => set('gateway_ip', e.target.value)} placeholder="留空自动" />
+        </Field>
+        <Field label="出口">
+          <Select value={f.exit_kind} onChange={v => set('exit_kind', v)} options={EXIT_OPTIONS} />
+        </Field>
+        {f.exit_kind === 'chain' && (
+          <Field label="中转链 SOCKS5 入口" hint="链首的 SOCKS5 地址，如 127.0.0.1:11080">
+            <input className="input-field font-mono w-full" value={f.exit_chain_addr} onChange={e => set('exit_chain_addr', e.target.value)} placeholder="host:port" />
+          </Field>
+        )}
+        {f.exit_kind === 'singbox' && (
+          <Field label="节点分享链接" hint="ss:// 等链接，节点上的 sing-box 出站使用；无 sing-box 二进制时回退直出并在状态里标明">
+            <input className="input-field font-mono w-full" value={f.exit_node_link} onChange={e => set('exit_node_link', e.target.value)} placeholder="ss://…" />
+          </Field>
+        )}
+        <Field label="国内上游 DoH（带 ECS）">
+          <input className="input-field font-mono w-full" value={f.cn_upstream_doh} onChange={e => set('cn_upstream_doh', e.target.value)} />
+        </Field>
+        <Field label="国外上游 DNS" hint="host:port，用于学国外域名真实地址与 geoip 兜底判定">
+          <input className="input-field font-mono w-full" value={f.foreign_upstream} onChange={e => set('foreign_upstream', e.target.value)} />
+        </Field>
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-[13px] text-ink-soft">广告拦截（DNS 层 NXDOMAIN）</div>
+          <Switch checked={!!f.ads_block} onChange={v => set('ads_block', v)} />
+        </div>
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-[13px] text-ink-soft">观察模式（不拦白名单外来源，只记录来源段）</div>
+          <Switch checked={!!f.observe_only} onChange={v => set('observe_only', v)} />
+        </div>
+        <Field label="自定义直连域名（一行一个，后缀匹配）">
+          <textarea className="input-field font-mono w-full" rows={3} value={f.custom_direct_text} onChange={e => set('custom_direct_text', e.target.value)} placeholder={'example.cn'} />
+        </Field>
+        <Field label="自定义代理域名（一行一个，后缀匹配）">
+          <textarea className="input-field font-mono w-full" rows={3} value={f.custom_proxy_text} onChange={e => set('custom_proxy_text', e.target.value)} placeholder={'example.com'} />
+        </Field>
+        <div className="md:col-span-2">
+          <Field label="来源白名单 CIDR（一行一个；启用且非观察模式时必填，空 = 谁都用不了）">
+            <textarea className="input-field font-mono w-full" rows={3} value={f.client_cidrs_text} onChange={e => set('client_cidrs_text', e.target.value)} placeholder={'203.0.113.0/24'} />
+          </Field>
+          {observed.length > 0 && (
+            <div className="mt-2 flex items-center gap-2 flex-wrap text-[12.5px]">
+              <span className="text-ink-mut">近期来源段：</span>
+              {observed.map(seg => (
+                <span key={seg} className="inline-flex items-center gap-1.5 font-mono border border-line rounded-full pl-2.5 pr-1 py-[2px]">
+                  {seg}
+                  <button type="button" onClick={() => addObserved(seg)} className="btn-secondary !h-6 px-2 text-[11px]">加入</button>
+                </span>
+              ))}
+              <button type="button" onClick={addAllObserved} className="btn-secondary !h-6 px-2 text-[11px]">全部加入</button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      <button type="button" onClick={() => setAdvOpen(!advOpen)} className="mt-4 text-[12.5px] link-accent cursor-pointer bg-transparent border-0 p-0">
+        {advOpen ? '收起高级设置' : '高级设置（证书 / 监听 / 探活）'}
+      </button>
+      {advOpen && (
+        <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
+          <Field label="证书文件路径（节点本地）" hint="ACME 自动签发未接入：证书由运维手工放到节点，子进程会自动热加载新文件">
+            <input className="input-field font-mono w-full" value={f.cert_file} onChange={e => set('cert_file', e.target.value)} placeholder="/etc/nft-agent/cellgw/cert.pem" />
+          </Field>
+          <Field label="私钥文件路径（节点本地）">
+            <input className="input-field font-mono w-full" value={f.key_file} onChange={e => set('key_file', e.target.value)} placeholder="/etc/nft-agent/cellgw/key.pem" />
+          </Field>
+          <Field label="DoT 监听地址">
+            <input className="input-field font-mono w-full" value={f.dot_addr} onChange={e => set('dot_addr', e.target.value)} />
+          </Field>
+          <Field label="接管监听地址（nftables REDIRECT 落点）">
+            <input className="input-field font-mono w-full" value={f.takeover_addr} onChange={e => set('takeover_addr', e.target.value)} />
+          </Field>
+          <Field label="探活 URL（经出口请求，连续失败回退直出）">
+            <input className="input-field font-mono w-full" value={f.probe_url} onChange={e => set('probe_url', e.target.value)} />
+          </Field>
+          <Field label="子进程内存上限 MB">
+            <input className="input-field font-mono w-full" type="number" min="32" value={f.mem_limit_mb} onChange={e => set('mem_limit_mb', Number(e.target.value) || 0)} />
+          </Field>
+        </div>
+      )}
+
+      <div className="mt-5 flex flex-wrap gap-2.5 items-center">
+        <button onClick={() => save(enabled)} disabled={busy} className="btn-primary px-5">{busy ? '保存中…' : '保存配置'}</button>
+        <button onClick={() => downloadProfile('cellular')} className="btn-secondary px-4">下载 iOS 描述文件（蜂窝）</button>
+        <button onClick={() => downloadProfile('all')} className="btn-secondary px-4">下载 iOS 描述文件（蜂窝+WiFi）</button>
+        <span className="text-[12px] text-ink-mut">下载链接 10 分钟内有效，且需保持登录。</span>
+      </div>
+      <p className="mt-2 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
+        ⚠「蜂窝+WiFi」全网版只建议在自己的 Wi-Fi 下使用：酒店、机场等需要登录页的公共 Wi-Fi 装这份会弹不出登录页；少数 Wi-Fi 封 853 端口时 DNS 会解析失败。出门在外请用蜂窝版。
+      </p>
+
+      <div className="mt-4">
+        <button type="button" onClick={() => setAndroidOpen(!androidOpen)} className="text-[12.5px] link-accent cursor-pointer bg-transparent border-0 p-0">
+          {androidOpen ? '收起 Android 接入说明' : 'Android 接入说明（私人 DNS）'}
+        </button>
+        {androidOpen && (
+          <div className="mt-2 text-[13px] text-ink-soft leading-relaxed border border-line rounded-xl px-4 py-3">
+            <p className="m-0 mb-2">Android 私人 DNS 本就是全局设置，蜂窝与 Wi-Fi 下都自动生效，无需另装任何文件——填一次域名即可。</p>
+            <ol className="m-0 pl-5 space-y-1.5">
+              <li>打开「设置 → 网络和互联网 → 私人 DNS」（部分品牌在「连接与共享」里）。</li>
+              <li>选择「指定的私人 DNS 服务提供商主机名」。</li>
+              <li>填入网关域名：<span className="font-mono font-semibold text-ink">{f.domain || '（先在上面填好并保存）'}</span></li>
+              <li>保存后用蜂窝数据验收：国内站应显示运营商出口，国外站走所选出口。</li>
+              <li>注意：Android 私人 DNS 对 Wi-Fi 同样生效；若当前 Wi-Fi 到不了网关 853 端口，系统会提示私人 DNS 不可用，切回「自动」即可，回到蜂窝下再改回来。</li>
+            </ol>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+}

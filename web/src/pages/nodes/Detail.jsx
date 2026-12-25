@@ -6,6 +6,7 @@ import { controlRemainLabel, isControlDown } from '../../lib/nodeLink'
 import { Layout, useToast, useBlur } from '../../components/Layout'
 import { Loading, Empty, Badge, ProtoBadge, ModeBadge, SensText, NodeTypeBadge, NodeStackBadge, useConfirm, Select, Modal, CopyText, Spinner, DateInput } from '../../components/ui'
 import { TableBox, TopbarTitle } from '../../components/page'
+import CellgwCard from '../../components/CellgwCard'
 import { copyToClipboard } from '../../lib/clipboard'
 import { parsePo0Proxy, po0ProxyError, po0ExitCommand, po0InstallCommand } from '../../lib/installCmd'
 
@@ -722,6 +723,9 @@ export default function NodeDetail() {
             <CompositeHopsCard nodeId={id} hops={nodeHops} singleNodes={data.single_nodes || []} onDone={load} />
           </div>
         )}
+
+        {/* ===== 蜂窝网关（自用，实体节点） ===== */}
+        {!isComposite && <CellgwCard nodeId={node.id} />}
 
         {/* ===== 运维信息（分组 / 备注 / 到期 / 成本，仅管理员） ===== */}
         <section className={`${card} px-[26px] py-[22px] mb-[18px]`}>

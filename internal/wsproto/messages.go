@@ -37,6 +37,8 @@ const (
 	TypePong               = "pong"
 	TypeError              = "error"
 	TypeConfigUpdate       = "config_update"
+	TypeCellgwConfig       = "cellgw_config"
+	TypeCellgwStatus       = "cellgw_status"
 )
 
 // Envelope wraps every frame. ID is required for req/resp pairs
@@ -287,4 +289,24 @@ type Error struct {
 type ConfigUpdate struct {
 	PoolSize          int `json:"pool_size"`
 	PanelLeaseSeconds int `json:"panel_lease_seconds,omitempty"`
+}
+
+// CellgwConfig is a panel → agent push of the node's cellular-gateway
+// configuration. Config is the cellgw.NodeConfig JSON verbatim (the
+// panel stores it per profile in settings; wsproto stays free of the
+// cellgw package so old agents can ignore the frame). An empty Config
+// with Enabled=false means "stop the gateway".
+type CellgwConfig struct {
+	Enabled bool            `json:"enabled"`
+	Config  json.RawMessage `json:"config,omitempty"`
+}
+
+// CellgwStatus is an agent → panel notification carrying the gateway
+// child's self-report (cellgw.Status JSON verbatim) plus the child's
+// supervisor counters the agent itself owns.
+type CellgwStatus struct {
+	Running   bool            `json:"running"`
+	Restarts  int             `json:"restarts"`
+	LastError string          `json:"last_error,omitempty"`
+	Status    json.RawMessage `json:"status,omitempty"`
 }

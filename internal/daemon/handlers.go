@@ -77,6 +77,12 @@ type Daemon struct {
 	panelSeen  atomic.Int64
 	panelLease time.Duration // 0 = use panelLease(); tests inject a short value
 
+	// cellgw manages the optional cellular-gateway child process. It is
+	// created lazily by cellgwManager() so zero-value Daemons in tests
+	// never spawn anything.
+	cellgwMu sync.Mutex
+	cellgw   *CellgwManager
+
 	// unresolvedHosts is the last reconcile's held-back targets, for status.
 	unresolvedHosts []string
 }

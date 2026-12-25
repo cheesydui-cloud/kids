@@ -137,6 +137,15 @@ type DialerConfig struct {
 	// frame at runtime. lease==0 means leave the current lease alone.
 	OnConfigUpdate func(poolSize int, lease time.Duration)
 
+	// OnCellgwConfig is called when the panel pushes a cellular-gateway
+	// configuration (cellgw_config frame). Nil = this agent ignores the
+	// feature entirely (old builds, tests).
+	OnCellgwConfig func(push wsproto.CellgwConfig)
+
+	// CellgwStatusFn returns the gateway child's status for the
+	// periodic telemetry tick, or nil when there is nothing to report.
+	CellgwStatusFn func() *wsproto.CellgwStatus
+
 	// DisconnectPath is where the last real drop is stored for the next
 	// hello. Empty skips persistence (tests).
 	DisconnectPath string
@@ -792,6 +801,15 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 				if d.cfg.OnConfigUpdate != nil {
 					d.cfg.OnConfigUpdate(cu.PoolSize, time.Duration(cu.PanelLeaseSeconds)*time.Second)
 				}
+			case wsproto.TypeCellgwConfig:
+				var push wsproto.CellgwConfig
+				if err := json.Unmarshal(env.Payload, &push); err != nil {
+					log.Printf("dialer: unmarshal %s: %v", env.Type, err)
+					continue
+				}
+				if d.cfg.OnCellgwConfig != nil {
+					d.cfg.OnCellgwConfig(push)
+				}
 			case wsproto.TypeRuleCmdAck:
 				var ack wsproto.RuleCmdAck
 				if err := json.Unmarshal(env.Payload, &ack); err != nil {
@@ -837,6 +855,16 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 			pingFails = 0
 			d.touchProgress()
 		case <-countersT.C:
+			// Cellular-gateway status rides the same telemetry tick.
+			if d.cfg.CellgwStatusFn != nil {
+				if st := d.cfg.CellgwStatusFn(); st != nil {
+					if sp, err := json.Marshal(st); err == nil {
+						if err := d.writeOne(ctx, ws, wsproto.Envelope{Type: wsproto.TypeCellgwStatus, Payload: sp}); err != nil {
+							log.Printf("dialer: write %s: %v", wsproto.TypeCellgwStatus, err)
+						}
+					}
+				}
+			}
 			if d.cfg.CountersFn == nil {
 				continue
 			}

@@ -1,0 +1,313 @@
+package server
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"nft/internal/cellgw"
+	"nft/internal/db"
+	"nft/internal/wsproto"
+)
+
+// --- Cellular gateway (cellgw) admin API --------------------------------
+//
+// Phase 1 surface (design v3 §7): per-node config (settings, grouped by
+// profile), enable/disable, status + counters display, and iOS profile
+// (.mobileconfig) generation behind a random, expiring download path.
+// The frontend card is a later phase; these endpoints are its backend.
+
+type cellgwNodeView struct {
+	NodeID  int64               `json:"node_id"`
+	Enabled bool                `json:"enabled"`
+	Config  json.RawMessage     `json:"config,omitempty"`
+	Status  *db.CellgwStatusRow `json:"status,omitempty"`
+}
+
+// pushCellgwConfig sends the node's stored gateway config to its agent
+// (no-op when the agent is offline — it is re-pushed on connect). A
+// node that was never configured gets no frame at all: cellgw is an
+// opt-in feature and old/uninterested agents must see zero new traffic.
+func (h *Hub) pushCellgwConfig(nodeID int64) {
+	enabled, raw, err := db.GetCellgwConfig(h.DB, nodeID)
+	if err != nil {
+		return
+	}
+	if !enabled && raw == "" {
+		return
+	}
+	push := wsproto.CellgwConfig{Enabled: enabled}
+	if raw != "" {
+		push.Config = json.RawMessage(raw)
+	}
+	payload, err := json.Marshal(push)
+	if err != nil {
+		return
+	}
+	env := wsproto.Envelope{Type: wsproto.TypeCellgwConfig, Payload: payload}
+	h.mu.RLock()
+	ac := h.conns[nodeID]
+	h.mu.RUnlock()
+	if ac != nil {
+		ac.enqueueWrite(env)
+	}
+}
+
+// handleCellgwStatus stores one agent status report.
+func (h *Hub) handleCellgwStatus(ac *agentConn, env wsproto.Envelope) {
+	var st wsproto.CellgwStatus
+	if err := json.Unmarshal(env.Payload, &st); err != nil {
+		return
+	}
+	if err := db.UpsertCellgwStatus(h.DB, ac.nodeID, st.Running, st.Restarts, st.LastError, st.Status); err != nil {
+		log.Printf("hub: node %d cellgw status store: %v", ac.nodeID, err)
+	}
+}
+
+func (s *Server) apiGetCellgwNode(w http.ResponseWriter, r *http.Request) {
+	id, err := urlParamInt64(r, "id")
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	if _, err := db.GetNode(s.DB, id); err != nil {
+		jsonErr(w, http.StatusNotFound, "节点不存在")
+		return
+	}
+	enabled, raw, err := db.GetCellgwConfig(s.DB, id)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	view := cellgwNodeView{NodeID: id, Enabled: enabled}
+	if raw != "" {
+		view.Config = json.RawMessage(raw)
+	}
+	if st, err := db.GetCellgwStatus(s.DB, id); err == nil {
+		view.Status = st
+	}
+	jsonOK(w, view)
+}
+
+type cellgwSaveRequest struct {
+	Enabled bool            `json:"enabled"`
+	Config  json.RawMessage `json:"config"`
+}
+
+func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
+	id, err := urlParamInt64(r, "id")
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	node, err := db.GetNode(s.DB, id)
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, "节点不存在")
+		return
+	}
+	var req cellgwSaveRequest
+	if err := decodeJSON(r, &req); err != nil {
+		jsonErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	// Validate the document the same way the child will, so a bad
+	// config is refused here instead of crash-looping on the node.
+	if len(req.Config) > 0 {
+		var cfg cellgw.NodeConfig
+		if err := json.Unmarshal(req.Config, &cfg); err != nil {
+			jsonErr(w, http.StatusBadRequest, "配置 JSON 无法解析: "+err.Error())
+			return
+		}
+		for _, p := range cfg.Profiles {
+			pp := p
+			if pp.GatewayIP == "" && node.RelayHost != "" {
+				pp.GatewayIP = node.RelayHost
+			}
+			if err := pp.Validate(); err != nil {
+				jsonErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+	}
+	if err := db.SetCellgwConfig(s.DB, id, req.Enabled, string(req.Config)); err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	s.Hub.pushCellgwConfig(id)
+	jsonOK(w, map[string]any{"ok": true})
+}
+
+type cellgwProfileTokenRequest struct {
+	Variant string `json:"variant"`
+}
+
+// apiCellgwProfileToken mints a random download path for the node's
+// iOS profile file (valid 10 minutes; the route itself also requires a
+// logged-in admin session). The variant comes from the JSON body
+// ({"variant":"all"}) or ?variant=, defaulting to "cellular"; each
+// variant gets its own token, so both can be generated and downloaded
+// independently.
+func (s *Server) apiCellgwProfileToken(w http.ResponseWriter, r *http.Request) {
+	id, err := urlParamInt64(r, "id")
+	if err != nil {
+		jsonErr(w, http.StatusBadRequest, "bad id")
+		return
+	}
+	variant := r.URL.Query().Get("variant")
+	if r.Body != nil && r.ContentLength != 0 {
+		var req cellgwProfileTokenRequest
+		if err := decodeJSON(r, &req); err != nil {
+			jsonErr(w, http.StatusBadRequest, "请求格式错误")
+			return
+		}
+		if req.Variant != "" {
+			variant = req.Variant
+		}
+	}
+	if variant == "" {
+		variant = db.CellgwVariantCellular
+	}
+	if variant != db.CellgwVariantCellular && variant != db.CellgwVariantAll {
+		jsonErr(w, http.StatusBadRequest, "variant 只能是 cellular 或 all")
+		return
+	}
+	token, err := db.CreateCellgwDownload(s.DB, id, "default", variant, 10*time.Minute)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	jsonOK(w, map[string]any{"path": "/api/cellgw/profile/" + token, "variant": variant})
+}
+
+// apiCellgwProfileDownload serves the .mobileconfig for a valid token.
+func (s *Server) apiCellgwProfileDownload(w http.ResponseWriter, r *http.Request) {
+	token := chi.URLParam(r, "token")
+	nodeID, profile, variant, ok, err := db.LookupCellgwDownload(s.DB, token)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !ok {
+		jsonErr(w, http.StatusNotFound, "下载链接不存在或已过期")
+		return
+	}
+	node, err := db.GetNode(s.DB, nodeID)
+	if err != nil {
+		jsonErr(w, http.StatusNotFound, "节点不存在")
+		return
+	}
+	_, raw, err := db.GetCellgwConfig(s.DB, nodeID)
+	if err != nil || raw == "" {
+		jsonErr(w, http.StatusNotFound, "该节点尚未配置蜂窝网关")
+		return
+	}
+	var cfg cellgw.NodeConfig
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		jsonErr(w, http.StatusInternalServerError, "配置无法解析")
+		return
+	}
+	prof, found := cfg.Profile(profile)
+	if !found {
+		jsonErr(w, http.StatusNotFound, "档案不存在")
+		return
+	}
+	gatewayIP := prof.GatewayIP
+	if gatewayIP == "" {
+		gatewayIP = node.RelayHost
+	}
+	if prof.Domain == "" || net.ParseIP(gatewayIP) == nil {
+		jsonErr(w, http.StatusBadRequest, "网关域名或入口机公网 IP 未配置")
+		return
+	}
+	body := buildMobileconfig(prof.Domain, gatewayIP, variant)
+	filename := "cellgw.mobileconfig"
+	if variant == db.CellgwVariantAll {
+		filename = "cellgw-all.mobileconfig"
+	}
+	w.Header().Set("Content-Type", "application/x-apple-aspen-config")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	_, _ = w.Write([]byte(body))
+}
+
+// buildMobileconfig renders an iOS configuration profile carrying a
+// single managed-DNS payload (DNS-over-TLS). Two variants share the
+// same DNS payload and differ only in scoping:
+//   - "cellular": OnDemandRules apply the DNS settings on cellular and
+//     disconnect them on Wi-Fi, so Wi-Fi connections hand DNS back to
+//     the local network (design §1/§2).
+//   - "all": no OnDemandRules at all — the DNS settings apply on every
+//     interface, cellular and Wi-Fi alike. The payload identifiers get
+//     an ".all" suffix so both variants can be installed side by side
+//     without replacing each other.
+//
+// No root certificate is included — current profiles never install one.
+// Any variant other than "all" renders as "cellular".
+func buildMobileconfig(domain, gatewayIP, variant string) string {
+	all := variant == db.CellgwVariantAll
+	dnsUUID := newUUID()
+	topUUID := newUUID()
+	dnsIdent := "com.kids.cellgw.dns"
+	topIdent := "com.kids.cellgw"
+	dnsName := "蜂窝网关 DNS"
+	topName := "kids 蜂窝网关"
+	description := "蜂窝数据下将 DNS 交给 kids 蜂窝网关分流；连接 Wi-Fi 时自动停用。"
+	if all {
+		dnsIdent += ".all"
+		topIdent += ".all"
+		dnsName = "蜂窝网关 DNS（蜂窝+WiFi）"
+		topName = "kids 蜂窝网关（蜂窝+WiFi）"
+		description = "蜂窝与 Wi-Fi 下都将 DNS 交给 kids 蜂窝网关分流。注意：需登录页的公共 Wi-Fi 装这份会弹不出登录页，只建议在自己的 Wi-Fi 使用。"
+	}
+	var b strings.Builder
+	b.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n")
+	b.WriteString(`<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">` + "\n")
+	b.WriteString(`<plist version="1.0">` + "\n<dict>\n")
+	b.WriteString("\t<key>PayloadContent</key>\n\t<array>\n\t\t<dict>\n")
+	b.WriteString("\t\t\t<key>PayloadType</key>\n\t\t\t<string>com.apple.dnsSettings.managed</string>\n")
+	fmt.Fprintf(&b, "\t\t\t<key>PayloadIdentifier</key>\n\t\t\t<string>%s</string>\n", dnsIdent)
+	fmt.Fprintf(&b, "\t\t\t<key>PayloadUUID</key>\n\t\t\t<string>%s</string>\n", dnsUUID)
+	b.WriteString("\t\t\t<key>PayloadVersion</key>\n\t\t\t<integer>1</integer>\n")
+	fmt.Fprintf(&b, "\t\t\t<key>PayloadDisplayName</key>\n\t\t\t<string>%s</string>\n", dnsName)
+	b.WriteString("\t\t\t<key>DNSSettings</key>\n\t\t\t<dict>\n")
+	b.WriteString("\t\t\t\t<key>DNSProtocol</key>\n\t\t\t\t<string>TLS</string>\n")
+	fmt.Fprintf(&b, "\t\t\t\t<key>ServerName</key>\n\t\t\t\t<string>%s</string>\n", xmlEscape(domain))
+	b.WriteString("\t\t\t\t<key>ServerAddresses</key>\n\t\t\t\t<array>\n")
+	fmt.Fprintf(&b, "\t\t\t\t\t<string>%s</string>\n", xmlEscape(gatewayIP))
+	b.WriteString("\t\t\t\t</array>\n")
+	if !all {
+		// Cellular only: apply on cellular, never on Wi-Fi.
+		b.WriteString("\t\t\t\t<key>OnDemandRules</key>\n\t\t\t\t<array>\n")
+		b.WriteString("\t\t\t\t\t<dict>\n\t\t\t\t\t\t<key>Action</key>\n\t\t\t\t\t\t<string>Connect</string>\n\t\t\t\t\t\t<key>InterfaceTypeMatch</key>\n\t\t\t\t\t\t<string>Cellular</string>\n\t\t\t\t\t</dict>\n")
+		b.WriteString("\t\t\t\t\t<dict>\n\t\t\t\t\t\t<key>Action</key>\n\t\t\t\t\t\t<string>Disconnect</string>\n\t\t\t\t\t\t<key>InterfaceTypeMatch</key>\n\t\t\t\t\t\t<string>WiFi</string>\n\t\t\t\t\t</dict>\n")
+		b.WriteString("\t\t\t\t</array>\n")
+	}
+	b.WriteString("\t\t\t</dict>\n\t\t</dict>\n\t</array>\n")
+	fmt.Fprintf(&b, "\t<key>PayloadDisplayName</key>\n\t<string>%s</string>\n", topName)
+	fmt.Fprintf(&b, "\t<key>PayloadIdentifier</key>\n\t<string>%s</string>\n", topIdent)
+	fmt.Fprintf(&b, "\t<key>PayloadUUID</key>\n\t<string>%s</string>\n", topUUID)
+	b.WriteString("\t<key>PayloadType</key>\n\t<string>Configuration</string>\n")
+	b.WriteString("\t<key>PayloadVersion</key>\n\t<integer>1</integer>\n")
+	fmt.Fprintf(&b, "\t<key>PayloadDescription</key>\n\t<string>%s</string>\n", description)
+	b.WriteString("</dict>\n</plist>\n")
+	return b.String()
+}
+
+func newUUID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func xmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", `"`, "&quot;", "'", "&apos;")
+	return r.Replace(s)
+}

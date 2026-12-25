@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 
+	"nft/internal/cellgw"
 	"nft/internal/daemon"
 	"nft/internal/daemonclient"
 	"nft/internal/nft"
@@ -49,7 +50,26 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "status" {
 		os.Exit(runStatus())
 	}
+	if len(os.Args) > 1 && os.Args[1] == "cellgw" {
+		os.Exit(runCellgw(os.Args[2:]))
+	}
 	os.Exit(runTUI())
+}
+
+// runCellgw is the cellular-gateway child mode: the daemon supervises
+// this process (same binary, so agent upgrades carry the gateway) and
+// it must never grow panel/TUI dependencies.
+func runCellgw(args []string) int {
+	fs := flag.NewFlagSet("cellgw", flag.ContinueOnError)
+	configPath := fs.String("config", "", "cellgw config JSON path")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *configPath == "" {
+		fmt.Fprintln(os.Stderr, "nft-agent cellgw: --config is required")
+		return 2
+	}
+	return cellgw.RunChild(*configPath)
 }
 
 func runDaemon(args []string) int {
