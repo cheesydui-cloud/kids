@@ -48,6 +48,10 @@ type cellgwNodeView struct {
 	Status       *db.CellgwStatusRow `json:"status,omitempty"`
 	AgentVersion string              `json:"agent_version,omitempty"`
 	AgentOK      bool                `json:"agent_ok"`
+	// ACMECert is the panel-side view of the issued pair (parsed from
+	// the stored PEM), so the card can reconcile it against the
+	// agent's cert_delivery receipt fingerprint.
+	ACMECert *cellgw.CertStatus `json:"acme_cert,omitempty"`
 }
 
 // pushCellgwConfig sends the node's stored gateway config to its agent
@@ -65,6 +69,24 @@ func (h *Hub) pushCellgwConfig(nodeID int64) {
 	push := wsproto.CellgwConfig{Enabled: enabled}
 	if raw != "" {
 		push.Config = json.RawMessage(raw)
+		// ACME-sourced profiles get their issued pair attached to the
+		// frame (v0.25.5). The pair lives in dedicated settings keys,
+		// never in the config document above — that document is echoed
+		// to the browser by the GET endpoint, the key must not be.
+		var cfg cellgw.NodeConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err == nil {
+			for _, p := range cfg.Profiles {
+				if p.CertSourceOrDefault() != cellgw.CertSourceACME {
+					continue
+				}
+				certPEM, _ := db.GetSetting(h.DB, cellgwACMECertSetting(nodeID))
+				keyPEM, _ := db.GetSetting(h.DB, cellgwACMEKeySetting(nodeID))
+				if certPEM != "" && keyPEM != "" {
+					push.CertPEM, push.KeyPEM = certPEM, keyPEM
+				}
+				break
+			}
+		}
 	}
 	payload, err := json.Marshal(push)
 	if err != nil {
@@ -128,6 +150,12 @@ func (s *Server) apiGetCellgwNode(w http.ResponseWriter, r *http.Request) {
 	if raw != "" {
 		view.Config = json.RawMessage(raw)
 	}
+	if certPEM, _ := db.GetSetting(s.DB, cellgwACMECertSetting(id)); certPEM != "" {
+		if st, err := cellgw.CertStatusFromPEM([]byte(certPEM)); err == nil {
+			st.ACMEState = cellgw.ACMEStateReady
+			view.ACMECert = &st
+		}
+	}
 	if st, err := db.GetCellgwStatus(s.DB, id); err == nil {
 		view.Status = st
 	}
@@ -155,14 +183,22 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	// Agent version gate (audit L5): enabling on an agent older than
-	// the first cellgw release would be a silent no-op on the node —
-	// the frame is ignored and no status ever comes back. Refuse here,
-	// loudly, before anything is stored or pushed. (Saving a disabled
-	// config stays allowed: turning things OFF must always work.)
+	// Enable gate (audit L5 + v0.25.5): enabling on an agent older
+	// than the first cellgw release would be a silent no-op on the
+	// node — the frame is ignored and no status ever comes back. All
+	// enable-time failures are COLLECTED and reported item by item
+	// (the operator fixes them one by one on the card's「启用前检查」
+	// list) instead of one opaque rejection per attempt. Saving a
+	// disabled config skips the gate entirely: turning things OFF
+	// must always work, and since v0.25.5 saving must also work
+	// before a certificate exists — the cert requirement lives here,
+	// in the enable gate, not in save validation.
+	var enableFailures []string
 	if req.Enabled && !agentSupportsCellgw(node.AgentVersion) {
-		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("节点 Agent 版本过低或未上报版本（当前 %q），无法启用蜂窝网关：请先把 Agent 升级到 %s 或更高版本", node.AgentVersion, cellgwMinAgentVersion))
-		return
+		enableFailures = append(enableFailures, fmt.Sprintf("节点 Agent 版本过低或未上报版本（当前 %q），无法启用蜂窝网关：请先把 Agent 升级到 %s 或更高版本", node.AgentVersion, cellgwMinAgentVersion))
+	}
+	if req.Enabled && len(req.Config) == 0 {
+		enableFailures = append(enableFailures, "配置是空的：请先填好网关配置再启用")
 	}
 	// Validate the document the same way the child will, so a bad
 	// config is refused here instead of crash-looping on the node.
@@ -181,26 +217,9 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 		// BEFORE validation/storage: what gets stored (and pushed) is
 		// the resolved document, so the stored config is exactly what
 		// the agent will run.
-		for i := range cfg.Profiles {
-			// Compatibility with the v0.25.2/v0.25.3 card, whose
-			// buildConfig rewrote the「落地仓库」mode to
-			// exit_kind="singbox" while keeping the repo entry id
-			// and an empty link (v0.25.4 root cause): that shape is
-			// unambiguously a repo selection — a hand-pasted link
-			// exit never carries an entry id — so route it through
-			// the same resolution instead of letting validation
-			// reject it as an unfilled pasted link.
-			if cfg.Profiles[i].ExitKind == cellgw.ExitSingBox &&
-				cfg.Profiles[i].ExitRepoEntryID > 0 &&
-				cfg.Profiles[i].ExitNodeLink == "" {
-				cfg.Profiles[i].ExitKind = cellgw.ExitRepo
-			}
-			if cfg.Profiles[i].ExitKind == cellgw.ExitRepo {
-				if err := s.resolveCellgwRepoExit(&cfg.Profiles[i]); err != nil {
-					jsonErr(w, http.StatusBadRequest, err.Error())
-					return
-				}
-			}
+		if err := s.resolveCellgwRepoExits(&cfg); err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
 		}
 		// Hand-pasted sing-box links are parse-checked NOW, with an
 		// operator-readable Chinese reason, instead of failing later
@@ -221,6 +240,9 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 		}
 		for _, p := range cfg.Profiles {
 			pp := p
+			// The profile's own enabled flag follows the node's:
+			// enable-only rules (whitelist required) key off it.
+			pp.Enabled = req.Enabled
 			// "Auto" GatewayIP: validate against the IPv4 the node
 			// will actually use, resolved through the shared helper.
 			// NEVER copy node.RelayHost in raw — it is legitimately
@@ -234,17 +256,52 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 					pp.GatewayIP = ip
 				}
 			}
-			if err := pp.Validate(); err != nil {
-				jsonErr(w, http.StatusBadRequest, err.Error())
-				return
+			// Save validation (v0.25.5 split): everything except the
+			// certificate requirement. A config with no certificate
+			// yet MUST save — the cert may not exist yet because ACME
+			// issuance is triggered by this very save.
+			if err := pp.ValidateForSave(); err != nil {
+				if !req.Enabled {
+					jsonErr(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				enableFailures = append(enableFailures, err.Error())
+				continue
+			}
+			if req.Enabled {
+				// Certificate readiness is an ENABLE-time check.
+				switch pp.CertSourceOrDefault() {
+				case cellgw.CertSourceACME:
+					if f := s.acmeEnableFailure(id, pp); f != "" {
+						enableFailures = append(enableFailures, f)
+					}
+				default:
+					if pp.CertFile == "" || pp.KeyFile == "" {
+						enableFailures = append(enableFailures, "证书或私钥文件路径没有填：DoT 监听必须有证书，请在「高级设置」里填节点本地的证书与私钥文件路径，或把证书来源切到「自动签发」")
+					} else if f := s.agentCertFileFailure(id, pp); f != "" {
+						enableFailures = append(enableFailures, f)
+					}
+				}
 			}
 		}
+	}
+	if len(enableFailures) > 0 {
+		parts := make([]string, len(enableFailures))
+		for i, f := range enableFailures {
+			parts[i] = fmt.Sprintf("（%d）%s", i+1, f)
+		}
+		jsonErr(w, http.StatusBadRequest, "启用前检查未通过，请逐项处理："+strings.Join(parts, "；"))
+		return
 	}
 	if err := db.SetCellgwConfig(s.DB, id, req.Enabled, string(req.Config)); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.Hub.pushCellgwConfig(id)
+	// A save is the ACME trigger point: domain filled + source=acme
+	// starts (or renews) issuance in the background; the card polls
+	// the profile's acme_state.
+	s.kickCellgwACME(id, false)
 	jsonOK(w, map[string]any{"ok": true})
 }
 

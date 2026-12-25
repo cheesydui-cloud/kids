@@ -601,6 +601,32 @@ func (d *Daemon) newPanelDialer() *Dialer {
 		OnCellgwRestore: func() {
 			d.cellgwManager().RestoreExit()
 		},
+		OnCellgwPrecheck: func(rawCfg json.RawMessage) {
+			// Same GatewayIP fill as the config path: the checked
+			// document may leave it blank, and "IP unknown" would
+			// otherwise be reported as a conflict the operator cannot
+			// act on.
+			if len(rawCfg) > 0 && d.declaredRelayHost != "" {
+				var cfg cellgw.NodeConfig
+				if err := json.Unmarshal(rawCfg, &cfg); err == nil {
+					changed := false
+					for i := range cfg.Profiles {
+						if cfg.Profiles[i].GatewayIP == "" {
+							if ip := cellgw.ParseGatewayIP(d.declaredRelayHost); ip != "" {
+								cfg.Profiles[i].GatewayIP = ip
+								changed = true
+							}
+						}
+					}
+					if changed {
+						if b, err := json.Marshal(cfg); err == nil {
+							rawCfg = b
+						}
+					}
+				}
+			}
+			d.cellgwManager().Precheck(rawCfg)
+		},
 		CellgwStatusFn: func() *wsproto.CellgwStatus {
 			return d.cellgwManager().Status()
 		},

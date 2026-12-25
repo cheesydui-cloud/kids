@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -26,9 +27,10 @@ type CertStatus struct {
 	NotAfter    int64  `json:"not_after,omitempty"` // unix seconds
 	DaysLeft    int    `json:"days_left"`
 	Fingerprint string `json:"fingerprint,omitempty"` // sha256 hex of DER
-	// ACMEState describes the (future) ACME automation: "manual" in
-	// phase 1 — certificates are provisioned by the operator; the
-	// DNS-01 implementation is a stub (see ACMECertifier).
+	// ACMEState describes where this loaded pair came from, as far as
+	// the node knows: "manual" for operator-placed files. Panel-issued
+	// (ACME) pairs are tracked panel-side on the profile (ACMEState
+	// there) and reconciled against this status' fingerprint.
 	ACMEState string `json:"acme_state"`
 	LastError string `json:"last_error,omitempty"`
 }
@@ -127,6 +129,56 @@ func certStatusOf(pair *tls.Certificate) CertStatus {
 	return st
 }
 
+// CertStatusFromPEM parses the first CERTIFICATE block of a PEM chain
+// and reports the same status shape CertStore produces for a loaded
+// pair. Used by the panel (for the cert it issued and stored) and by
+// the agent (for the pair the panel delivered), so both sides compute
+// fingerprint / expiry from the same code and can be reconciled.
+func CertStatusFromPEM(certPEM []byte) (CertStatus, error) {
+	rest := certPEM
+	for {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			return CertStatus{}, errors.New("PEM 里没有证书块")
+		}
+		if blk.Type != "CERTIFICATE" {
+			continue
+		}
+		leaf, err := x509.ParseCertificate(blk.Bytes)
+		if err != nil {
+			return CertStatus{}, fmt.Errorf("证书解析失败: %w", err)
+		}
+		st := CertStatus{Present: true}
+		st.Subject = leaf.Subject.String()
+		st.NotAfter = leaf.NotAfter.Unix()
+		st.DaysLeft = int(time.Until(leaf.NotAfter).Hours() / 24)
+		st.Fingerprint = sha256Hex(leaf.Raw)
+		for i, n := range leaf.DNSNames {
+			if i > 0 {
+				st.DNSNames += ","
+			}
+			st.DNSNames += n
+		}
+		return st, nil
+	}
+}
+
+// CertCoversDomain reports whether the certificate named by the PEM
+// chain is valid for domain (exact SAN match, case-insensitive).
+func CertCoversDomain(certPEM []byte, domain string) bool {
+	st, err := CertStatusFromPEM(certPEM)
+	if err != nil || st.DNSNames == "" {
+		return false
+	}
+	for _, n := range strings.Split(st.DNSNames, ",") {
+		if strings.EqualFold(strings.TrimSpace(n), strings.TrimSpace(domain)) {
+			return true
+		}
+	}
+	return false
+}
+
 // CertPEMHasPair is a small helper for the agent's preflight: does the
 // file at path parse as a PEM block at all?
 func CertPEMHasPair(path string) bool {
@@ -140,10 +192,13 @@ func CertPEMHasPair(path string) bool {
 
 // --- ACME (design §5) ---------------------------------------------------
 //
-// Phase 1 ships the interface and status fields only: certificates are
-// placed on the node by the operator (or by the panel's existing
-// Cloudflare tooling) and hot-loaded by CertStore. The DNS-01
-// automation is a deliberate stub — it must never pretend to have run.
+// Since v0.25.5 the ACME DNS-01 automation lives on the PANEL
+// (internal/server/cellgw_acme.go): the panel holds the Cloudflare
+// credentials, issues via Let's Encrypt, stores the pair, and
+// delivers it to the agent over the config channel; the agent only
+// loads files (CertStore above) and never talks ACME itself. The
+// ACMECertifier interface stays as the child-side seam for a possible
+// future on-node issuer.
 
 // ACMECertifier obtains/renews the gateway certificate via ACME DNS-01.
 type ACMECertifier interface {
@@ -152,13 +207,13 @@ type ACMECertifier interface {
 	Obtain(domain, certFile, keyFile string) (CertStatus, error)
 }
 
-// StubACME is the phase-1 placeholder. Obtain always reports the
-// not-implemented state so the panel can show "manual certificate"
-// instead of a fake success.
+// StubACME is a placeholder for an on-node issuer. Obtain always
+// reports the not-implemented state — it must never pretend to have
+// run. (Panel-side issuance is the shipped path; see above.)
 type StubACME struct{}
 
 // ErrACNotImplemented is returned by StubACME.Obtain.
-var ErrACNotImplemented = errors.New("cellgw: ACME DNS-01 automation is not implemented yet (phase 1 uses operator-provisioned certificates)")
+var ErrACNotImplemented = errors.New("cellgw: on-node ACME is not implemented (issuance happens on the panel)")
 
 func (StubACME) Obtain(domain, certFile, keyFile string) (CertStatus, error) {
 	return CertStatus{ACMEState: "manual"}, ErrACNotImplemented

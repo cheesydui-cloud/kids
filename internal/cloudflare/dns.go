@@ -271,12 +271,17 @@ func dnsNamesEqual(a, b string) bool {
 }
 
 func (c *Client) findARecord(ctx context.Context, zoneID, name string) (*DNSRecord, error) {
-	// Prefer filtered list; fall back to scanning A records if filter returns empty
-	// (CF name matching can be picky about FQDN vs relative forms).
+	return c.findRecord(ctx, zoneID, "A", name)
+}
+
+func (c *Client) findRecord(ctx context.Context, zoneID, typ, name string) (*DNSRecord, error) {
+	// Prefer filtered list; fall back to scanning records of the type
+	// if the filter returns empty (CF name matching can be picky about
+	// FQDN vs relative forms).
 	name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
 	tryPaths := []string{
-		fmt.Sprintf("/zones/%s/dns_records?type=A&name=%s&per_page=100", zoneID, urlQueryEscape(name)),
-		fmt.Sprintf("/zones/%s/dns_records?type=A&per_page=100", zoneID),
+		fmt.Sprintf("/zones/%s/dns_records?type=%s&name=%s&per_page=100", zoneID, typ, urlQueryEscape(name)),
+		fmt.Sprintf("/zones/%s/dns_records?type=%s&per_page=100", zoneID, typ),
 	}
 	var lastErr error
 	for _, path := range tryPaths {
@@ -345,6 +350,93 @@ func truncate(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// ListRecordsByName returns records of one type at an exact name
+// (used for ACME TXT verification: the issuer polls until the
+// challenge record is visible through the API).
+func (c *Client) ListRecordsByName(ctx context.Context, zoneID, typ, name string) ([]DNSRecord, error) {
+	zoneID = strings.TrimSpace(zoneID)
+	if zoneID == "" {
+		return nil, fmt.Errorf("Zone ID 不能为空")
+	}
+	name = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	var recs []DNSRecord
+	path := fmt.Sprintf("/zones/%s/dns_records?type=%s&name=%s&per_page=100", zoneID, typ, urlQueryEscape(name))
+	if err := c.do(ctx, http.MethodGet, path, nil, &recs); err != nil {
+		return nil, err
+	}
+	out := recs[:0]
+	for _, r := range recs {
+		if dnsNamesEqual(r.Name, name) {
+			out = append(out, r)
+		}
+	}
+	if out == nil {
+		out = []DNSRecord{}
+	}
+	return out, nil
+}
+
+// UpsertTXTRecord ensures a TXT record name → value exists (create or
+// update the first record at that name). ACME DNS-01 writes the
+// challenge token here. TTL is forced to 60s: short enough that a
+// stale challenge value never lingers across attempts.
+func (c *Client) UpsertTXTRecord(ctx context.Context, zoneID, name, value string) (DNSRecord, error) {
+	zoneID = strings.TrimSpace(zoneID)
+	name = strings.TrimSpace(strings.ToLower(name))
+	value = strings.TrimSpace(value)
+	if zoneID == "" {
+		return DNSRecord{}, fmt.Errorf("Zone ID 不能为空")
+	}
+	if name == "" {
+		return DNSRecord{}, fmt.Errorf("DNS 记录名不能为空")
+	}
+	if value == "" {
+		return DNSRecord{}, fmt.Errorf("TXT 记录内容不能为空")
+	}
+	existing, err := c.findRecord(ctx, zoneID, "TXT", name)
+	if err != nil {
+		return DNSRecord{}, err
+	}
+	payload := map[string]any{
+		"type":    "TXT",
+		"name":    name,
+		"content": value,
+		"ttl":     60,
+	}
+	if existing != nil {
+		if existing.Content == value {
+			return *existing, nil
+		}
+		var out DNSRecord
+		path := fmt.Sprintf("/zones/%s/dns_records/%s", zoneID, existing.ID)
+		if err := c.do(ctx, http.MethodPut, path, payload, &out); err != nil {
+			return DNSRecord{}, err
+		}
+		return out, nil
+	}
+	var out DNSRecord
+	path := fmt.Sprintf("/zones/%s/dns_records", zoneID)
+	if err := c.do(ctx, http.MethodPost, path, payload, &out); err != nil {
+		return DNSRecord{}, err
+	}
+	return out, nil
+}
+
+// DeleteTXTRecords removes every TXT record at name (challenge
+// cleanup after issuance, success or failure).
+func (c *Client) DeleteTXTRecords(ctx context.Context, zoneID, name string) error {
+	recs, err := c.ListRecordsByName(ctx, zoneID, "TXT", name)
+	if err != nil {
+		return err
+	}
+	for _, r := range recs {
+		if err := c.DeleteDNSRecord(ctx, zoneID, r.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ListARecords returns A records in the zone (first page, up to 100).

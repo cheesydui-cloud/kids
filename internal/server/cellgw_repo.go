@@ -45,6 +45,30 @@ func (s *Server) resolveCellgwRepoExit(p *cellgw.ProfileConfig) error {
 	return nil
 }
 
+// resolveCellgwRepoExits applies the save path's repo handling to a
+// whole document: the legacy singbox+entry-id shape (v0.25.2 card,
+// see the v0.25.4 fix) is rewritten to repo, and every repo profile
+// is resolved to its sing-box snapshot. Used by BOTH the save handler
+// and the precheck handler — the precheck must probe the document the
+// agent would actually run, not the card's unresolved form shape
+// (whose empty link made the agent report「出口链接还没填」even right
+// after a successful save; found by the v0.25.5 full-path drill).
+func (s *Server) resolveCellgwRepoExits(cfg *cellgw.NodeConfig) error {
+	for i := range cfg.Profiles {
+		if cfg.Profiles[i].ExitKind == cellgw.ExitSingBox &&
+			cfg.Profiles[i].ExitRepoEntryID > 0 &&
+			cfg.Profiles[i].ExitNodeLink == "" {
+			cfg.Profiles[i].ExitKind = cellgw.ExitRepo
+		}
+		if cfg.Profiles[i].ExitKind == cellgw.ExitRepo {
+			if err := s.resolveCellgwRepoExit(&cfg.Profiles[i]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // cellgwRepoEntryLink renders the entry's effective share link the
 // same way the repo list API does (CF record host wins over raw host).
 func cellgwRepoEntryLink(e db.NodeRepoEntry) string {

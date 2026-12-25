@@ -48,6 +48,12 @@ const PROFILE_DEFAULTS = {
   takeover_addr: '127.0.0.1:15001',
   cert_file: '',
   key_file: '',
+  cert_source: 'manual',
+  acme_state: '',
+  acme_error: '',
+  acme_issued_at: 0,
+  acme_cert_not_after: 0,
+  acme_fingerprint: '',
   probe_url: 'https://www.gstatic.com/generate_204',
   probe_interval_sec: 60,
   probe_failures: 3,
@@ -109,6 +115,13 @@ export default function CellgwCard({ nodeId }) {
   const [busy, setBusy] = useState(false)
   const [androidOpen, setAndroidOpen] = useState(false)
   const [advOpen, setAdvOpen] = useState(false)
+  // 启用前检查 / 首次启用引导 / 启用被拦清单（v0.25.5）
+  const [precheck, setPrecheck] = useState(null) // { items, agent_online, checked_at, agent_checked }
+  const [precheckBusy, setPrecheckBusy] = useState(false)
+  const [guideOpen, setGuideOpen] = useState(false)
+  const [blockers, setBlockers] = useState(null) // { items, allowProceed, config }
+  const [enableErr, setEnableErr] = useState('')
+  const [acmeBusy, setAcmeBusy] = useState(false)
 
   // Form state (flat; lists kept as newline text).
   const [f, setF] = useState(null)
@@ -143,6 +156,15 @@ export default function CellgwCard({ nodeId }) {
       .catch(e => setLoadErr(e?.message || '加载失败'))
   }, [nodeId, applyView])
   useEffect(() => { load() }, [load])
+
+  // While ACME issuance is running, poll so the certificate state
+  // flips to 已就绪/失败 without a manual refresh.
+  const acmeStateNow = f?.acme_state
+  useEffect(() => {
+    if (acmeStateNow !== 'issuing') return
+    const iv = setInterval(load, 3000)
+    return () => clearInterval(iv)
+  }, [acmeStateNow, load])
 
   // ---- 落地仓库出口（快照口径：保存时服务端解析条目为链接） ----
   const [repoExits, setRepoExits] = useState(null)
@@ -221,12 +243,15 @@ export default function CellgwCard({ nodeId }) {
   const child = st?.status || {}           // cellgw.Status (+ nft merged by agent)
   const counters = st?.counters || child.counters || {}
   const cert = child.cert || {}
+  const acmeCert = view?.acme_cert || null // panel-side issued pair (parsed server-side)
+  const certDelivery = child.cert_delivery || null // agent receipt for the delivered pair
+  const agentPrecheck = child.precheck || null
   const probe = child.probe || {}
   const nft = child.nft || {}
   const sbDist = child.singbox_dist || null
   const observed = child.observed_segments || []
 
-  const buildConfig = (enabledFlag) => {
+  const buildConfig = (enabledFlag, overrides) => {
     const prof = {
       ...PROFILE_DEFAULTS,
       ...Object.fromEntries(Object.entries(f).filter(([k]) => !k.endsWith('_text') && !k.startsWith('_'))),
@@ -234,6 +259,7 @@ export default function CellgwCard({ nodeId }) {
       client_cidrs: parseLines(f.client_cidrs_text),
       custom_direct: parseLines(f.custom_direct_text),
       custom_proxy: parseLines(f.custom_proxy_text),
+      ...(overrides || {}),
     }
     // 粘贴带进来的首尾空格在前端先去掉（服务端还会再 Normalize 一遍）：
     // 一个前导空格曾经让整次保存被校验拒掉。
@@ -267,15 +293,89 @@ export default function CellgwCard({ nodeId }) {
     return doc
   }
 
-  const save = async (enabledFlag) => {
+  const save = async (enabledFlag, prebuilt) => {
     setBusy(true)
     try {
-      await api.post(`/nodes/${nodeId}/cellgw`, { enabled: enabledFlag, config: buildConfig(enabledFlag) })
+      await api.post(`/nodes/${nodeId}/cellgw`, { enabled: enabledFlag, config: prebuilt || buildConfig(enabledFlag) })
       toast(enabledFlag ? '蜂窝网关已保存并启用' : '蜂窝网关配置已保存')
+      setEnableErr('')
+      load()
+      return true
+    } catch (e) {
+      if (enabledFlag) setEnableErr(e.message || '启用失败')
+      toast(e.message || '保存失败', 'error')
+      return false
+    } finally { setBusy(false) }
+  }
+
+  // ---- 启用前检查 ----
+  const runPrecheck = async (config) => {
+    setPrecheckBusy(true)
+    try {
+      const r = await api.post(`/nodes/${nodeId}/cellgw/precheck`, { config: config || buildConfig(false) })
+      setPrecheck(r)
+      // Node-side items (ports/cert files/exit) arrive with the
+      // agent's next status report; re-ask a few times until they land.
+      let tries = 0
+      const iv = setInterval(async () => {
+        tries += 1
+        try {
+          const r2 = await api.post(`/nodes/${nodeId}/cellgw/precheck`, { config: config || buildConfig(false) })
+          setPrecheck(r2)
+          const pending = (r2?.items || []).some(it => it.ok === null || it.ok === undefined)
+          if (!pending || tries >= 4) clearInterval(iv)
+        } catch { clearInterval(iv) }
+      }, 3000)
+      return r
+    } catch (e) {
+      toast(e.message || '启用前检查失败', 'error')
+      return null
+    } finally { setPrecheckBusy(false) }
+  }
+
+  // ---- ACME 签发 ----
+  const issueACME = async () => {
+    setAcmeBusy(true)
+    try {
+      // Issuance keys off the SAVED profile: persist the current form
+      // first (saving never requires a cert since v0.25.5).
+      const okSave = await save(enabled)
+      if (!okSave) return
+      const r = await api.post(`/nodes/${nodeId}/cellgw/acme-issue`, {})
+      toast(r?.state === 'issuing' ? '已开始签发，状态会自动刷新' : '签发已触发')
       load()
     } catch (e) {
-      toast(e.message || '保存失败', 'error')
-    } finally { setBusy(false) }
+      toast(e.message || '签发失败', 'error')
+    } finally { setAcmeBusy(false) }
+  }
+
+  // ---- 启用网关（带引导与逐项拦截说明） ----
+  const HARD_KEYS = ['agent_version', 'cert', 'whitelist', 'ports']
+  const enableGateway = async () => {
+    setEnableErr('')
+    // 首次启用引导：白名单为空且观察模式关 → 先讲清观察模式这条路，
+    // 不要用一个「必填」把人堵死。
+    if (parseLines(f.client_cidrs_text).length === 0 && !f.observe_only) {
+      setGuideOpen(true)
+      return
+    }
+    await proceedEnable(null)
+  }
+  const proceedEnable = async (overrides) => {
+    const cfg = buildConfig(true, overrides)
+    const r = await runPrecheck(cfg)
+    const items = r?.items || []
+    const hard = items.filter(it => it.ok === false && HARD_KEYS.includes(it.key))
+    const soft = items.filter(it => it.ok === false && !HARD_KEYS.includes(it.key))
+    if (hard.length) {
+      setBlockers({ items: [...hard, ...soft], allowProceed: false, config: cfg })
+      return
+    }
+    if (soft.length) {
+      setBlockers({ items: soft, allowProceed: true, config: cfg })
+      return
+    }
+    await save(true, cfg)
   }
 
   const disable = async () => {
@@ -346,7 +446,7 @@ export default function CellgwCard({ nodeId }) {
         <button onClick={load} className="btn-secondary text-xs">刷新状态</button>
         {enabled
           ? <button onClick={disable} disabled={busy} className="btn-danger text-xs">停用网关</button>
-          : <button onClick={() => save(true)} disabled={busy} className="btn-primary text-xs px-4">{busy ? '保存中…' : '启用网关'}</button>}
+          : <button onClick={enableGateway} disabled={busy} className="btn-primary text-xs px-4">{busy ? '处理中…' : '启用网关'}</button>}
       </div>
       <p className="m-0 mb-4 text-[12.5px] text-ink-mut">
         自用功能：手机装描述文件后，蜂窝数据自动分流（国内直连、国外走所选出口、广告 DNS 拦截）。配置改完点「保存配置」才会下发到节点。
@@ -365,9 +465,25 @@ export default function CellgwCard({ nodeId }) {
           <div><span className="text-ink-mut">nftables 表</span><br />{nft.applied ? '已应用' : (enabled ? '未应用' : '—')}</div>
           <div><span className="text-ink-mut">状态更新</span><br />{fmtTime(st.updated_at)}</div>
           <div><span className="text-ink-mut">证书</span><br />
-            {cert.present
-              ? <>到期 {fmtDate(cert.not_after)}（剩 {cert.days_left} 天）{cert.days_left <= 7 ? ' ⚠️' : ''}</>
-              : '未部署（手工放证书文件，ACME 自动签发未接入）'}
+            {f.cert_source === 'acme'
+              ? (acmeCert
+                ? <>自动签发 · 到期 {fmtDate(acmeCert.not_after)}（剩 {acmeCert.days_left} 天）{acmeCert.days_left <= 30 ? ' · 将自动续期' : ''}
+                    {certDelivery
+                      ? (certDelivery.ok
+                        ? (acmeCert.fingerprint && certDelivery.fingerprint === acmeCert.fingerprint
+                          ? ' · 已下发到节点 ✓'
+                          : ' · 节点已收到（指纹对不上，可能在等新证书生效）')
+                        : ` · 下发失败：${certDelivery.error || '未知'}`)
+                      : ' · 等待下发到节点'}
+                  </>
+                : (f.acme_state === 'issuing'
+                  ? '自动签发中…'
+                  : f.acme_state === 'failed'
+                    ? `自动签发失败：${f.acme_error || '见证书区'}`
+                    : '自动签发 · 还没签发（在下方证书区点「立即签发」）'))
+              : (cert.present
+                ? <>手工证书 · 到期 {fmtDate(cert.not_after)}（剩 {cert.days_left} 天）{cert.days_left <= 7 ? ' ⚠️' : ''}</>
+                : '手工证书 · 节点上未加载到证书文件')}
           </div>
           <div><span className="text-ink-mut">出口探活</span><br />
             {probe.configured_kind
@@ -411,6 +527,42 @@ export default function CellgwCard({ nodeId }) {
       {st?.last_error && (
         <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
           子进程最近错误：{st.last_error}
+        </div>
+      )}
+
+      {/* ---- 启用前检查 ---- */}
+      <div className="mb-4 border border-line rounded-xl px-4 py-3">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <span className="text-[13px] font-semibold">启用前检查</span>
+          <span className="text-[12px] text-ink-mut">启用前把整条路一次查完：哪项不过、为什么、去哪补，都写在下面。</span>
+          <span className="flex-1" />
+          <button onClick={() => runPrecheck()} disabled={precheckBusy} className="btn-secondary text-xs">
+            {precheckBusy ? '检查中…' : precheck ? '重新检查' : '开始检查'}
+          </button>
+        </div>
+        {precheck && (
+          <ul className="mt-2.5 mb-0 pl-0 list-none space-y-1.5">
+            {precheck.items.map(it => (
+              <li key={it.key} className="flex gap-2 text-[12.5px] leading-relaxed">
+                <span className={it.ok === true ? 'text-emerald-600' : it.ok === false ? 'text-rose-600' : 'text-ink-mut'}>
+                  {it.ok === true ? '✓' : it.ok === false ? '✗' : '…'}
+                </span>
+                <span>
+                  <span className="font-medium">{it.label}</span>
+                  <span className="text-ink-soft">：{it.detail}</span>
+                  {it.ok === false && it.fix && <span className="block text-ink-mut">怎么补：{it.fix}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        {precheck && !precheck.agent_online && (
+          <p className="mt-2 mb-0 text-[12px] text-amber-800 dark:text-amber-300">节点当前不在线：端口、证书文件、出口这三项是节点侧检查，要等节点上线后再点「重新检查」。</p>
+        )}
+      </div>
+      {enableErr && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all whitespace-pre-line">
+          启用没成功：{enableErr}
         </div>
       )}
 
@@ -498,7 +650,7 @@ export default function CellgwCard({ nodeId }) {
         </Field>
         <div className="md:col-span-2">
           <Field label="来源白名单 CIDR（一行一个；启用且非观察模式时必填，空 = 谁都用不了）">
-            <textarea className="input-field font-mono w-full" rows={3} value={f.client_cidrs_text} onChange={e => set('client_cidrs_text', e.target.value)} placeholder={'203.0.113.0/24'} />
+            <textarea id="cellgw-whitelist" className="input-field font-mono w-full" rows={3} value={f.client_cidrs_text} onChange={e => set('client_cidrs_text', e.target.value)} placeholder={'203.0.113.0/24'} />
           </Field>
           {observed.length > 0 && (
             <div className="mt-2 flex items-center gap-2 flex-wrap text-[12.5px]">
@@ -520,12 +672,55 @@ export default function CellgwCard({ nodeId }) {
       </button>
       {advOpen && (
         <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
-          <Field label="证书文件路径（节点本地）" hint="ACME 自动签发未接入：证书由运维手工放到节点，子进程会自动热加载新文件">
-            <input className="input-field font-mono w-full" value={f.cert_file} onChange={e => set('cert_file', e.target.value)} placeholder="/etc/nft-agent/cellgw/cert.pem" />
-          </Field>
-          <Field label="私钥文件路径（节点本地）">
-            <input className="input-field font-mono w-full" value={f.key_file} onChange={e => set('key_file', e.target.value)} placeholder="/etc/nft-agent/cellgw/key.pem" />
-          </Field>
+          <div className="md:col-span-2">
+            <label className="block text-[12.5px] text-ink-soft mb-[7px] font-medium">证书来源</label>
+            <div className="flex gap-2 flex-wrap">
+              <button type="button" onClick={() => set('cert_source', 'acme')}
+                className={`btn-secondary text-xs px-3 ${f.cert_source === 'acme' ? '!border-[color:var(--brand-from)] font-semibold' : ''}`}>
+                自动签发（Let's Encrypt · Cloudflare DNS 验证）
+              </button>
+              <button type="button" onClick={() => set('cert_source', 'manual')}
+                className={`btn-secondary text-xs px-3 ${f.cert_source !== 'acme' ? '!border-[color:var(--brand-from)] font-semibold' : ''}`}>
+                手工放文件（自己把证书放到节点上）
+              </button>
+            </div>
+            {f.cert_source === 'acme' ? (
+              <div className="mt-2.5 border border-line rounded-xl px-3.5 py-3 text-[12.5px] leading-relaxed">
+                <div>
+                  状态：
+                  {f.acme_state === 'ready' && acmeCert
+                    ? <>已就绪 · 到期 {fmtDate(acmeCert.not_after)}（剩 {acmeCert.days_left} 天，到期前 30 天自动续期）</>
+                    : f.acme_state === 'issuing'
+                      ? '签发中…（状态会自动刷新）'
+                      : f.acme_state === 'failed'
+                        ? '上次签发失败'
+                        : '还没签发'}
+                  {acmeCert?.fingerprint && <span className="block text-ink-mut font-mono text-[11.5px]">指纹 {acmeCert.fingerprint.slice(0, 16)}…{certDelivery?.fingerprint === acmeCert.fingerprint ? ' · 节点回执一致 ✓' : ''}</span>}
+                </div>
+                {f.acme_state === 'failed' && f.acme_error && (
+                  <div className="mt-1.5 text-rose-700 dark:text-rose-300 break-all">失败原因：{f.acme_error}</div>
+                )}
+                <p className="mt-1.5 mb-2 text-ink-mut">
+                  用落地仓库同一份 Cloudflare 凭据给「网关域名」签证书（DNS 验证）；证书存在面板里、经节点的安全连接下发到节点，私钥不会出现在浏览器里。改域名后会自动重签。
+                </p>
+                <button type="button" onClick={issueACME} disabled={acmeBusy || busy} className="btn-primary text-xs px-4">
+                  {acmeBusy ? '处理中…' : f.acme_state === 'ready' ? '重新签发' : '立即签发'}
+                </button>
+              </div>
+            ) : (
+              <p className="mt-2 mb-0 text-[12px] text-ink-mut leading-relaxed">手工模式：把证书和私钥文件放到节点上，填下面的路径；子进程会自动热加载新文件。保存配置不要求证书先就位，启用时才会检查。</p>
+            )}
+          </div>
+          {f.cert_source !== 'acme' && (
+            <>
+              <Field label="证书文件路径（节点本地）">
+                <input className="input-field font-mono w-full" value={f.cert_file} onChange={e => set('cert_file', e.target.value)} placeholder="/etc/nft-agent/cellgw/cert.pem" />
+              </Field>
+              <Field label="私钥文件路径（节点本地）">
+                <input className="input-field font-mono w-full" value={f.key_file} onChange={e => set('key_file', e.target.value)} placeholder="/etc/nft-agent/cellgw/key.pem" />
+              </Field>
+            </>
+          )}
           <Field label="DoT 监听地址">
             <input className="input-field font-mono w-full" value={f.dot_addr} onChange={e => set('dot_addr', e.target.value)} />
           </Field>
@@ -582,6 +777,53 @@ export default function CellgwCard({ nodeId }) {
       <p className="mt-2 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
         ⚠「蜂窝+WiFi」全网版只建议在自己的 Wi-Fi 下使用：酒店、机场等需要登录页的公共 Wi-Fi 装这份会弹不出登录页；少数 Wi-Fi 封 853 端口时 DNS 会解析失败。出门在外请用蜂窝版。
       </p>
+
+      <Modal open={guideOpen} onClose={() => setGuideOpen(false)} title="先收集你的来源网段（首次启用）">
+        <div className="text-[13px] leading-relaxed space-y-2.5">
+          <p className="m-0">你的来源白名单还是空的。网关靠白名单认人：只放行你手机所在的运营商网段。但这个网段现在还不知道是多少，硬填一个猜的段，要么把自己关在门外，要么放得太宽。</p>
+          <p className="m-0">建议第一次这样走：<b>先开观察模式启用</b>——观察模式不拦截任何人，但会把来访问的来源网段记下来；你用手机蜂窝数据正常用几天，卡片上就会列出你实际出现的来源段，点「加入白名单」收紧，再关掉观察模式，就正式了。</p>
+          <p className="m-0 text-amber-800 dark:text-amber-300">注意：观察模式期间任何人知道网关域名都能用你的解析和出口，所以只用来收集几天，别长期开着。</p>
+          <div className="flex gap-2.5 pt-1 flex-wrap">
+            <button type="button" className="btn-primary px-4 text-[13px]"
+              onClick={() => { setGuideOpen(false); set('observe_only', true); proceedEnable({ observe_only: true }) }}>
+              先开观察模式并启用
+            </button>
+            <button type="button" className="btn-secondary px-4 text-[13px]"
+              onClick={() => { setGuideOpen(false); document.getElementById('cellgw-whitelist')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }}>
+              我自己填白名单
+            </button>
+            <button type="button" className="btn-secondary px-4 text-[13px]" onClick={() => setGuideOpen(false)}>取消</button>
+          </div>
+        </div>
+      </Modal>
+
+      <Modal open={!!blockers} onClose={() => setBlockers(null)} title={blockers?.allowProceed ? '有几项提醒，确认后再启用' : '这几项没过，先处理再启用'}>
+        <div className="text-[13px] leading-relaxed">
+          <ul className="mt-0 mb-3 pl-0 list-none space-y-2">
+            {(blockers?.items || []).map(it => (
+              <li key={it.key} className="flex gap-2">
+                <span className="text-rose-600">✗</span>
+                <span>
+                  <span className="font-medium">{it.label}</span>
+                  <span className="text-ink-soft">：{it.detail}</span>
+                  {it.fix && <span className="block text-ink-mut">怎么补：{it.fix}</span>}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="flex gap-2.5 flex-wrap">
+            {blockers?.allowProceed && (
+              <button type="button" className="btn-primary px-4 text-[13px]"
+                onClick={async () => { const cfg = blockers.config; setBlockers(null); await save(true, cfg) }}>
+                仍要启用
+              </button>
+            )}
+            <button type="button" className="btn-secondary px-4 text-[13px]" onClick={() => setBlockers(null)}>
+              {blockers?.allowProceed ? '先不启用' : '知道了，去处理'}
+            </button>
+          </div>
+        </div>
+      </Modal>
 
       <Modal open={cfOpen} onClose={() => setCfOpen(false)} title="从 Cloudflare 同步网关域名">
         {cfState === null && <div className="text-[13px] text-ink-mut">读取 Cloudflare 域名中…</div>}

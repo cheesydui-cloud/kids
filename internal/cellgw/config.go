@@ -19,6 +19,26 @@ import (
 	"time"
 )
 
+// Certificate sources for ProfileConfig.CertSource.
+const (
+	// CertSourceManual: the operator places cert/key files on the node
+	// and fills CertFile/KeyFile with their paths (the original mode).
+	CertSourceManual = "manual"
+	// CertSourceACME: the panel issues a Let's Encrypt certificate via
+	// ACME DNS-01 (Cloudflare) and delivers the PEM pair to the agent
+	// over the config channel; the agent writes it under its cellgw
+	// state dir and CertFile/KeyFile are rewritten to those managed
+	// paths by the daemon before the child starts.
+	CertSourceACME = "acme"
+)
+
+// ACME issuance states stored on the profile (server-managed).
+const (
+	ACMEStateIssuing = "issuing" // an issuance attempt is running
+	ACMEStateReady   = "ready"   // a usable certificate is stored + delivered
+	ACMEStateFailed  = "failed"  // last attempt failed; ACMEError says why
+)
+
 // Exit kinds for ProfileConfig.ExitKind.
 const (
 	ExitDirect  = "direct"  // dial from this node
@@ -123,6 +143,24 @@ type ProfileConfig struct {
 	// treating them as IPs caused real save/sync failures).
 	CFRecordIPSource string `json:"cf_record_ip_source,omitempty"`
 	CFRecordIPHost   string `json:"cf_record_ip_host,omitempty"`
+
+	// CertSource selects where the DoT certificate comes from:
+	// "" / CertSourceManual = operator-placed files at CertFile /
+	// KeyFile; CertSourceACME = panel-issued (ACME DNS-01) and
+	// delivered to the agent, which rewrites CertFile/KeyFile to the
+	// managed paths under its state dir.
+	CertSource string `json:"cert_source,omitempty"`
+
+	// ACME issuance state (server-managed; the agent ignores these).
+	// ACMEState is "", "issuing", "ready" or "failed". The PEM pair
+	// itself is NOT stored in this document (it is echoed back to the
+	// panel card) — it lives in dedicated settings keys and travels to
+	// the agent inside the wsproto.CellgwConfig frame only.
+	ACMEState        string `json:"acme_state,omitempty"`
+	ACMEError        string `json:"acme_error,omitempty"`
+	ACMEIssuedAt     int64  `json:"acme_issued_at,omitempty"`
+	ACMECertNotAfter int64  `json:"acme_cert_not_after,omitempty"`
+	ACMEFingerprint  string `json:"acme_fingerprint,omitempty"`
 
 	// Listen addresses. DoTAddr is the DNS-over-TLS listener (default
 	// :853). PlainDNSAddr optionally serves unencrypted DNS (tests and
@@ -287,6 +325,7 @@ func (p *ProfileConfig) Normalize() {
 	p.TakeoverAddr = strings.TrimSpace(p.TakeoverAddr)
 	p.CertFile = strings.TrimSpace(p.CertFile)
 	p.KeyFile = strings.TrimSpace(p.KeyFile)
+	p.CertSource = strings.TrimSpace(p.CertSource)
 	p.ProbeURL = strings.TrimSpace(p.ProbeURL)
 	trimList := func(in []string) []string {
 		out := in[:0]
@@ -302,13 +341,44 @@ func (p *ProfileConfig) Normalize() {
 	p.CustomProxy = trimList(p.CustomProxy)
 }
 
-// Validate checks a profile for launch-blocking problems. It returns
-// the first error found; callers surface it verbatim (no silent
-// failure), so messages are written for the operator, in Chinese:
-// they say which field is wrong and what it should look like. (Until
-// v0.25.3 these were English internals like "gateway_ip %q is not an
-// IPv4 address", which the panel showed to the admin as-is.)
+// CertSourceOrDefault returns the effective certificate source:
+// anything that is not CertSourceACME behaves as manual (the historic
+// default), so old stored configs keep working untouched.
+func (p ProfileConfig) CertSourceOrDefault() string {
+	if p.CertSource == CertSourceACME {
+		return CertSourceACME
+	}
+	return CertSourceManual
+}
+
+// Validate checks a profile for launch-blocking problems, INCLUDING
+// the certificate requirement. The child calls it at startup; the
+// panel calls it (indirectly, via its own enable gate) when enabling.
+// Saving a config must NOT use this — use ValidateForSave, so a config
+// can be stored before its certificate exists (v0.25.5 split: until
+// then, saving demanded cert paths that could not exist yet because
+// ACME was only a stub — the user was walled at the save button).
 func (p ProfileConfig) Validate() error {
+	if err := p.ValidateForSave(); err != nil {
+		return err
+	}
+	if p.CertFile == "" || p.KeyFile == "" {
+		if p.CertSourceOrDefault() == CertSourceACME {
+			return fmt.Errorf("证书来源是自动签发，但本机还没收到面板下发的证书文件：请等面板签发完成并下发到节点后再启动，或改用手工证书")
+		}
+		return fmt.Errorf("证书或私钥文件路径没有填：DoT 监听必须有证书，请在「高级设置」里填节点本地的证书与私钥文件路径")
+	}
+	return nil
+}
+
+// ValidateForSave checks everything Validate does EXCEPT the
+// certificate requirement. It returns the first error found; callers
+// surface it verbatim (no silent failure), so messages are written
+// for the operator, in Chinese: they say which field is wrong and
+// what it should look like. (Until v0.25.3 these were English
+// internals like "gateway_ip %q is not an IPv4 address", which the
+// panel showed to the admin as-is.)
+func (p ProfileConfig) ValidateForSave() error {
 	p.withDefaults()
 	if p.Domain == "" {
 		return fmt.Errorf("网关域名没有填：请填一个域名（如 gw.example.com），并确认它的 A 记录指向本节点")
@@ -364,9 +434,6 @@ func (p ProfileConfig) Validate() error {
 		return fmt.Errorf("出口「落地仓库」还没有在服务端解析成链接（内部状态异常），请重新保存一次配置")
 	default:
 		return fmt.Errorf("出口类型 %q 不认识，请重新选择出口", p.ExitKind)
-	}
-	if p.CertFile == "" || p.KeyFile == "" {
-		return fmt.Errorf("证书或私钥文件路径没有填：DoT 监听必须有证书，请在「高级设置」里填节点本地的证书与私钥文件路径")
 	}
 	return nil
 }

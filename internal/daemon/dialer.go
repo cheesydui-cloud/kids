@@ -146,6 +146,11 @@ type DialerConfig struct {
 	// frame (operator pressed "restore configured exit"). Nil = ignored.
 	OnCellgwRestore func()
 
+	// OnCellgwPrecheck is called when the panel sends a cellgw_precheck
+	// frame (operator pressed「启用前检查」on the card). The payload is
+	// the config document to check. Nil = ignored (old builds).
+	OnCellgwPrecheck func(rawConfig json.RawMessage)
+
 	// CellgwStatusFn returns the gateway child's status for the
 	// periodic telemetry tick, or nil when there is nothing to report.
 	CellgwStatusFn func() *wsproto.CellgwStatus
@@ -817,6 +822,15 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 			case wsproto.TypeCellgwRestore:
 				if d.cfg.OnCellgwRestore != nil {
 					d.cfg.OnCellgwRestore()
+				}
+			case wsproto.TypeCellgwPrecheck:
+				var pc wsproto.CellgwPrecheck
+				if err := json.Unmarshal(env.Payload, &pc); err != nil {
+					log.Printf("dialer: unmarshal %s: %v", env.Type, err)
+					continue
+				}
+				if d.cfg.OnCellgwPrecheck != nil {
+					d.cfg.OnCellgwPrecheck(pc.Config)
 				}
 			case wsproto.TypeRuleCmdAck:
 				var ack wsproto.RuleCmdAck

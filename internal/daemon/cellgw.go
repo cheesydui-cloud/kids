@@ -2,10 +2,15 @@ package daemon
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -49,6 +54,110 @@ type CellgwManager struct {
 	// dist owns the managed sing-box binary (official releases,
 	// checksum-verified) the child's full-protocol exit runs on.
 	dist *cellgw.SingBoxDistributor
+
+	// certDelivery is the receipt for the last panel-issued (ACME)
+	// certificate pair pushed with a config frame: what arrived, when,
+	// and the fingerprint the panel reconciles against.
+	certDelivery *cellgwCertDelivery
+	// precheck is the latest「启用前检查」node-side result, merged
+	// into Status() so the panel card can render it.
+	precheck *cellgwPrecheckResult
+}
+
+// cellgwCertDelivery is the agent-side receipt for a delivered ACME
+// pair (merged into the status JSON under "cert_delivery").
+type cellgwCertDelivery struct {
+	OK          bool   `json:"ok"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	NotAfter    int64  `json:"not_after,omitempty"`
+	DaysLeft    int    `json:"days_left,omitempty"`
+	ReceivedAt  int64  `json:"received_at,omitempty"`
+	Error       string `json:"error,omitempty"`
+}
+
+// Node-side「启用前检查」result (merged into the status JSON under
+// "precheck"). All strings are operator-facing Chinese.
+type cellgwPrecheckResult struct {
+	At    int64              `json:"at"`
+	Ports cellgwPrecheckSect `json:"ports"`
+	Cert  cellgwPrecheckCert `json:"cert"`
+	Exit  cellgwPrecheckSect `json:"exit"`
+}
+
+type cellgwPrecheckSect struct {
+	OK       bool     `json:"ok"`
+	Detail   string   `json:"detail"`
+	Blocking []string `json:"blocking,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+type cellgwPrecheckCert struct {
+	OK          bool   `json:"ok"`
+	Source      string `json:"source"`
+	CertFile    string `json:"cert_file,omitempty"`
+	Detail      string `json:"detail"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	NotAfter    int64  `json:"not_after,omitempty"`
+	DaysLeft    int    `json:"days_left,omitempty"`
+}
+
+func (m *CellgwManager) certPath() string { return filepath.Join(m.dir, "cert.pem") }
+func (m *CellgwManager) keyPath() string  { return filepath.Join(m.dir, "key.pem") }
+
+// applyCertDelivery persists a panel-issued pair (ACME source) under
+// the cellgw state dir, both files 0600, and records the receipt the
+// panel reconciles against (fingerprint / expiry of what ARRIVED —
+// not of what the panel thinks it sent). A half pair is an error and
+// is never written.
+func (m *CellgwManager) applyCertDelivery(push wsproto.CellgwConfig) {
+	if push.CertPEM == "" && push.KeyPEM == "" {
+		return
+	}
+	rec := &cellgwCertDelivery{ReceivedAt: time.Now().Unix()}
+	defer func() {
+		m.mu.Lock()
+		m.certDelivery = rec
+		m.mu.Unlock()
+	}()
+	if push.CertPEM == "" || push.KeyPEM == "" {
+		rec.Error = "面板只下发了证书或私钥中的一个，配对不完整，已忽略"
+		log.Printf("cellgw: cert delivery incomplete (cert %d bytes, key %d bytes)", len(push.CertPEM), len(push.KeyPEM))
+		return
+	}
+	if _, err := tls.X509KeyPair([]byte(push.CertPEM), []byte(push.KeyPEM)); err != nil {
+		rec.Error = fmt.Sprintf("下发的证书与私钥不配对或已损坏：%v", err)
+		log.Printf("cellgw: cert delivery rejected: %v", err)
+		return
+	}
+	st, err := cellgw.CertStatusFromPEM([]byte(push.CertPEM))
+	if err != nil {
+		rec.Error = err.Error()
+		return
+	}
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		rec.Error = fmt.Sprintf("创建证书目录失败：%v", err)
+		return
+	}
+	writeAtomic := func(path, data string) error {
+		tmp := path + ".tmp"
+		if err := os.WriteFile(tmp, []byte(data), 0o600); err != nil {
+			return err
+		}
+		return os.Rename(tmp, path)
+	}
+	if err := writeAtomic(m.certPath(), push.CertPEM); err != nil {
+		rec.Error = fmt.Sprintf("证书落盘失败：%v", err)
+		return
+	}
+	if err := writeAtomic(m.keyPath(), push.KeyPEM); err != nil {
+		rec.Error = fmt.Sprintf("私钥落盘失败：%v", err)
+		return
+	}
+	rec.OK = true
+	rec.Fingerprint = st.Fingerprint
+	rec.NotAfter = st.NotAfter
+	rec.DaysLeft = st.DaysLeft
+	log.Printf("cellgw: acme cert delivered (fingerprint %s…, expires %s)", st.Fingerprint[:min(12, len(st.Fingerprint))], time.Unix(st.NotAfter, 0).Format("2006-01-02"))
 }
 
 // distributor lazily creates the sing-box distributor rooted under
@@ -123,6 +232,11 @@ func (m *CellgwManager) statusPath() string { return filepath.Join(m.dir, "statu
 
 // Apply handles one cellgw_config push from the panel.
 func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
+	// A delivered ACME pair is persisted even on a stop push: the
+	// files are the node's copy of its certificate, and dropping them
+	// just because the gateway is currently off would force a
+	// re-issue on the next enable.
+	m.applyCertDelivery(push)
 	if !push.Enabled || len(push.Config) == 0 {
 		m.Stop()
 		return
@@ -133,6 +247,22 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 		return
 	}
 	cfg.WorkDir = m.dir
+	// ACME-sourced profiles run on the managed pair this manager
+	// holds: point their cert paths at the delivered files (the
+	// panel-side document deliberately carries no local paths for
+	// them). Only when a pair is actually on disk — otherwise leave
+	// the paths empty and the child's validation names the real
+	// problem instead of pointing at files that do not exist.
+	if _, err := os.Stat(m.certPath()); err == nil {
+		if _, err := os.Stat(m.keyPath()); err == nil {
+			for i := range cfg.Profiles {
+				if cfg.Profiles[i].CertSourceOrDefault() == cellgw.CertSourceACME {
+					cfg.Profiles[i].CertFile = m.certPath()
+					cfg.Profiles[i].KeyFile = m.keyPath()
+				}
+			}
+		}
+	}
 	// sing-box distribution: link exits run full-protocol through a
 	// managed sing-box. When the panel did not pin a binary path,
 	// ensure the wanted release is installed (official GitHub
@@ -280,6 +410,217 @@ func (m *CellgwManager) RestoreExit() {
 	log.Printf("cellgw: restore-exit requested by panel")
 }
 
+// Precheck runs the node-side half of the panel's「启用前检查」
+// against a config document (the operator's current form state — not
+// necessarily saved) and stores the result for Status(). It never
+// changes any state on the node: port probes only open-and-close
+// listeners, the exit probe is a single TCP connect (or one HTTP GET
+// for the direct exit's probe URL).
+func (m *CellgwManager) Precheck(rawCfg []byte) {
+	res := &cellgwPrecheckResult{At: time.Now().Unix()}
+	var cfg cellgw.NodeConfig
+	prof, ok := cellgw.ProfileConfig{}, false
+	if err := json.Unmarshal(rawCfg, &cfg); err == nil {
+		prof, ok = cfg.Profile("default")
+		if !ok && len(cfg.Profiles) == 1 {
+			prof, ok = cfg.Profiles[0], true
+		}
+	}
+	if !ok {
+		res.Ports = cellgwPrecheckSect{OK: false, Detail: "配置无法解析，检查不了端口"}
+		res.Cert = cellgwPrecheckCert{OK: false, Detail: "配置无法解析，检查不了证书"}
+		res.Exit = cellgwPrecheckSect{OK: false, Detail: "配置无法解析，检查不了出口"}
+	} else {
+		res.Ports = m.precheckPorts(prof)
+		res.Cert = m.precheckCert(prof)
+		res.Exit = m.precheckExit(prof)
+	}
+	m.mu.Lock()
+	m.precheck = res
+	m.mu.Unlock()
+	log.Printf("cellgw: precheck done (ports ok=%v, cert ok=%v, exit ok=%v)", res.Ports.OK, res.Cert.OK, res.Exit.OK)
+}
+
+func portOfAddr(addr string, def int) int {
+	if addr == "" {
+		return def
+	}
+	if _, p, err := net.SplitHostPort(addr); err == nil {
+		if n, err := strconv.Atoi(p); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
+
+func (m *CellgwManager) precheckPorts(prof cellgw.ProfileConfig) cellgwPrecheckSect {
+	sect := cellgwPrecheckSect{OK: true}
+	var existing map[int]string
+	if m.portsFn != nil {
+		existing = m.portsFn()
+	}
+	dotPort := portOfAddr(prof.DoTAddr, 853)
+	takeoverPort := portOfAddr(prof.TakeoverAddr, 15001)
+	if who, ok := existing[dotPort]; ok {
+		sect.Blocking = append(sect.Blocking, fmt.Sprintf("DoT 端口 %d 已被「%s」占用：网关的 DNS 监听会起不来。请先改掉那条转发规则，或在高级设置里换一个 DoT 端口", dotPort, who))
+	}
+	if who, ok := existing[takeoverPort]; ok {
+		sect.Blocking = append(sect.Blocking, fmt.Sprintf("接管端口 %d 已被「%s」占用：被接管的连接会落错地方。请先改掉那条转发规则，或在高级设置里换接管端口", takeoverPort, who))
+	}
+	for _, p := range []int{80, 443} {
+		if who, ok := existing[p]; ok {
+			sect.Warnings = append(sect.Warnings, fmt.Sprintf("端口 %d 有转发规则（%s）：启用网关后，从白名单来源发往网关 IP 的 %d 端口连接会被网关接管，不再走这条转发", p, who, p))
+		}
+	}
+	if prof.GatewayIP == "" {
+		sect.Blocking = append(sect.Blocking, "网关公网 IP 还定不下来（节点没有上报可用地址）：国外域名会没法回答给手机。请确认节点对外地址可解析，或在卡片里手填网关公网 IP")
+	}
+	// Socket probes: only when the gateway child is not already the
+	// one holding these ports.
+	m.mu.Lock()
+	running := m.sup != nil && m.sup.Running()
+	m.mu.Unlock()
+	if !running {
+		dotAddr := prof.DoTAddr
+		if dotAddr == "" {
+			dotAddr = ":853"
+		}
+		if ln, err := net.Listen("tcp", dotAddr); err != nil {
+			sect.Blocking = append(sect.Blocking, fmt.Sprintf("DoT 端口 %d 已被其它程序占用（%v）：请先停掉占用程序或换 DoT 端口", dotPort, err))
+		} else {
+			_ = ln.Close()
+			if pc, err := net.ListenPacket("udp", dotAddr); err != nil {
+				sect.Blocking = append(sect.Blocking, fmt.Sprintf("DoT 的 UDP 端口 %d 已被其它程序占用（%v）", dotPort, err))
+			} else {
+				_ = pc.Close()
+			}
+		}
+	}
+	if len(sect.Blocking) > 0 {
+		sect.OK = false
+		sect.Detail = sect.Blocking[0]
+	} else if len(sect.Warnings) > 0 {
+		sect.Detail = "无阻断冲突；有提示项，启用前请确认"
+	} else {
+		sect.Detail = fmt.Sprintf("DoT 端口 %d、接管端口 %d 均无冲突", dotPort, takeoverPort)
+	}
+	return sect
+}
+
+func (m *CellgwManager) precheckCert(prof cellgw.ProfileConfig) cellgwPrecheckCert {
+	out := cellgwPrecheckCert{Source: prof.CertSourceOrDefault()}
+	certFile, keyFile := prof.CertFile, prof.KeyFile
+	var deliveryErr string
+	if out.Source == cellgw.CertSourceACME {
+		certFile, keyFile = m.certPath(), m.keyPath()
+		m.mu.Lock()
+		if m.certDelivery != nil && !m.certDelivery.OK {
+			deliveryErr = m.certDelivery.Error
+		}
+		m.mu.Unlock()
+	}
+	out.CertFile = certFile
+	if certFile == "" || keyFile == "" {
+		if out.Source == cellgw.CertSourceACME {
+			out.Detail = "面板自动签发的证书还没下发到本机：请等签发完成（卡片证书区会显示进度），或先点「立即签发」"
+		} else {
+			out.Detail = "证书或私钥文件路径还没填：请在高级设置里填节点本地的证书与私钥路径"
+		}
+		return out
+	}
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		if deliveryErr != "" {
+			out.Detail = "面板下发证书失败：" + deliveryErr
+			return out
+		}
+		out.Detail = fmt.Sprintf("证书文件 %s 在本机不存在或不可读（%v）：请确认文件放对了位置", certFile, err)
+		return out
+	}
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		out.Detail = fmt.Sprintf("私钥文件 %s 在本机不存在或不可读（%v）：请确认文件放对了位置", keyFile, err)
+		return out
+	}
+	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
+		out.Detail = fmt.Sprintf("证书与私钥不配对或已损坏（%v）：请换一对正确的文件", err)
+		return out
+	}
+	st, err := cellgw.CertStatusFromPEM(certPEM)
+	if err != nil {
+		out.Detail = err.Error()
+		return out
+	}
+	out.Fingerprint = st.Fingerprint
+	out.NotAfter = st.NotAfter
+	out.DaysLeft = st.DaysLeft
+	if prof.Domain != "" && !cellgw.CertCoversDomain(certPEM, prof.Domain) {
+		out.Detail = fmt.Sprintf("证书不包含网关域名 %s（证书签给的是 %s）：手机会校验证书，域名对不上就连不上", prof.Domain, st.DNSNames)
+		return out
+	}
+	if st.DaysLeft < 0 {
+		out.Detail = fmt.Sprintf("证书已于 %s 过期：请重新签发或更换证书文件", time.Unix(st.NotAfter, 0).Format("2006-01-02"))
+		return out
+	}
+	out.OK = true
+	out.Detail = fmt.Sprintf("证书就绪：到期 %s（剩 %d 天）", time.Unix(st.NotAfter, 0).Format("2006-01-02"), st.DaysLeft)
+	return out
+}
+
+func (m *CellgwManager) precheckExit(prof cellgw.ProfileConfig) cellgwPrecheckSect {
+	dial := func(target string) (bool, string) {
+		conn, err := net.DialTimeout("tcp", target, 3*time.Second)
+		if err != nil {
+			return false, fmt.Sprintf("连不上 %s（%v）：请确认出口服务在运行、地址端口没填错", target, err)
+		}
+		_ = conn.Close()
+		return true, fmt.Sprintf("%s 可达", target)
+	}
+	switch prof.ExitKind {
+	case cellgw.ExitDirect, "":
+		url := prof.ProbeURL
+		if url == "" {
+			url = "https://www.gstatic.com/generate_204"
+		}
+		cli := &http.Client{Timeout: 5 * time.Second}
+		resp, err := cli.Get(url)
+		if err != nil {
+			return cellgwPrecheckSect{OK: false, Detail: fmt.Sprintf("本机直出访问探活地址 %s 失败（%v）：节点的外网出口可能不通", url, err)}
+		}
+		_ = resp.Body.Close()
+		return cellgwPrecheckSect{OK: true, Detail: fmt.Sprintf("本机直出可达探活地址（HTTP %d）", resp.StatusCode)}
+	case cellgw.ExitChain:
+		if prof.ExitChainAddr == "" {
+			return cellgwPrecheckSect{OK: false, Detail: "中转链的 SOCKS5 入口地址还没填"}
+		}
+		ok, detail := dial(prof.ExitChainAddr)
+		return cellgwPrecheckSect{OK: ok, Detail: "中转链入口 " + detail}
+	case cellgw.ExitSingBox, cellgw.ExitRepo:
+		if prof.ExitNodeLink == "" {
+			return cellgwPrecheckSect{OK: false, Detail: "出口链接还没填（落地仓库模式请先保存一次配置，让服务端把条目解析成链接）"}
+		}
+		raw, err := cellgw.SingBoxConfigJSON(prof.ExitNodeLink, "127.0.0.1:1080")
+		if err != nil {
+			return cellgwPrecheckSect{OK: false, Detail: "出口链接解析失败：" + err.Error()}
+		}
+		var doc struct {
+			Outbounds []struct {
+				Server     string `json:"server"`
+				ServerPort int    `json:"server_port"`
+			} `json:"outbounds"`
+		}
+		if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Outbounds) == 0 || doc.Outbounds[0].Server == "" {
+			return cellgwPrecheckSect{OK: false, Detail: "出口链接解析不出服务器地址"}
+		}
+		ob := doc.Outbounds[0]
+		target := net.JoinHostPort(ob.Server, strconv.Itoa(ob.ServerPort))
+		ok, detail := dial(target)
+		return cellgwPrecheckSect{OK: ok, Detail: "出口服务器 " + detail}
+	default:
+		return cellgwPrecheckSect{OK: false, Detail: fmt.Sprintf("出口类型 %q 不认识", prof.ExitKind)}
+	}
+}
+
 // Stop terminates the child and removes the nftables table (panel
 // disabled the gateway, or the config went away).
 func (m *CellgwManager) Stop() {
@@ -346,6 +687,8 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	nftApplied := m.nftApplied
 	nftErr := m.nftErr
 	nftWarnings := m.nftWarnings
+	certDelivery := m.certDelivery
+	precheck := m.precheck
 	m.mu.Unlock()
 	st := &wsproto.CellgwStatus{}
 	if sup != nil {
@@ -396,6 +739,14 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	}
 	if m.dist != nil {
 		merged["singbox_dist"] = m.dist.State()
+		dirty = true
+	}
+	if certDelivery != nil {
+		merged["cert_delivery"] = certDelivery
+		dirty = true
+	}
+	if precheck != nil {
+		merged["precheck"] = precheck
 		dirty = true
 	}
 	if dirty && len(merged) > 0 {

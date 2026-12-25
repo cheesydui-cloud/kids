@@ -39,18 +39,22 @@ type Server struct {
 	stopLandingSync   chan struct{}
 	stopLandingExpiry chan struct{}
 	stopAlerts        chan struct{}
-	enforcerWg        sync.WaitGroup
-	stopAll           chan struct{}
-	stopOnce          sync.Once
-	asyncWg           sync.WaitGroup
-	subLatMu          sync.Mutex
-	subLatCache       map[int64]subLatSnap
-	dashMu            sync.Mutex
-	dashBody          []byte
-	dashUntil         time.Time
-	presenceMu        sync.Mutex
-	presenceAt        time.Time
-	presenceSnap      []presenceView
+	stopACME          chan struct{}
+	// acmeMu guards acmeFlights: nodes with an ACME issuance running.
+	acmeMu       sync.Mutex
+	acmeFlights  map[int64]bool
+	enforcerWg   sync.WaitGroup
+	stopAll      chan struct{}
+	stopOnce     sync.Once
+	asyncWg      sync.WaitGroup
+	subLatMu     sync.Mutex
+	subLatCache  map[int64]subLatSnap
+	dashMu       sync.Mutex
+	dashBody     []byte
+	dashUntil    time.Time
+	presenceMu   sync.Mutex
+	presenceAt   time.Time
+	presenceSnap []presenceView
 }
 
 func New(d *sql.DB) (*Server, error) {
@@ -80,6 +84,8 @@ func NewWithDocsDir(d *sql.DB, docsDir string) (*Server, error) {
 		stopExpiry:   make(chan struct{}), stopCycle: make(chan struct{}),
 		stopLandingSync: make(chan struct{}), stopLandingExpiry: make(chan struct{}),
 		stopAlerts:  make(chan struct{}),
+		stopACME:    make(chan struct{}),
+		acmeFlights: map[int64]bool{},
 		stopAll:     make(chan struct{}),
 		subLatCache: map[int64]subLatSnap{},
 	}
@@ -89,12 +95,13 @@ func NewWithDocsDir(d *sql.DB, docsDir string) (*Server, error) {
 		s.enforceExitQuota(userID)
 	}
 	hub.Redispatch = s.redispatchNodes
-	s.enforcerWg.Add(5)
+	s.enforcerWg.Add(6)
 	safeGo(func() { defer s.enforcerWg.Done(); s.expiryEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.cycleResetEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.landingSyncEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.landingExpiryEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.nodeAlertLoop() })
+	safeGo(func() { defer s.enforcerWg.Done(); s.cellgwACMERenewalLoop() })
 	return s, nil
 }
 
@@ -288,6 +295,7 @@ func (s *Server) Stop() {
 		close(s.stopLandingSync)
 		close(s.stopLandingExpiry)
 		close(s.stopAlerts)
+		close(s.stopACME)
 		s.enforcerWg.Wait()
 		close(s.stopAll)
 		s.asyncWg.Wait()
@@ -699,6 +707,8 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/{id}/cellgw", s.apiSaveCellgwNode)
 			r.Post("/nodes/{id}/cellgw/profile-token", s.apiCellgwProfileToken)
 			r.Post("/nodes/{id}/cellgw/restore-exit", s.apiCellgwRestoreExit)
+			r.Post("/nodes/{id}/cellgw/acme-issue", s.apiCellgwACMEIssue)
+			r.Post("/nodes/{id}/cellgw/precheck", s.apiCellgwPrecheck)
 			r.Get("/nodes/{id}/cellgw/cf-zones", s.apiCellgwCFZones)
 			r.Get("/nodes/{id}/cellgw/cf-records", s.apiCellgwCFRecords)
 			r.Post("/nodes/{id}/cellgw/cf-sync", s.apiCellgwCFSync)

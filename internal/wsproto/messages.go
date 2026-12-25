@@ -40,6 +40,7 @@ const (
 	TypeCellgwConfig       = "cellgw_config"
 	TypeCellgwStatus       = "cellgw_status"
 	TypeCellgwRestore      = "cellgw_restore"
+	TypeCellgwPrecheck     = "cellgw_precheck"
 )
 
 // Envelope wraps every frame. ID is required for req/resp pairs
@@ -297,9 +298,27 @@ type ConfigUpdate struct {
 // panel stores it per profile in settings; wsproto stays free of the
 // cellgw package so old agents can ignore the frame). An empty Config
 // with Enabled=false means "stop the gateway".
+//
+// CertPEM / KeyPEM carry the panel-issued (ACME) certificate pair when
+// the profile's cert source is "acme" (v0.25.5). They travel ONLY on
+// this authenticated agent channel — never in the stored config
+// document, which the panel API echoes back to the browser. The agent
+// writes them under its cellgw state dir (0600) and points the child's
+// cert paths at the managed files. Empty for manual-cert configs.
 type CellgwConfig struct {
 	Enabled bool            `json:"enabled"`
 	Config  json.RawMessage `json:"config,omitempty"`
+	CertPEM string          `json:"cert_pem,omitempty"`
+	KeyPEM  string          `json:"key_pem,omitempty"`
+}
+
+// CellgwPrecheck is a panel → agent one-shot request (v0.25.5): run
+// the node-side half of the「启用前检查」against the config document in
+// Config (the operator's current form state, not necessarily saved
+// yet) — port conflicts, certificate files, exit reachability — and
+// fold the result into the next cellgw_status report under "precheck".
+type CellgwPrecheck struct {
+	Config json.RawMessage `json:"config,omitempty"`
 }
 
 // CellgwRestore is a panel → agent one-shot command: the operator
