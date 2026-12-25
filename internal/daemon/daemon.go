@@ -574,9 +574,19 @@ func (d *Daemon) newPanelDialer() *Dialer {
 				if err := json.Unmarshal(push.Config, &cfg); err == nil {
 					changed := false
 					for i := range cfg.Profiles {
+						// The declared relay host may be a DOMAIN
+						// (--relay-host accepts 地址/域名): resolve
+						// it to an IPv4, never copy it raw into
+						// GatewayIP (v0.25.3 — the raw copy made
+						// the child reject its own config). When
+						// resolution fails the field stays empty
+						// and the child's error names the real
+						// problem instead of a phantom bad IP.
 						if cfg.Profiles[i].GatewayIP == "" && d.declaredRelayHost != "" {
-							cfg.Profiles[i].GatewayIP = d.declaredRelayHost
-							changed = true
+							if ip := cellgw.ParseGatewayIP(d.declaredRelayHost); ip != "" {
+								cfg.Profiles[i].GatewayIP = ip
+								changed = true
+							}
 						}
 					}
 					if changed {

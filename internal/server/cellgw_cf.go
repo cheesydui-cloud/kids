@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -199,13 +200,26 @@ func (s *Server) apiCellgwCFSync(w http.ResponseWriter, r *http.Request) {
 		cfg.Profiles = []cellgw.ProfileConfig{cellgw.DefaultProfile()}
 	}
 	prof := cfg.Profiles[0]
+	prof.Normalize()
 
-	ip := strings.TrimSpace(prof.GatewayIP)
-	if ip == "" {
-		ip = strings.TrimSpace(node.RelayHost)
+	// A hand-filled value that is not IPv4 is the operator's own
+	// typo — say so directly instead of falling through to auto.
+	if v := strings.TrimSpace(prof.GatewayIP); v != "" && !cloudflare.IsIPv4(v) {
+		jsonErr(w, http.StatusBadRequest, fmt.Sprintf("「网关公网 IP」手填值 %q 不是 IPv4 地址，无法写 A 记录：请改成数字形式的 IP，或清空让系统自动取节点地址", v))
+		return
 	}
-	if !cloudflare.IsIPv4(ip) {
-		jsonErr(w, http.StatusBadRequest, "节点对外地址不是 IPv4（自动值来自节点上报），无法写 A 记录：请先在「网关公网 IP」里手填 IPv4 再同步")
+	// Auto value (v0.25.3): the node's relay host is an address OR A
+	// DOMAIN by design — resolve through the shared helper (literal
+	// IP → BackendIP → DNS resolution of the relay domain). The
+	// domain itself is never written into any IP field.
+	ip, ipSource, ipHost := resolveCellgwGatewayIP(node, prof.GatewayIP)
+	if ip == "" {
+		host := strings.TrimSpace(node.RelayHost)
+		if host != "" && net.ParseIP(host) == nil {
+			jsonErr(w, http.StatusBadRequest, fmt.Sprintf("节点地址 %s 解析不出 IPv4，CF 同步用不了：请检查该节点的中转地址是否能正常解析，或在「网关公网 IP」里手填 IPv4 再同步", host))
+		} else {
+			jsonErr(w, http.StatusBadRequest, "定不下节点的公网 IPv4，CF 同步用不了：请在「网关公网 IP」里手填 IPv4 再同步")
+		}
 		return
 	}
 
@@ -221,6 +235,8 @@ func (s *Server) apiCellgwCFSync(w http.ResponseWriter, r *http.Request) {
 	prof.CFZoneName = zoneName
 	prof.CFRecordIP = rec.Content
 	prof.CFRecordSyncedAt = now
+	prof.CFRecordIPSource = ipSource
+	prof.CFRecordIPHost = ipHost
 	cfg.Profiles[0] = prof
 	out, err := json.Marshal(cfg)
 	if err != nil {
@@ -236,10 +252,13 @@ func (s *Server) apiCellgwCFSync(w http.ResponseWriter, r *http.Request) {
 		db.WriteAudit(s.DB, u.ID, "cellgw.cf_sync", fqdn, rec.Content)
 	}
 	jsonOK(w, map[string]any{
-		"ok":        true,
-		"domain":    fqdn,
-		"record":    rec,
-		"ip":        rec.Content,
-		"synced_at": now,
+		"ok":           true,
+		"domain":       fqdn,
+		"record":       rec,
+		"ip":           rec.Content,
+		"ip_source":    ipSource,
+		"ip_host":      ipHost,
+		"ip_source_cn": cellgwIPSourceCN(ipSource, ipHost),
+		"synced_at":    now,
 	})
 }

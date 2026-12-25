@@ -37,7 +37,7 @@ func (s *Server) resolveCellgwRepoExit(p *cellgw.ProfileConfig) error {
 		return fmt.Errorf("落地仓库条目「%s」没有分享链接，无法用作蜂窝网关出口", entry.Name)
 	}
 	if _, err := cellgw.SingBoxConfigJSON(link, "127.0.0.1:1080"); err != nil {
-		return fmt.Errorf("落地仓库条目「%s」的链接无法用作网关出口：%v", entry.Name, err)
+		return fmt.Errorf("落地仓库条目「%s」的链接无法用作网关出口：%s", entry.Name, cellgwLinkErrorCN(err))
 	}
 	p.ExitNodeLink = link
 	p.ExitRepoEntryName = entry.Name
@@ -92,7 +92,7 @@ func (s *Server) apiCellgwRepoExits(w http.ResponseWriter, r *http.Request) {
 			v.Reason = "条目没有分享链接"
 		default:
 			if _, err := cellgw.SingBoxConfigJSON(link, "127.0.0.1:1080"); err != nil {
-				v.Reason = err.Error()
+				v.Reason = cellgwLinkErrorCN(err)
 			} else {
 				v.Usable = true
 			}

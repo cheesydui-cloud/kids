@@ -14,6 +14,7 @@ package cellgw
 import (
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -113,6 +114,15 @@ type ProfileConfig struct {
 	CFZoneName       string `json:"cf_zone_name,omitempty"`
 	CFRecordIP       string `json:"cf_record_ip,omitempty"`
 	CFRecordSyncedAt int64  `json:"cf_record_synced_at,omitempty"`
+	// CFRecordIPSource says where the synced A-record value came from:
+	// "manual" (the profile's hand-filled GatewayIP), "node" (an IPv4
+	// the node itself reported) or "resolved" (the node's relay domain
+	// was DNS-resolved; CFRecordIPHost then holds that domain). The
+	// card shows it so the operator can tell a typed IP from a derived
+	// one (v0.25.3: relay hosts are domains by design, and silently
+	// treating them as IPs caused real save/sync failures).
+	CFRecordIPSource string `json:"cf_record_ip_source,omitempty"`
+	CFRecordIPHost   string `json:"cf_record_ip_host,omitempty"`
 
 	// Listen addresses. DoTAddr is the DNS-over-TLS listener (default
 	// :853). PlainDNSAddr optionally serves unencrypted DNS (tests and
@@ -256,51 +266,123 @@ func (p *ProfileConfig) withDefaults() {
 	}
 }
 
-// Validate checks a profile for launch-blocking problems. It returns the
-// first error found; callers surface it verbatim (no silent failure).
+// Normalize trims surrounding whitespace from every free-text field
+// (and from list entries). Pasted values routinely carry leading or
+// trailing spaces; before v0.25.3 a single leading space in the
+// gateway domain made the whole save fail validation. The server
+// calls this on every save, the child inherits clean values.
+func (p *ProfileConfig) Normalize() {
+	p.Name = strings.TrimSpace(p.Name)
+	p.Domain = strings.TrimSpace(p.Domain)
+	p.GatewayIP = strings.TrimSpace(p.GatewayIP)
+	p.CNUpstreamDoH = strings.TrimSpace(p.CNUpstreamDoH)
+	p.CNUpstreamDoHBackup = strings.TrimSpace(p.CNUpstreamDoHBackup)
+	p.ForeignUpstream = strings.TrimSpace(p.ForeignUpstream)
+	p.ForeignUpstreamBackup = strings.TrimSpace(p.ForeignUpstreamBackup)
+	p.ExitChainAddr = strings.TrimSpace(p.ExitChainAddr)
+	p.ExitNodeLink = strings.TrimSpace(p.ExitNodeLink)
+	p.ExitRepoEntryName = strings.TrimSpace(p.ExitRepoEntryName)
+	p.DoTAddr = strings.TrimSpace(p.DoTAddr)
+	p.PlainDNSAddr = strings.TrimSpace(p.PlainDNSAddr)
+	p.TakeoverAddr = strings.TrimSpace(p.TakeoverAddr)
+	p.CertFile = strings.TrimSpace(p.CertFile)
+	p.KeyFile = strings.TrimSpace(p.KeyFile)
+	p.ProbeURL = strings.TrimSpace(p.ProbeURL)
+	trimList := func(in []string) []string {
+		out := in[:0]
+		for _, s := range in {
+			if s = strings.TrimSpace(s); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	p.ClientCIDRs = trimList(p.ClientCIDRs)
+	p.CustomDirect = trimList(p.CustomDirect)
+	p.CustomProxy = trimList(p.CustomProxy)
+}
+
+// Validate checks a profile for launch-blocking problems. It returns
+// the first error found; callers surface it verbatim (no silent
+// failure), so messages are written for the operator, in Chinese:
+// they say which field is wrong and what it should look like. (Until
+// v0.25.3 these were English internals like "gateway_ip %q is not an
+// IPv4 address", which the panel showed to the admin as-is.)
 func (p ProfileConfig) Validate() error {
 	p.withDefaults()
 	if p.Domain == "" {
-		return fmt.Errorf("cellgw: gateway domain is empty (a public A record for it must point at this node)")
+		return fmt.Errorf("网关域名没有填：请填一个域名（如 gw.example.com），并确认它的 A 记录指向本节点")
 	}
-	if strings.Contains(p.Domain, "://") || strings.ContainsAny(p.Domain, "/ ") {
-		return fmt.Errorf("cellgw: gateway domain %q is not a bare hostname", p.Domain)
+	if strings.Contains(p.Domain, "://") || strings.ContainsAny(p.Domain, "/ ") ||
+		strings.Contains(p.Domain, ":") || !strings.Contains(p.Domain, ".") {
+		return fmt.Errorf("网关域名 %q 格式不对：只填纯域名（如 gw.example.com），不要带 https://、路径、端口或空格", p.Domain)
 	}
 	if p.GatewayIP != "" {
 		ip := net.ParseIP(p.GatewayIP)
 		if ip == nil || ip.To4() == nil {
-			return fmt.Errorf("cellgw: gateway_ip %q is not an IPv4 address", p.GatewayIP)
+			return fmt.Errorf("网关公网 IP %q 不是 IPv4 地址：请填数字形式的 IP（如 203.0.113.10），或留空让系统自动使用节点地址", p.GatewayIP)
 		}
 	}
 	for _, c := range p.ClientCIDRs {
 		if _, _, err := net.ParseCIDR(c); err != nil {
-			return fmt.Errorf("cellgw: client_cidr %q: %v", c, err)
+			return fmt.Errorf("来源白名单 %q 不是合法的网段：请按 CIDR 格式填写，如 203.0.113.0/24", c)
 		}
 	}
 	if p.Enabled && !p.ObserveOnly && len(p.ClientCIDRs) == 0 {
-		return fmt.Errorf("cellgw: enabled with an empty client whitelist would refuse everyone; add carrier NAT ranges or set observe_only")
+		return fmt.Errorf("网关已启用但来源白名单是空的，这样谁都连不上：请填写运营商 NAT 网段（如 223.104.0.0/16），或先开启观察模式")
+	}
+	if u, err := url.Parse(p.CNUpstreamDoH); err != nil || u.Scheme != "https" || u.Host == "" {
+		return fmt.Errorf("国内上游 DoH %q 格式不对：应为 https:// 开头的 DoH 地址，如 https://dns.alidns.com/dns-query", p.CNUpstreamDoH)
+	}
+	if p.CNUpstreamDoHBackup != "" {
+		if u, err := url.Parse(p.CNUpstreamDoHBackup); err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("备用国内上游 DoH %q 格式不对：应为 https:// 开头的 DoH 地址，如 https://doh.pub/dns-query", p.CNUpstreamDoHBackup)
+		}
+	}
+	if !validHostPort(p.ForeignUpstream) {
+		return fmt.Errorf("国外上游 DNS %q 格式不对：应为 host:port，如 8.8.8.8:53", p.ForeignUpstream)
+	}
+	if p.ForeignUpstreamBackup != "" && !validHostPort(p.ForeignUpstreamBackup) {
+		return fmt.Errorf("备用国外上游 DNS %q 格式不对：应为 host:port，如 1.1.1.1:53", p.ForeignUpstreamBackup)
 	}
 	switch p.ExitKind {
 	case ExitDirect:
 	case ExitChain:
 		if p.ExitChainAddr == "" {
-			return fmt.Errorf("cellgw: exit_kind=chain needs exit_chain_addr (SOCKS5 host:port)")
+			return fmt.Errorf("出口选择了「中转链」，但没有填 SOCKS5 入口地址（格式 host:port，如 127.0.0.1:11080）")
+		}
+		if !validHostPort(p.ExitChainAddr) {
+			return fmt.Errorf("中转链 SOCKS5 地址 %q 格式不对：应为 host:port，如 127.0.0.1:11080", p.ExitChainAddr)
 		}
 	case ExitSingBox:
 		if p.ExitNodeLink == "" {
-			return fmt.Errorf("cellgw: exit_kind=singbox needs exit_node_link")
+			return fmt.Errorf("出口选择了「节点链接」，但链接没有填")
 		}
 	case ExitRepo:
 		// Panel-side selection only — the server resolves it to
 		// singbox + snapshot link before anything is stored or pushed.
-		return fmt.Errorf("cellgw: exit_kind=repo must be resolved by the server before dispatch")
+		return fmt.Errorf("出口「落地仓库」还没有在服务端解析成链接（内部状态异常），请重新保存一次配置")
 	default:
-		return fmt.Errorf("cellgw: unknown exit_kind %q", p.ExitKind)
+		return fmt.Errorf("出口类型 %q 不认识，请重新选择出口", p.ExitKind)
 	}
 	if p.CertFile == "" || p.KeyFile == "" {
-		return fmt.Errorf("cellgw: cert_file/key_file are required for the DoT listener")
+		return fmt.Errorf("证书或私钥文件路径没有填：DoT 监听必须有证书，请在「高级设置」里填节点本地的证书与私钥文件路径")
 	}
 	return nil
+}
+
+// validHostPort reports whether s is host:port with a numeric port.
+func validHostPort(s string) bool {
+	_, port, err := net.SplitHostPort(s)
+	if err != nil || port == "" {
+		return false
+	}
+	for _, r := range port {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // ProbeIntervalDur / assocWindow are the duration views of the int fields.

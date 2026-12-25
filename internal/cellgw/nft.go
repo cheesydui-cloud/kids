@@ -82,7 +82,7 @@ func dotPort(cfg ProfileConfig) (int, error) {
 func RenderRules(cfg ProfileConfig) (string, error) {
 	cfg.withDefaults()
 	if cfg.GatewayIP == "" {
-		return "", fmt.Errorf("gateway_ip is empty")
+		return "", fmt.Errorf("网关公网 IP 为空（节点对外地址未知，无法生成接管规则）")
 	}
 	tp, err := takeoverPort(cfg)
 	if err != nil {
@@ -209,7 +209,7 @@ func CheckConflicts(cfg ProfileConfig, existingListenPorts map[int]string) (bloc
 		}
 	}
 	if cfg.GatewayIP == "" {
-		blocking = append(blocking, PortConflict{Port: 0, Reason: "gateway_ip is empty (node relay host unknown)"})
+		blocking = append(blocking, PortConflict{Port: 0, Reason: "网关公网 IP 为空（节点对外地址未知）"})
 	}
 	return blocking, warnings
 }

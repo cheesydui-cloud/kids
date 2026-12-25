@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -318,11 +319,39 @@ func (s *Service) watchRestoreRequests(ctx context.Context) {
 	}
 }
 
-// ParseGatewayIP is a tiny helper for the agent: the first non-loopback
-// IPv4 of a host string, or "" — used when filling GatewayIP.
+// LookupIPFunc resolves a hostname to IPs; a package variable so tests
+// can stub DNS (production code paths must never depend on real DNS
+// being reachable from a unit test).
+var LookupIPFunc = net.LookupIP
+
+// ParseGatewayIP resolves a host string to the IPv4 the gateway should
+// answer with: the string itself when it already is an IPv4 literal,
+// otherwise the first non-loopback IPv4 from resolving it as a DNS
+// name. "" when neither works. Used when filling GatewayIP from a
+// node's relay host, which by design may be a stable domain (the
+// panel's "auto" value) rather than an IP — stuffing the domain itself
+// into GatewayIP is exactly the v0.25.2 bug this replaces.
 func ParseGatewayIP(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
 	if ip := net.ParseIP(s); ip != nil {
-		return ip.To4().String()
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String()
+		}
+		return ""
+	}
+	ips, err := LookupIPFunc(s)
+	if err != nil {
+		return ""
+	}
+	for _, ip := range ips {
+		v4 := ip.To4()
+		if v4 == nil || v4.IsLoopback() {
+			continue
+		}
+		return v4.String()
 	}
 	return ""
 }

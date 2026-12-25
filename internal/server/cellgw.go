@@ -172,6 +172,11 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, "配置 JSON 无法解析: "+err.Error())
 			return
 		}
+		// Trim pasted whitespace everywhere first (v0.25.3): a stray
+		// leading space in the domain used to fail the whole save.
+		for i := range cfg.Profiles {
+			cfg.Profiles[i].Normalize()
+		}
 		// "落地仓库" exits are resolved to their sing-box snapshot
 		// BEFORE validation/storage: what gets stored (and pushed) is
 		// the resolved document, so the stored config is exactly what
@@ -184,14 +189,37 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		// Hand-pasted sing-box links are parse-checked NOW, with an
+		// operator-readable Chinese reason, instead of failing later
+		// on the node where the admin cannot see the real cause.
+		for i := range cfg.Profiles {
+			p := &cfg.Profiles[i]
+			if p.ExitKind == cellgw.ExitSingBox && p.ExitRepoEntryID == 0 && p.ExitNodeLink != "" {
+				if _, err := cellgw.SingBoxConfigJSON(p.ExitNodeLink, "127.0.0.1:1080"); err != nil {
+					log.Printf("cellgw: node %d exit link rejected: %v", id, err)
+					jsonErr(w, http.StatusBadRequest, "节点链接解析失败："+cellgwLinkErrorCN(err))
+					return
+				}
+			}
+		}
 		// Re-marshal the (possibly rewritten) document for storage.
 		if out, err := json.Marshal(cfg); err == nil {
 			req.Config = out
 		}
 		for _, p := range cfg.Profiles {
 			pp := p
-			if pp.GatewayIP == "" && node.RelayHost != "" {
-				pp.GatewayIP = node.RelayHost
+			// "Auto" GatewayIP: validate against the IPv4 the node
+			// will actually use, resolved through the shared helper.
+			// NEVER copy node.RelayHost in raw — it is legitimately
+			// a domain (v0.25.3 root cause: the raw copy put the
+			// node's relay domain into gateway_ip and validation
+			// then rejected the program's own value). When nothing
+			// resolves, the field stays empty (a valid state; the
+			// agent resolves its own address at launch).
+			if pp.GatewayIP == "" {
+				if ip, _, _ := resolveCellgwGatewayIP(node, ""); ip != "" {
+					pp.GatewayIP = ip
+				}
 			}
 			if err := pp.Validate(); err != nil {
 				jsonErr(w, http.StatusBadRequest, err.Error())
@@ -310,10 +338,16 @@ func (s *Server) apiCellgwProfileDownload(w http.ResponseWriter, r *http.Request
 	}
 	gatewayIP := prof.GatewayIP
 	if gatewayIP == "" {
-		gatewayIP = node.RelayHost
+		// Same auto resolution as everywhere else (v0.25.3): the
+		// relay host may be a domain — resolve it, never use it raw.
+		gatewayIP, _, _ = resolveCellgwGatewayIP(node, "")
 	}
-	if prof.Domain == "" || net.ParseIP(gatewayIP) == nil {
-		jsonErr(w, http.StatusBadRequest, "网关域名或入口机公网 IP 未配置")
+	if prof.Domain == "" {
+		jsonErr(w, http.StatusBadRequest, "网关域名还没有填，无法生成描述文件")
+		return
+	}
+	if net.ParseIP(gatewayIP) == nil {
+		jsonErr(w, http.StatusBadRequest, "网关公网 IP 还定不下来：节点地址是域名且暂时解析不出 IPv4，请先在网关卡里手填「网关公网 IP」再下载")
 		return
 	}
 	body := buildMobileconfig(prof.Domain, gatewayIP, variant)

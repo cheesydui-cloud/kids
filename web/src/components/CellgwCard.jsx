@@ -42,6 +42,8 @@ const PROFILE_DEFAULTS = {
   cf_zone_name: '',
   cf_record_ip: '',
   cf_record_synced_at: 0,
+  cf_record_ip_source: '',
+  cf_record_ip_host: '',
   dot_addr: ':853',
   takeover_addr: '127.0.0.1:15001',
   cert_file: '',
@@ -87,6 +89,14 @@ function Field({ label, hint, children }) {
 
 const lines = (arr) => (arr || []).join('\n')
 const parseLines = (s) => (s || '').split('\n').map(x => x.trim()).filter(Boolean)
+
+// CF 同步时 A 记录值的来源（服务端 resolveCellgwGatewayIP 的口径）。
+function cfIPSourceText(source, host) {
+  if (source === 'manual') return '手填的网关公网 IP'
+  if (source === 'node') return '节点上报 IP'
+  if (source === 'resolved') return host ? `由域名 ${host} 解析` : '由节点域名解析'
+  return ''
+}
 
 // CellgwCard is the node-detail「蜂窝网关」card: config form + live status
 // for the per-node cellular gateway (cellgw). Phase 1 is self-use only —
@@ -179,8 +189,9 @@ export default function CellgwCard({ nodeId }) {
         domain: r.domain,
         cf_zone_id: zone.id, cf_zone_name: zone.name,
         cf_record_ip: r.ip, cf_record_synced_at: r.synced_at,
+        cf_record_ip_source: r.ip_source || '', cf_record_ip_host: r.ip_host || '',
       }))
-      toast(`已同步：${r.domain} → ${r.ip}（记得保存配置，域名才会下发）`)
+      toast(`已同步：${r.domain} → ${r.ip}${r.ip_source_cn ? `（${r.ip_source_cn}）` : ''}（记得保存配置，域名才会下发）`)
       setCfOpen(false)
     } catch (e) {
       toast(e.message || 'Cloudflare 同步失败', 'error')
@@ -224,6 +235,13 @@ export default function CellgwCard({ nodeId }) {
       custom_direct: parseLines(f.custom_direct_text),
       custom_proxy: parseLines(f.custom_proxy_text),
     }
+    // 粘贴带进来的首尾空格在前端先去掉（服务端还会再 Normalize 一遍）：
+    // 一个前导空格曾经让整次保存被校验拒掉。
+    for (const k of ['name', 'domain', 'gateway_ip', 'cn_upstream_doh', 'cn_upstream_doh_backup',
+      'foreign_upstream', 'foreign_upstream_backup', 'exit_chain_addr', 'exit_node_link',
+      'exit_repo_entry_name', 'dot_addr', 'takeover_addr', 'cert_file', 'key_file', 'probe_url']) {
+      if (typeof prof[k] === 'string') prof[k] = prof[k].trim()
+    }
     //「落地仓库」is an input mode: stored as a sing-box link exit whose
     // link the server re-resolves from the repo entry at save time.
     if (f.exit_kind === 'repo') {
@@ -234,8 +252,8 @@ export default function CellgwCard({ nodeId }) {
       if (f.exit_kind !== 'singbox') prof.exit_node_link = prof.exit_node_link || ''
     }
     const doc = { ...(f._doc || {}) }
-    doc.singbox_version = f._sb_version || ''
-    doc.singbox_sha256 = f._sb_sha256 || ''
+    doc.singbox_version = (f._sb_version || '').trim()
+    doc.singbox_sha256 = (f._sb_sha256 || '').trim()
     const profiles = [...(doc.profiles || [])]
     if (profiles.length) profiles[0] = prof
     else profiles.push(prof)
@@ -405,7 +423,7 @@ export default function CellgwCard({ nodeId }) {
           </div>
           {f.cf_record_ip && (
             <p className="mt-1.5 mb-0 text-[12px] text-ink-mut">
-              CF 已同步：A 记录 → <span className="font-mono">{f.cf_record_ip}</span>{f.cf_record_synced_at ? ` · ${fmtTime(f.cf_record_synced_at)}` : ''}{f.cf_zone_name ? `（${f.cf_zone_name}）` : ''}
+              CF 已同步：A 记录 → <span className="font-mono">{f.cf_record_ip}</span>{cfIPSourceText(f.cf_record_ip_source, f.cf_record_ip_host) ? ` · 来源：${cfIPSourceText(f.cf_record_ip_source, f.cf_record_ip_host)}` : ''}{f.cf_record_synced_at ? ` · ${fmtTime(f.cf_record_synced_at)}` : ''}{f.cf_zone_name ? `（${f.cf_zone_name}）` : ''}
             </p>
           )}
         </Field>
