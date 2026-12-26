@@ -153,7 +153,10 @@ func TestCellgwEnableACMEWithStoredCertPasses(t *testing.T) {
 	if err := db.SetSetting(d, cellgwACMECertSetting(n.ID), certPEM); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.SetSetting(d, cellgwACMEKeySetting(n.ID), keyPEM); err != nil {
+	// Production stores the key through SetSettingSecret (encrypted
+	// since v0.25.16); this fixture originally used plain SetSetting,
+	// which masked the v0.25.23 delivery bug. Keep it production-shaped.
+	if err := db.SetSettingSecret(d, cellgwACMEKeySetting(n.ID), keyPEM); err != nil {
 		t.Fatal(err)
 	}
 	prof := repoBaseProfile()

@@ -117,7 +117,12 @@ func (h *Hub) buildCellgwPush(nodeID int64, enabled bool, raw string) wsproto.Ce
 			continue
 		}
 		certPEM, _ := db.GetSetting(h.DB, cellgwACMECertSetting(nodeID))
-		keyPEM, _ := db.GetSetting(h.DB, cellgwACMEKeySetting(nodeID))
+		// The key is a B2 secret (cellgw.acme.key.* prefix): stored
+		// AES-GCM encrypted (senc1: envelope) since v0.25.16, so it MUST
+		// be read through GetSettingSecret. Plain GetSetting shipped the
+		// ciphertext to the agent, whose pair check failed with
+		// "tls: failed to find any PEM data in key input" (v0.25.23).
+		keyPEM, _ := db.GetSettingSecret(h.DB, cellgwACMEKeySetting(nodeID))
 		if certPEM != "" && keyPEM != "" {
 			push.CertPEM, push.KeyPEM = certPEM, keyPEM
 		}
