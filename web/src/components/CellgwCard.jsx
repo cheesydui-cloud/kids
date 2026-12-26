@@ -517,6 +517,16 @@ export default function CellgwCard({ nodeId }) {
                 : <span className="text-rose-700 dark:text-rose-300">进程不在（已退出）</span>}
                 {(child.singbox_restarts || 0) > 0 ? ` · 已重启 ${child.singbox_restarts} 次` : ''}</>
             )}
+            {Array.isArray(child.singbox_log_tail) && child.singbox_log_tail.length > 0 && (
+              <details className="mt-1.5">
+                <summary className="cursor-pointer text-[12.5px] text-ink-mut select-none">sing-box 日志（最近 {child.singbox_log_tail.length} 行）</summary>
+                <ul className="mt-1.5 mb-1 pl-0 list-none space-y-0.5">
+                  {child.singbox_log_tail.map((line, i) => (
+                    <li key={i} className="font-mono text-[11.5px] leading-snug break-all text-ink-mut">{line}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </div>
           <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
             查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 兜底直答 {counters.direct_fallback ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管到达 {counters.takeover_arrived ?? 0} · 接管成功 {counters.takeover_conns ?? 0} · 白名单拒绝 {counters.takeover_refused_source ?? 0} · 无目标拒绝 {counters.takeover_no_target ?? 0} · 拨号失败 {counters.takeover_dial_failures ?? 0} · 上限拒绝 {counters.takeover_refused_limit ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)} · DoT 连接 {counters.dot_conns ?? 0} · TLS 握手失败 {counters.dot_handshake_failures ?? 0}

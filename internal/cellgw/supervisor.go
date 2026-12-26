@@ -30,6 +30,90 @@ type Supervisor struct {
 	restarts int
 	lastExit string
 	running  bool
+	tail     *lineRing
+
+	doneOnce sync.Once
+	doneCh   chan struct{}
+}
+
+// logTailLines bounds the child-output tail a Supervisor keeps
+// (v0.25.11): enough lines to contain a sing-box dial failure and
+// the warnings around it, small enough to ride in every status
+// report. logTailLineMax truncates a single line so one pathological
+// line cannot crowd the rest out.
+const (
+	logTailLines   = 30
+	logTailLineMax = 400
+)
+
+// lineRing is a bounded FIFO of child output lines, newest last.
+type lineRing struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (r *lineRing) add(line string) {
+	line = strings.TrimSuffix(line, "\r")
+	if rs := []rune(line); len(rs) > logTailLineMax {
+		line = string(rs[:logTailLineMax]) + "…"
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.lines = append(r.lines, line)
+	if len(r.lines) > logTailLines {
+		r.lines = append([]string(nil), r.lines[len(r.lines)-logTailLines:]...)
+	}
+}
+
+func (r *lineRing) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.lines) == 0 {
+		return nil
+	}
+	return append([]string(nil), r.lines...)
+}
+
+func (s *Supervisor) tailRing() *lineRing {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.tail == nil {
+		s.tail = &lineRing{}
+	}
+	return s.tail
+}
+
+// LogTail returns the child's most recent stdout/stderr lines
+// (oldest first, at most logTailLines). It exists because the
+// child's own diagnostics — e.g. WHY sing-box refused a vless dial —
+// otherwise live only in the agent's log file, which the panel (and
+// therefore the operator) can never see: the SOCKS layer reports a
+// bare "general SOCKS server failure" and the real reason dies with
+// the log. Only output LINES are kept, never the child's argv or
+// generated config contents.
+func (s *Supervisor) LogTail() []string {
+	s.mu.Lock()
+	tail := s.tail
+	s.mu.Unlock()
+	if tail == nil {
+		return nil
+	}
+	return tail.snapshot()
+}
+
+// Done returns a channel closed when Run returns. It changes no
+// supervision behaviour; it exists so a caller that must join the
+// supervisor (a shutdown path, or a test about to remove the child's
+// working directory) can wait for the real exit instead of assuming
+// cancel() was enough. Run must be called at most once per
+// Supervisor, as before.
+func (s *Supervisor) Done() <-chan struct{} {
+	return s.doneChan()
+}
+
+func (s *Supervisor) doneChan() chan struct{} {
+	s.doneOnce.Do(func() { s.doneCh = make(chan struct{}) })
+	return s.doneCh
 }
 
 func (s *Supervisor) logf(format string, args ...any) {
@@ -63,6 +147,7 @@ func (s *Supervisor) LastExit() string {
 
 // Run blocks until ctx is cancelled, supervising the child.
 func (s *Supervisor) Run(ctx context.Context) {
+	defer close(s.doneChan())
 	backoff := time.Second
 	for {
 		if ctx.Err() != nil {
@@ -105,8 +190,12 @@ func (s *Supervisor) runOnce(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, s.Args[0], s.Args[1:]...)
 	cmd.Env = append(os.Environ(), s.Env...)
 	cmd.Dir = s.Dir
-	cmd.Stdout = &logWriter{logf: s.logf, tag: "stdout"}
-	cmd.Stderr = &logWriter{logf: s.logf, tag: "stderr"}
+	ring := s.tailRing()
+	sink := func(line string) { ring.add(line) }
+	stdoutW := &logWriter{logf: s.logf, tag: "stdout", sink: sink}
+	stderrW := &logWriter{logf: s.logf, tag: "stderr", sink: sink}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
@@ -127,6 +216,11 @@ func (s *Supervisor) runOnce(ctx context.Context) error {
 	for {
 		select {
 		case err := <-done:
+			// cmd.Wait has drained both pipes by now; emit any
+			// trailing partial line (a crash message with no final
+			// newline is exactly the line the tail exists for).
+			stdoutW.flush()
+			stderrW.flush()
 			return err
 		case <-watchdog:
 			rss := processRSSMB(cmd.Process.Pid)
@@ -159,7 +253,15 @@ func processRSSMB(pid int) int {
 type logWriter struct {
 	logf func(string, ...any)
 	tag  string
+	sink func(string) // optional: receives each completed line (raw)
 	buf  strings.Builder
+}
+
+func (w *logWriter) emit(line string) {
+	w.logf("%s: %s", w.tag, line)
+	if w.sink != nil {
+		w.sink(line)
+	}
 }
 
 func (w *logWriter) Write(p []byte) (int, error) {
@@ -170,9 +272,19 @@ func (w *logWriter) Write(p []byte) (int, error) {
 		if i < 0 {
 			break
 		}
-		w.logf("%s: %s", w.tag, s[:i])
+		w.emit(s[:i])
 		w.buf.Reset()
 		w.buf.WriteString(s[i+1:])
 	}
 	return len(p), nil
+}
+
+// flush emits a trailing partial line (no newline yet). Called once
+// the child has exited and its pipes are drained.
+func (w *logWriter) flush() {
+	if w.buf.Len() == 0 {
+		return
+	}
+	w.emit(w.buf.String())
+	w.buf.Reset()
 }

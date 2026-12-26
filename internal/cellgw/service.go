@@ -49,7 +49,14 @@ type Status struct {
 	SingBoxRunning  bool   `json:"singbox_running,omitempty"`
 	SingBoxRestarts int    `json:"singbox_restarts,omitempty"`
 	SingBoxError    string `json:"singbox_error,omitempty"`
-	LastError       string `json:"last_error,omitempty"`
+	// SingBoxLogTail is sing-box's own recent output (v0.25.11,
+	// last ~30 lines, oldest first), sampled on every status write.
+	// It runs parallel to Events: Events holds the gateway's own
+	// narration of failures, this holds the child's own words —
+	// a failed vless dial's real reason (unreachable landing,
+	// REALITY rejection, timeout) exists only in the latter.
+	SingBoxLogTail []string `json:"singbox_log_tail,omitempty"`
+	LastError      string   `json:"last_error,omitempty"`
 }
 
 // Service is one cellgw child process: DNS servers + takeover proxy +
@@ -283,6 +290,7 @@ func (s *Service) statusLoop(ctx context.Context) {
 			st.SingBoxRunning = sbRunning
 			st.SingBoxRestarts = sbRestarts
 			st.SingBoxError = sbError
+			st.SingBoxLogTail = s.singbox.LogTail()
 		}
 		s.mu.Lock()
 		s.status = st

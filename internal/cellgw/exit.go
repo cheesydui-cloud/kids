@@ -88,6 +88,19 @@ func (x *SingBoxExit) Liveness() (running bool, restarts int, lastExit string) {
 	return x.sup.Running(), x.sup.Restarts(), x.sup.LastExit()
 }
 
+// LogTail returns sing-box's own most recent output lines
+// (v0.25.11). When a vless dial fails, the SOCKS client only ever
+// sees "general SOCKS server failure"; the actual reason — landing
+// unreachable, REALITY handshake rejected, timeout — is written by
+// sing-box to its own stderr, which this surfaces into the status
+// report so the panel can show it next to the liveness line.
+func (x *SingBoxExit) LogTail() []string {
+	if x == nil || x.sup == nil {
+		return nil
+	}
+	return x.sup.LogTail()
+}
+
 // SingBoxConfigJSON renders the sing-box config for a share link.
 // Supported links: ss:// (SIP002), vmess://, vless:// (incl.
 // REALITY), trojan://, hysteria2:// / hy2://, tuic://, socks5://,

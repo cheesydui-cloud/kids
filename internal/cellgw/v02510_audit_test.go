@@ -358,11 +358,27 @@ func TestV02510SingBoxCrashLoopSurfacesInStatus(t *testing.T) {
 	}
 	svc := linkService(t, "trojan://pw@203.0.113.42:443?sni=t.example.com#x", bin)
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	if _, _, err := svc.buildExit(ctx); err != nil {
+		cancel()
 		t.Fatalf("buildExit: %v", err)
 	}
-	go svc.statusLoop(ctx)
+	statusDone := make(chan struct{})
+	go func() {
+		defer close(statusDone)
+		svc.statusLoop(ctx)
+	}()
+	// Join both background loops before returning (v0.25.11 flake
+	// fix): cancel() alone only signals — statusLoop performs one
+	// final status.json write on ctx.Done and the supervisor may be
+	// mid-restart, so t.TempDir's RemoveAll cleanup raced both and
+	// intermittently failed with "directory not empty" under load.
+	defer func() {
+		cancel()
+		<-statusDone
+		if svc.singbox != nil && svc.singbox.sup != nil {
+			<-svc.singbox.sup.Done()
+		}
+	}()
 	// The panel sees the child's status.json (written by the status
 	// loop every 10s), so assert on THAT document, not on the
 	// in-memory snapshot — the supervisor's first restart lands
