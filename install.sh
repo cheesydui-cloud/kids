@@ -524,9 +524,49 @@ ensure_runtime_deps() {
   die "缺少依赖: ${need[*]}。请先用系统包管理器安装后再跑本脚本"
 }
 
+# Resumable download: dl_resume <url> <dest> [extra curl args...]
+#
+# Domestic links to the overseas panel/release CDN reset mid-transfer all
+# the time (observed: HTTP/2 stream cut at 15.4%, then the old one-shot
+# curl died and the install was stuck forever). Two ingredients make the
+# download survive that:
+#   --http1.1  avoids the HTTP/2 stream-reset failure mode entirely;
+#   -C -       resumes from the bytes already on disk.
+# The retry loop must live HERE, not in curl: curl's own --retry restarts
+# every attempt at byte 0 even with -C - (verified against a mock server
+# that cuts the first transfer — all 11 internal retries sent no Range
+# header), while a FRESH curl invocation stats the existing file and
+# sends Range. So: up to 10 fresh invocations, 3s apart, any error
+# retried — same coverage --retry-all-errors was meant to give, except
+# progress is never thrown away.
+# Resume is only safe because every caller SHA256-verifies the result:
+# if the pre-existing bytes were a stale/corrupt prefix, the hash check
+# fails and the caller deletes the file and re-downloads from scratch.
+dl_resume() {
+  local url="$1" dest="$2"
+  shift 2
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fL --http1.1 -C - --connect-timeout 20 --progress-bar \
+        "$@" "$url" -o "$dest"; then
+      return 0
+    fi
+    if [[ "$attempt" -lt 10 ]]; then
+      echo "    下载中断（第 ${attempt} 次尝试），3 秒后断点续传…" >&2
+      sleep 3
+    fi
+  done
+  return 1
+}
+
 # Verify dest against SHA256SUMS for $asset. dest may be renamed (we always
 # save as nft-agent / nft-server); compare hashes by the published asset name.
-# Echoes the file sha256 hex.
+# Echoes the file sha256 hex. Returns 1 (instead of dying) on a checksum
+# mismatch so the caller can delete the file and re-download from scratch
+# once — a resumed download can splice onto stale bytes, and only a full
+# re-download distinguishes "bad splice" from "bad source". Structural
+# problems (no file, no SHA256SUMS entry, strict mode without SHA256SUMS)
+# still die immediately.
 verify_asset() {
   local base="$1" asset="$2" dest="$3" strictness="${4:-strict}"
   local ddir expected actual
@@ -540,7 +580,8 @@ verify_asset() {
     fi
     actual="$(sha256sum "$dest" | awk '{print $1}')"
     if [[ "$actual" != "$expected" ]]; then
-      die "sha256 校验失败: $asset（期望 ${expected:0:12}…，实际 ${actual:0:12}…）"
+      echo "    sha256 校验失败: $asset（期望 ${expected:0:12}…，实际 ${actual:0:12}…）" >&2
+      return 1
     fi
   elif [[ "$strictness" == "strict" ]]; then
     die "未取到 SHA256SUMS：必须强校验，拒绝裸跑（检查网络/代理或稍后重试）"
@@ -551,12 +592,24 @@ verify_asset() {
 }
 
 # Download one release asset through the proxy and strong-verify it.
+# A checksum failure after a resumed download may mean the resume spliced
+# onto stale bytes: delete and re-download from scratch ONCE before
+# giving up — never install a file that failed verification.
 fetch_and_verify() {
   local base="$1" asset="$2" dest="$3" strictness="${4:-strict}"
-  curl -fL --retry 5 --retry-delay 2 --connect-timeout 20 --progress-bar \
-    "$base/$asset" -o "$dest" \
-    || die "下载失败: $base/$asset"
-  verify_asset "$base" "$asset" "$dest" "$strictness"
+  local try
+  for try in 1 2; do
+    if [[ "$try" -eq 2 ]]; then
+      echo "    校验未过，删除 $asset 后全量重下一次" >&2
+      rm -f "$dest"
+    fi
+    dl_resume "$base/$asset" "$dest" \
+      || die "下载失败: $base/$asset"
+    if verify_asset "$base" "$asset" "$dest" "$strictness"; then
+      return 0
+    fi
+  done
+  die "sha256 校验失败（全量重下后仍不过）: $asset"
 }
 
 # Agent install: pull nft-agent from the panel itself. Nodes that can reach
@@ -573,18 +626,33 @@ download_agent_from_panel() {
   esac
   panel="${panel%/}"
   note "    从面板下载 $panel/v1/binary?arch=$HOST_GOARCH" >&2
-  curl -fL --retry 5 --retry-delay 2 --connect-timeout 20 --progress-bar \
-    -D "$hdr" "$panel/v1/binary?arch=$HOST_GOARCH" -o "$dest" \
-    || die "从面板下载 nft-agent 失败（请确认本机能访问面板，且面板已升级到 v0.1.4+）"
-  size="$(wc -c < "$dest" | tr -d ' ')"
-  if [[ -z "$size" || "$size" -lt 1048576 ]]; then
-    die "面板返回的不是 agent 二进制（${size:-0} bytes）。请先升级面板后再装节点"
-  fi
-  want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
-  actual="$(sha256sum "$dest" | awk '{print $1}')"
-  if [[ -n "$want" && "$actual" != "$want" ]]; then
-    die "sha256 校验失败: 面板声明 ${want:0:12}…，实际 ${actual:0:12}…"
-  fi
+  # Resumable download (see dl_resume). The panel declares the binary's
+  # hash in the X-SHA256 response header; if the check fails after a
+  # resumed download, the resume may have spliced onto stale bytes —
+  # delete and re-download from scratch ONCE, and never install a file
+  # that failed verification.
+  local try
+  for try in 1 2; do
+    if [[ "$try" -eq 2 ]]; then
+      echo "    校验未过，删除后全量重下一次" >&2
+      rm -f "$dest"
+    fi
+    dl_resume "$panel/v1/binary?arch=$HOST_GOARCH" "$dest" -D "$hdr" \
+      || die "从面板下载 nft-agent 失败（请确认本机能访问面板，且面板已升级到 v0.1.4+）"
+    size="$(wc -c < "$dest" | tr -d ' ')"
+    if [[ -z "$size" || "$size" -lt 1048576 ]]; then
+      die "面板返回的不是 agent 二进制（${size:-0} bytes）。请先升级面板后再装节点"
+    fi
+    want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+    actual="$(sha256sum "$dest" | awk '{print $1}')"
+    if [[ -z "$want" || "$actual" == "$want" ]]; then
+      break
+    fi
+    if [[ "$try" -eq 2 ]]; then
+      die "sha256 校验失败: 面板声明 ${want:0:12}…，实际 ${actual:0:12}…"
+    fi
+    echo "    sha256 校验失败: 面板声明 ${want:0:12}…，实际 ${actual:0:12}…" >&2
+  done
   ver="$(awk 'BEGIN{IGNORECASE=1} /^X-Agent-Version:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
   if [[ -n "$ver" ]]; then
     release_tag="$ver"
@@ -595,23 +663,33 @@ download_agent_from_panel() {
 # Download nft-server / nft-agent for this host arch, trying suffixed names first.
 download_role_binary() {
   local base="$1" kind="$2" dest="$3"
-  local name size
+  local name size try
   for name in $(asset_candidates "$kind"); do
     note "    尝试 $name ..." >&2
-    rm -f "$dest"
-    if ! curl -fL --retry 5 --retry-delay 2 --connect-timeout 20 --progress-bar \
-         "$base/$name" -o "$dest"; then
-      continue
-    fi
-    size="$(wc -c < "$dest" | tr -d ' ')"
-    # Proxies sometimes return 200 + HTML; real binaries are several MB.
-    if [[ -z "$size" || "$size" -lt 1048576 ]]; then
-      echo "    $name 体积异常 (${size:-0} bytes)，换下一个候选" >&2
+    # A checksum failure after a resumed download may be a splice onto
+    # stale bytes: delete and re-download from scratch once (try 2)
+    # before giving up on this candidate — and never install a file
+    # that failed verification.
+    for try in 1 2; do
       rm -f "$dest"
-      continue
-    fi
-    verify_asset "$base" "$name" "$dest" strict
-    return 0
+      if ! dl_resume "$base/$name" "$dest"; then
+        break
+      fi
+      size="$(wc -c < "$dest" | tr -d ' ')"
+      # Proxies sometimes return 200 + HTML; real binaries are several MB.
+      if [[ -z "$size" || "$size" -lt 1048576 ]]; then
+        echo "    $name 体积异常 (${size:-0} bytes)，换下一个候选" >&2
+        rm -f "$dest"
+        break
+      fi
+      if verify_asset "$base" "$name" "$dest" strict; then
+        return 0
+      fi
+      if [[ "$try" -eq 2 ]]; then
+        die "sha256 校验失败（全量重下后仍不过）: $name"
+      fi
+      echo "    $name 校验未过，删除后全量重下一次" >&2
+    done
   done
   die "下载失败: 未找到 $kind（linux-$HOST_GOARCH）。请确认已发布对应架构的 release 产物"
 }

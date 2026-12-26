@@ -200,23 +200,62 @@ hdr="$tmp/hdr"
 bin="$tmp/nft-agent"
 url="$PANEL_URL/v1/binary?arch=$ARCH"
 
+# Resumable download: dl_resume <url> <dest> [extra curl args...]
+# Domestic links to the overseas panel reset mid-transfer (observed:
+# HTTP/2 stream cut at 15.4%, then the old one-shot curl died and the
+# install never finished). --http1.1 avoids the HTTP/2 stream-reset
+# failure mode; -C - resumes from the bytes already on disk. The retry
+# loop lives HERE, not in curl: curl's own --retry restarts every attempt
+# at byte 0 even with -C - (verified against a mock server that cuts the
+# first transfer — all internal retries sent no Range header), while a
+# FRESH curl invocation stats the existing file and sends Range. Up to
+# 10 fresh invocations, 3s apart, any error retried. Resume is only safe
+# because the result is SHA256-verified below against the panel's
+# X-SHA256 header; a failed check deletes the file and re-downloads from
+# scratch once — a spliced file is never installed.
+dl_resume() {
+  local url="$1" dest="$2"
+  shift 2
+  local attempt
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if curl -fL --http1.1 -C - --connect-timeout 20 --progress-bar \
+        "${CURL_TLS[@]}" "${CURL_PROXY[@]}" "$@" "$url" -o "$dest"; then
+      return 0
+    fi
+    if [[ "$attempt" -lt 10 ]]; then
+      note "下载中断（第 ${attempt} 次尝试），3 秒后断点续传…"
+      sleep 3
+    fi
+  done
+  return 1
+}
+
 note "[1/4] 从面板下载 nft-agent ($ARCH) ..."
 note "      $url"
-curl -fL --retry 5 --retry-delay 2 --connect-timeout 20 --progress-bar \
-  "${CURL_TLS[@]}" "${CURL_PROXY[@]}" -D "$hdr" "$url" -o "$bin" \
-  || die "从面板下载失败。请确认本机能访问 $PANEL_URL（或代理可达），且面板已升级到含节点安装接口的版本"
+for try in 1 2; do
+  if [[ "$try" -eq 2 ]]; then
+    note "校验未过，删除后全量重下一次"
+    rm -f "$bin"
+  fi
+  dl_resume "$url" "$bin" -D "$hdr" \
+    || die "从面板下载失败。请确认本机能访问 $PANEL_URL（或代理可达），且面板已升级到含节点安装接口的版本"
 
-size="$(wc -c < "$bin" | tr -d ' ')"
-if [[ -z "$size" || "$size" -lt 1048576 ]]; then
-  head -c 200 "$bin" >&2 || true
-  die "下载内容不是二进制（${size:-0} bytes）。面板可能还没准备好 agent，请先升级面板"
-fi
+  size="$(wc -c < "$bin" | tr -d ' ')"
+  if [[ -z "$size" || "$size" -lt 1048576 ]]; then
+    head -c 200 "$bin" >&2 || true
+    die "下载内容不是二进制（${size:-0} bytes）。面板可能还没准备好 agent，请先升级面板"
+  fi
 
-want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
-got="$(sha256sum "$bin" | awk '{print $1}')"
-if [[ -n "$want" && "$got" != "$want" ]]; then
-  die "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
-fi
+  want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+  got="$(sha256sum "$bin" | awk '{print $1}')"
+  if [[ -z "$want" || "$got" == "$want" ]]; then
+    break
+  fi
+  if [[ "$try" -eq 2 ]]; then
+    die "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
+  fi
+  note "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
+done
 ver="$(awk 'BEGIN{IGNORECASE=1} /^X-Agent-Version:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
 ver="${ver:-panel}"
 
