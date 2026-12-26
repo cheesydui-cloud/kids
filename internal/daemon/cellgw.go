@@ -861,6 +861,16 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 			}
 		}
 	}
+	// v0.25.12: report this machine's own UTC clock so the server can
+	// measure the node's clock skew against its receive time and put
+	// the number on the card (injected there as clock_skew_sec).
+	// REALITY handshakes carry a timestamp and the server side
+	// silently drops clients whose clock is minutes off — the
+	// standing suspect for the pilot node's vless EOFs — and until
+	// this field existed nothing anywhere in the chain could even
+	// SEE the node's clock, let alone compare it.
+	merged["agent_time_unix"] = time.Now().Unix()
+	dirty = true
 	if certDelivery != nil {
 		merged["cert_delivery"] = certDelivery
 		dirty = true

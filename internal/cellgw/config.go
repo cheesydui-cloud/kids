@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
@@ -178,6 +179,21 @@ type ProfileConfig struct {
 	ACMEIssuedAt     int64  `json:"acme_issued_at,omitempty"`
 	ACMECertNotAfter int64  `json:"acme_cert_not_after,omitempty"`
 	ACMEFingerprint  string `json:"acme_fingerprint,omitempty"`
+
+	// ProtectedPorts lists destination ports on the gateway IP that
+	// the takeover REDIRECT must NEVER swallow: the node's own
+	// services (SSH above all). nil = unset → DefaultProtectedPorts
+	// (just 22). A non-nil list REPLACES the default wholesale — so a
+	// list without 22 leaves SSH exposed to the takeover, which is
+	// why the panel precheck shouts about exactly that case
+	// (v0.25.12: until this field existed the redirect excluded only
+	// the DoT and takeover ports, so SSH to the gateway IP was
+	// redirected into the proxy; sshd speaks first, the proxy waits
+	// for a client first byte, and the connection died before the
+	// handshake — the operator was locked out of his own node).
+	// The DoT and takeover ports are always excluded on top of this
+	// list; they are not the operator's to un-protect.
+	ProtectedPorts []int `json:"protected_ports,omitempty"`
 
 	// Listen addresses. DoTAddr is the DNS-over-TLS listener (default
 	// :853). PlainDNSAddr optionally serves unencrypted DNS (tests and
@@ -397,6 +413,40 @@ func (p *ProfileConfig) Normalize() {
 	p.CustomProxy = trimList(p.CustomProxy)
 }
 
+// SSHPort is the one port whose takeover is an operator lockout,
+// named once so the renderer, the precheck and the tests agree.
+const SSHPort = 22
+
+// DefaultProtectedPorts is the protected set for a profile whose
+// ProtectedPorts was never set: SSH only. The agent process itself
+// has no public TCP listener to protect (its panel channel is an
+// outbound websocket, its local control socket is a unix socket), so
+// 22 is the one deterministic node service port.
+var DefaultProtectedPorts = []int{SSHPort}
+
+// EffectiveProtectedPorts returns the operator's protected set with
+// the nil-means-default rule applied, deduplicated and sorted (the
+// renderer needs a deterministic order for snapshot tests). The
+// result never includes the DoT/takeover ports — those are excluded
+// separately and unconditionally.
+func (p ProfileConfig) EffectiveProtectedPorts() []int {
+	src := p.ProtectedPorts
+	if src == nil {
+		src = DefaultProtectedPorts
+	}
+	seen := map[int]bool{}
+	out := make([]int, 0, len(src))
+	for _, n := range src {
+		if n <= 0 || n > 65535 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
 // CertSourceOrDefault returns the effective certificate source:
 // anything that is not CertSourceACME behaves as manual (the historic
 // default), so old stored configs keep working untouched.
@@ -452,6 +502,11 @@ func (p ProfileConfig) ValidateForSave() error {
 	for _, c := range p.ClientCIDRs {
 		if _, _, err := net.ParseCIDR(c); err != nil {
 			return fmt.Errorf("来源白名单 %q 不是合法的网段：请按 CIDR 格式填写，如 203.0.113.0/24", c)
+		}
+	}
+	for _, n := range p.ProtectedPorts {
+		if n <= 0 || n > 65535 {
+			return fmt.Errorf("接管排除端口 %d 不合法：端口必须是 1–65535 之间的数字", n)
 		}
 	}
 	if p.Enabled && !p.ObserveOnly && len(p.ClientCIDRs) == 0 {

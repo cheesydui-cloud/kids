@@ -56,7 +56,14 @@ type Status struct {
 	// a failed vless dial's real reason (unreachable landing,
 	// REALITY rejection, timeout) exists only in the latter.
 	SingBoxLogTail []string `json:"singbox_log_tail,omitempty"`
-	LastError      string   `json:"last_error,omitempty"`
+	// SingBoxLastExitTail is the preserved ending of the most recent
+	// sing-box exit (v0.25.12): the lines the process printed right
+	// before it died, snapshotted at exit time. The live tail above
+	// refills with the restarted process's output within seconds on
+	// a probed node, so without this slot the exit's own explanation
+	// was never visible on the panel.
+	SingBoxLastExitTail []string `json:"singbox_last_exit_tail,omitempty"`
+	LastError           string   `json:"last_error,omitempty"`
 }
 
 // Service is one cellgw child process: DNS servers + takeover proxy +
@@ -291,6 +298,7 @@ func (s *Service) statusLoop(ctx context.Context) {
 			st.SingBoxRestarts = sbRestarts
 			st.SingBoxError = sbError
 			st.SingBoxLogTail = s.singbox.LogTail()
+			st.SingBoxLastExitTail = s.singbox.LastExitTail()
 		}
 		s.mu.Lock()
 		s.status = st

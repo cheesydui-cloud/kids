@@ -101,6 +101,17 @@ func (x *SingBoxExit) LogTail() []string {
 	return x.sup.LogTail()
 }
 
+// LastExitTail returns the preserved final output lines of the most
+// recent sing-box exit (v0.25.12) — the FATAL that killed it, kept
+// apart from the live tail so the restarted process's output cannot
+// wash it away before the operator reads it.
+func (x *SingBoxExit) LastExitTail() []string {
+	if x == nil || x.sup == nil {
+		return nil
+	}
+	return x.sup.LastExitTail()
+}
+
 // SingBoxConfigJSON renders the sing-box config for a share link.
 // Supported links: ss:// (SIP002), vmess://, vless:// (incl.
 // REALITY), trojan://, hysteria2:// / hy2://, tuic://, socks5://,

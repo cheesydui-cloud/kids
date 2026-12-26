@@ -18,7 +18,12 @@ import (
 //  1. whitelisted sources may reach the DoT port (853);
 //  2. TCP from whitelisted sources addressed to the gateway's own IP is
 //     REDIRECTed to the takeover listener (all ports — the proxy reads
-//     the original destination port from SO_ORIGINAL_DST);
+//     the original destination port from SO_ORIGINAL_DST) EXCEPT the
+//     protected set: the DoT port, the takeover port itself, and the
+//     operator's ProtectedPorts (default: SSH 22 — v0.25.12: the
+//     redirect used to swallow 22 as well, and SSH is a
+//     server-speaks-first protocol, so the proxied connection died
+//     before its handshake and locked the operator out of the node);
 //  3. UDP addressed to the gateway itself is dropped (QUIC falls back
 //     to TCP instead of bypassing the gateway);
 //  4. everything else to 853 / the takeover port is dropped.
@@ -140,15 +145,22 @@ func RenderRules(cfg ProfileConfig) (string, error) {
 	// plain integer is used so the syntax is valid on every nft
 	// version, no named-priority arithmetic involved.
 	b.WriteString("\t\ttype nat hook prerouting priority -110; policy accept;\n")
-	// (2) TCP to our own IP → takeover, EXCLUDING the DoT port and the
+	// (2) TCP to our own IP → takeover, EXCLUDING the DoT port, the
 	// takeover port itself (audit S2: v0.25.0 excluded only the
 	// takeover port, so DoT traffic was redirected into the takeover
-	// listener and died there). The ct mark lets the input chain
-	// recognise the redirected flow.
-	excl := []int{dp}
-	if tp != dp {
-		excl = append(excl, tp)
+	// listener and died there) and the protected set (v0.25.12: SSH
+	// and any other node service the operator lists — those packets
+	// must reach their own listener untouched). The ct mark lets the
+	// input chain recognise the redirected flow.
+	exclSet := map[int]bool{dp: true, tp: true}
+	for _, n := range cfg.EffectiveProtectedPorts() {
+		exclSet[n] = true
 	}
+	excl := make([]int, 0, len(exclSet))
+	for n := range exclSet {
+		excl = append(excl, n)
+	}
+	sort.Ints(excl)
 	exclStr := make([]string, len(excl))
 	for i, p := range excl {
 		exclStr[i] = fmt.Sprintf("%d", p)

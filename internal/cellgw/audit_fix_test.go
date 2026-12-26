@@ -158,7 +158,7 @@ func TestM2ObserveModeOpensDoT(t *testing.T) {
 	// Takeover works for observed sources too (otherwise the phone's
 	// foreign traffic dies during the observation days): the redirect
 	// carries no saddr restriction in observe mode.
-	if !strings.Contains(out, "ip daddr 203.0.113.10 tcp dport != { 853, 15001 }") {
+	if !strings.Contains(out, "ip daddr 203.0.113.10 tcp dport != { 22, 853, 15001 }") {
 		t.Fatalf("observe mode redirect must be source-unrestricted:\n%s", out)
 	}
 }

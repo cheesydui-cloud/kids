@@ -352,6 +352,25 @@ func (s *Server) apiCellgwPrecheck(w http.ResponseWriter, r *http.Request) {
 	}
 	items = append(items, portItem)
 
+	// 4b) Protected ports (v0.25.12): the takeover REDIRECT used to
+	// swallow EVERY port on the gateway IP except 853/15001 — SSH
+	// included — and locked the operator out of his own node (sshd
+	// speaks first, the proxy waits for a client byte, the
+	// connection dies before the handshake). The renderer now
+	// excludes the protected set; this item exists for the case the
+	// operator edited the set and dropped 22 from it. It is a loud
+	// warning, NOT a hard block (a node whose SSH moved to a custom
+	// port is legitimate) — it stays out of the card's HARD_KEYS, so
+	// enabling remains possible after an explicit confirm.
+	if haveProf {
+		items = append(items, cellgwProtectedPortsItem(prof))
+	}
+
+	// 4c) Node clock skew (v0.25.12): measured by the status handler
+	// at receipt time from the agent's own reported UTC clock. An
+	// unknown skew (old agent) is reported as unknown, never as 0.
+	items = append(items, s.cellgwClockItem(id))
+
 	// 5) Whitelist.
 	wlItem := precheckItem{Key: "whitelist", Label: "来源白名单"}
 	switch {
@@ -399,6 +418,61 @@ func (s *Server) apiCellgwPrecheck(w http.ResponseWriter, r *http.Request) {
 		resp["agent_checked"] = apc.At
 	}
 	jsonOK(w, resp)
+}
+
+// cellgwProtectedPortsItem renders the SSH-protection verdict for
+// the profile's effective protected-port set (pure: the caller has
+// the profile already). See the call site for why a missing 22 is a
+// warning rather than a hard failure.
+func cellgwProtectedPortsItem(prof cellgw.ProfileConfig) precheckItem {
+	item := precheckItem{Key: "protected_ports", Label: "接管排除端口（SSH 保护）"}
+	ports := prof.EffectiveProtectedPorts()
+	names := make([]string, len(ports))
+	hasSSH := false
+	for i, n := range ports {
+		names[i] = fmt.Sprintf("%d", n)
+		if n == cellgw.SSHPort {
+			hasSSH = true
+		}
+	}
+	if hasSSH {
+		item.OK = boolPtr(true)
+		if len(names) > 0 {
+			item.Detail = fmt.Sprintf("排除集为 { %s }：发往这些端口的连接直达节点自己的服务（SSH 等），不会被网关接管", strings.Join(names, ", "))
+		} else {
+			item.Detail = "排除集含 22：SSH 不会被网关接管"
+		}
+		return item
+	}
+	item.OK = boolPtr(false)
+	item.Detail = "⚠ 排除集里没有 22（SSH）：启用后，发往本机 22 端口的连接会被接管代理吞掉——SSH 是服务端先说话的协议，被接管后握手前就会断开，你会被锁在自己机器外面（已在真机发生过）。除非这台机的 SSH 已经改到别的端口、且那个端口在排除集里，否则不要这样启用"
+	item.Fix = "在高级设置「接管排除端口」里把 22 加回来（SSH 改过端口的，把新端口填进去）"
+	return item
+}
+
+// cellgwClockItem renders the node-clock verdict from the skew the
+// status handler last measured for this node.
+func (s *Server) cellgwClockItem(nodeID int64) precheckItem {
+	item := precheckItem{Key: "clock_skew", Label: "节点时钟"}
+	row, err := db.GetCellgwStatus(s.DB, nodeID)
+	skew, ok := storedClockSkew(row)
+	if err != nil || !ok {
+		item.Detail = "还没有节点时钟数据：等节点 Agent 上报一次状态后再看（v0.25.12 之前的 Agent 不上报本机时间，升到最新版后自动出现）"
+		return item
+	}
+	abs := skew
+	if abs < 0 {
+		abs = -abs
+	}
+	if abs <= ClockSkewToleranceSec {
+		item.OK = boolPtr(true)
+		item.Detail = fmt.Sprintf("节点时钟与面板偏差约 %d 秒，在容差（%d 秒）内", abs, ClockSkewToleranceSec)
+		return item
+	}
+	item.OK = boolPtr(false)
+	item.Detail = fmt.Sprintf("节点时钟偏差约 %d 秒（面板 − 节点 = %+d 秒），超过 %d 秒容差：REALITY 类握手带时间戳，偏差过大时落地服务器会把连接当未授权直接关断，sing-box 日志里只留一句握手 EOF——这是当前出口 vless 拨不通的头号嫌疑", abs, skew, ClockSkewToleranceSec)
+	item.Fix = "在节点上开启 NTP 时间同步（如 systemctl enable --now systemd-timesyncd），确认 date 显示的时间回正后重新检查"
+	return item
 }
 
 func containsStr(list []string, want string) bool {

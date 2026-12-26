@@ -25,6 +25,14 @@
 #      greeting still arrives (v0.25.10: server-speaks-first
 #      protocols — IMAP/POP3/SMTP — are rescued by the association
 #      cache after the sniff timeout; expect ~10s for this check)
+#   7. connect to gatewayIP:22 (SSH) → refused immediately, NOT
+#      taken over (v0.25.12: the REDIRECT used to swallow every
+#      port but 853/15001, SSH included; sshd speaks first, the
+#      proxy waits for a client byte, and the connection died
+#      before the handshake — the operator was locked out of his
+#      own node. 22 is in the protected set now: a SYN to it must
+#      hit the gw namespace's own stack, where nothing listens, so
+#      the only correct answer is an instant RST)
 # Plus a host-side WARNING probe (not a check): other input-hook
 # base chains with a drop policy on the machine running this drill
 # (ufw/firewalld/docker) can still kill 853/15001 after cellgw's own
@@ -196,7 +204,7 @@ func main() {
 EOF
 go run ./.netns-tmp/render >"$W/rules.nft"
 grep -q "priority -110" "$W/rules.nft"
-grep -q "dport != { 853, 15001 }" "$W/rules.nft"
+grep -q "dport != { 22, 853, 15001 }" "$W/rules.nft"
 grep -q "ct mark 0xce110000" "$W/rules.nft"
 
 echo "== namespaces =="
@@ -293,6 +301,34 @@ print(data.decode('utf-8','replace').strip())
 ")"
 echo "$OUT6" | grep -q "OK ready"
 echo "check 6 OK: greeting arrived without the client speaking first"
+
+echo "== check 7: SSH port 22 must NOT be redirected into the takeover =="
+# Nothing listens on 22 in the gw namespace. If 22 were still being
+# REDIRECTed, the proxy would accept the connection and sit on it
+# (waiting to sniff a first byte an SSH client never sends before
+# the banner) — the connect would succeed or hang. Not redirected,
+# the gw stack itself answers: instant RST = connection refused.
+set +e
+OUT7="$(ip netns exec $NS_PH python3 -c "
+import socket,sys
+s=socket.socket(); s.settimeout(3)
+try:
+    s.connect(('10.203.0.1',22)); print('connected'); sys.exit(0)
+except ConnectionRefusedError:
+    print('refused'); sys.exit(2)
+except Exception as e:
+    print('other:',e); sys.exit(1)
+")"
+RC7=$?
+set -e
+echo "port 22 probe: $OUT7 (rc=$RC7)"
+if [ "$RC7" = "0" ]; then
+	echo "check 7 FAILED: port 22 was accepted — it is still being redirected into the takeover" >&2; exit 1
+fi
+if [ "$RC7" != "2" ]; then
+	echo "check 7 FAILED: port 22 was neither refused by the node stack nor accepted (rc=$RC7: $OUT7)" >&2; exit 1
+fi
+echo "check 7 OK: port 22 refused by the node's own stack, not taken over"
 
 echo "== host probe (warning only): other input-hook drop chains on THIS machine =="
 if nft list ruleset 2>/dev/null | grep -A3 "hook input" | grep -q "policy drop"; then

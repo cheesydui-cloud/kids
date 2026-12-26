@@ -86,7 +86,9 @@ func TestRenderRulesSnapshot(t *testing.T) {
 		"type nat hook prerouting priority -110; policy accept;",
 		// S2: the redirect must exclude the DoT port as well as the
 		// takeover port, and stamp the mark before redirecting.
-		"ip saddr { 10.0.0.0/8, 100.64.0.0/10 } ip daddr 203.0.113.7 tcp dport != { 853, 15001 } meta mark set 0xce110000 ct mark set meta mark redirect to :15001",
+		// v0.25.12: the protected set (default SSH 22) joins the
+		// exclusions — the node's own services are never taken over.
+		"ip saddr { 10.0.0.0/8, 100.64.0.0/10 } ip daddr 203.0.113.7 tcp dport != { 22, 853, 15001 } meta mark set 0xce110000 ct mark set meta mark redirect to :15001",
 		"ip daddr 203.0.113.7 udp dport 443 drop",
 	}
 	for _, w := range want {

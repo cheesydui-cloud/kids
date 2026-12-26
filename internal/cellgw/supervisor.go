@@ -26,11 +26,12 @@ type Supervisor struct {
 	MemLimitMB int      // 0 = no RSS watchdog
 	Logger     *log.Logger
 
-	mu       sync.Mutex
-	restarts int
-	lastExit string
-	running  bool
-	tail     *lineRing
+	mu           sync.Mutex
+	restarts     int
+	lastExit     string
+	running      bool
+	tail         *lineRing
+	lastExitTail []string
 
 	doneOnce sync.Once
 	doneCh   chan struct{}
@@ -52,7 +53,60 @@ type lineRing struct {
 	lines []string
 }
 
+// stripANSI removes terminal escape sequences (SGR colours above
+// all) from a child output line. sing-box colourises its log when it
+// thinks it has a terminal, and the raw codes ([31mERROR[0m …) made
+// the panel's log tail unreadable (v0.25.12). CSI sequences
+// (ESC [ params final) and OSC sequences (ESC ] … BEL / ESC \) are
+// stripped; a lone ESC is dropped.
+func stripANSI(s string) string {
+	if !strings.ContainsRune(s, '\x1b') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c != '\x1b' {
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if i+1 >= len(s) {
+			break // trailing lone ESC
+		}
+		switch s[i+1] {
+		case '[': // CSI: params/intermediates then a final byte @–~
+			j := i + 2
+			for j < len(s) && !(s[j] >= 0x40 && s[j] <= 0x7e) {
+				j++
+			}
+			if j < len(s) {
+				j++
+			}
+			i = j
+		case ']': // OSC: until BEL or ESC \
+			j := i + 2
+			for j < len(s) && s[j] != '\a' && !(s[j] == '\x1b' && j+1 < len(s) && s[j+1] == '\\') {
+				j++
+			}
+			if j < len(s) && s[j] == '\a' {
+				j++
+			} else if j+1 < len(s) {
+				j += 2
+			} else {
+				j = len(s)
+			}
+			i = j
+		default: // two-byte escape
+			i += 2
+		}
+	}
+	return b.String()
+}
+
 func (r *lineRing) add(line string) {
+	line = stripANSI(line)
 	line = strings.TrimSuffix(line, "\r")
 	if rs := []rune(line); len(rs) > logTailLineMax {
 		line = string(rs[:logTailLineMax]) + "…"
@@ -99,6 +153,28 @@ func (s *Supervisor) LogTail() []string {
 		return nil
 	}
 	return tail.snapshot()
+}
+
+// lastExitTailLines is how many of the dying child's final output
+// lines are preserved across the restart (v0.25.12). The live ring
+// alone cannot testify about an exit: after the supervisor restarts
+// the child, fresh output pushes the dead incarnation's last words
+// out of the 30-line ring within seconds on a busy node, so the one
+// FATAL that explained the exit was never on the panel when the
+// operator looked.
+const lastExitTailLines = 5
+
+// LastExitTail returns the preserved final output lines of the most
+// recent child exit (oldest first), or nil when the child has never
+// exited. Unlike LogTail it is NOT overwritten by the restarted
+// child's output; it is replaced only by the NEXT exit.
+func (s *Supervisor) LastExitTail() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.lastExitTail) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.lastExitTail...)
 }
 
 // Done returns a channel closed when Run returns. It changes no
@@ -161,6 +237,16 @@ func (s *Supervisor) Run(ctx context.Context) {
 			s.lastExit = err.Error()
 		} else {
 			s.lastExit = "exit 0"
+		}
+		// Preserve the dying child's last lines BEFORE the restart
+		// refills the ring (v0.25.12): runOnce has flushed the final
+		// partial line by now, so the ring holds the complete ending.
+		if tail := s.tail; tail != nil {
+			lines := tail.snapshot()
+			if len(lines) > lastExitTailLines {
+				lines = lines[len(lines)-lastExitTailLines:]
+			}
+			s.lastExitTail = lines
 		}
 		s.mu.Unlock()
 		if ctx.Err() != nil {

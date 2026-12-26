@@ -46,6 +46,7 @@ const PROFILE_DEFAULTS = {
   cf_record_ip_host: '',
   dot_addr: ':853',
   takeover_addr: '0.0.0.0:15001',
+  protected_ports: [22],
   cert_file: '',
   key_file: '',
   cert_source: 'manual',
@@ -95,6 +96,17 @@ function Field({ label, hint, children }) {
 
 const lines = (arr) => (arr || []).join('\n')
 const parseLines = (s) => (s || '').split('\n').map(x => x.trim()).filter(Boolean)
+// Port lists accept one-per-line or comma/space separated; only
+// valid port numbers survive (the server validates again anyway).
+const parsePorts = (s) => {
+  const out = []
+  for (const tok of String(s || '').split(/[\s,，、]+/)) {
+    if (!tok) continue
+    const n = Number(tok)
+    if (Number.isInteger(n) && n >= 1 && n <= 65535 && !out.includes(n)) out.push(n)
+  }
+  return out
+}
 
 // CF 同步时 A 记录值的来源（服务端 resolveCellgwGatewayIP 的口径）。
 function cfIPSourceText(source, host) {
@@ -140,6 +152,9 @@ export default function CellgwCard({ nodeId }) {
       client_cidrs_text: lines(prof.client_cidrs),
       custom_direct_text: lines(prof.custom_direct),
       custom_proxy_text: lines(prof.custom_proxy),
+      // Unset in the stored doc means the agent-side default {22};
+      // show exactly that so the operator edits the real set.
+      protected_ports_text: lines(((prof.protected_ports === undefined || prof.protected_ports === null) ? [22] : prof.protected_ports).map(String)),
       // Node-level sing-box distribution settings (document fields,
       // not profile fields — buildConfig writes them back to the doc).
       _sb_version: cfg.singbox_version || '',
@@ -252,6 +267,10 @@ export default function CellgwCard({ nodeId }) {
   // IP, for the NAT-shape diagnosis. Old agents never send them —
   // absent means "unknown", render nothing (never guess).
   const localAddrs = Array.isArray(child.local_addrs) && child.local_addrs.length ? child.local_addrs : null
+  // v0.25.12: node clock skew (server − agent, seconds), measured by
+  // the server when the status arrived. Absent = old agent / no
+  // measurement yet — render nothing, never a guessed zero.
+  const clockSkew = typeof child.clock_skew_sec === 'number' ? child.clock_skew_sec : null
   const gwIP = child.gateway_ip || f.gateway_ip || ''
   const sbDist = child.singbox_dist || null
   const observed = child.observed_segments || []
@@ -264,6 +283,7 @@ export default function CellgwCard({ nodeId }) {
       client_cidrs: parseLines(f.client_cidrs_text),
       custom_direct: parseLines(f.custom_direct_text),
       custom_proxy: parseLines(f.custom_proxy_text),
+      protected_ports: parsePorts(f.protected_ports_text),
       ...(overrides || {}),
     }
     // 粘贴带进来的首尾空格在前端先去掉（服务端还会再 Normalize 一遍）：
@@ -497,6 +517,9 @@ export default function CellgwCard({ nodeId }) {
             {probe.last_error && (
               <><br /><span className="text-rose-700 dark:text-rose-300">最近探活失败{probe.probe_url ? `（目标 ${probe.probe_url}）` : ''}：{probe.last_error}</span></>
             )}
+            {probe.last_error && clockSkew !== null && Math.abs(clockSkew) > 120 && (
+              <><br /><span className="text-amber-800 dark:text-amber-300">另注意：节点时钟偏差约 {Math.abs(clockSkew)} 秒（超过 120 秒）。REALITY 握手带时间戳，时钟不准是 vless 握手被落地关断（sing-box 日志里的 EOF）的头号嫌疑——请先给节点开启 NTP 校时，再看出口。</span></>
+            )}
           </div>
           <div><span className="text-ink-mut">出口路径</span><br />
             {child.exit_mode === 'singbox'
@@ -549,6 +572,13 @@ export default function CellgwCard({ nodeId }) {
           {localAddrs && (
             <div className="col-span-2"><span className="text-ink-mut">本机网卡</span><br /><span className="font-mono">{localAddrs.join(', ')}</span></div>
           )}
+          {clockSkew !== null && (
+            <div className="col-span-2"><span className="text-ink-mut">节点时钟偏差</span><br />
+              约 {Math.abs(clockSkew)} 秒{Math.abs(clockSkew) > 120
+                ? <span className="text-amber-800 dark:text-amber-300">（偏大：会影响 REALITY 类握手，请给节点开启 NTP 校时）</span>
+                : ''}
+            </div>
+          )}
         </div>
       )}
       {Array.isArray(child.events) && child.events.length > 0 && (
@@ -577,6 +607,16 @@ export default function CellgwCard({ nodeId }) {
       {child.singbox_error && (child.singbox_restarts || 0) > 0 && (
         <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
           sing-box 最近一次退出：{child.singbox_error}（已自动重启 {child.singbox_restarts} 次；出口探活若持续失败回退，多半就是它没活稳）
+          {Array.isArray(child.singbox_last_exit_tail) && child.singbox_last_exit_tail.length > 0 && (
+            <>
+              <div className="mt-1.5">退出前最后 {child.singbox_last_exit_tail.length} 行（单独留存，不会被重启后的新日志冲掉）：</div>
+              <ul className="mt-1 mb-0.5 pl-0 list-none space-y-0.5">
+                {child.singbox_last_exit_tail.map((line, i) => (
+                  <li key={i} className="font-mono text-[11.5px] leading-snug">{line}</li>
+                ))}
+              </ul>
+            </>
+          )}
         </div>
       )}
       {nft.error && (
@@ -800,6 +840,14 @@ export default function CellgwCard({ nodeId }) {
               </p>
             ) : null
           })()}
+          <Field label="接管排除端口（一行一个）" hint="发往网关 IP 的这些端口不被接管、直达节点自己的服务。22（SSH）必须在内：SSH 是服务端先说话的协议，被接管后会在握手前断开、把你锁在机器外（真机已发生）。SSH 改过端口的，把新端口填进来。853 与接管口恒被排除，不用填">
+            <textarea className="input-field font-mono w-full" rows={2} value={f.protected_ports_text} onChange={e => set('protected_ports_text', e.target.value)} placeholder={'22'} />
+          </Field>
+          {!parsePorts(f.protected_ports_text).includes(22) && (
+            <p className="mt-[-6px] mb-0 text-[12px] leading-relaxed text-rose-700 dark:text-rose-300 md:col-span-2">
+              ⚠ 排除集里没有 22：如果这台机的 SSH 还在 22 端口，启用网关后 SSH 连接会被接管、在握手前断开，你会被锁在自己机器外面。除非 SSH 已改到别的端口且那个端口在上面的列表里，否则请把 22 加回来。
+            </p>
+          )}
           <Field label="备用国内上游 DoH（主上游故障时切换）">
             <input className="input-field font-mono w-full" value={f.cn_upstream_doh_backup} onChange={e => set('cn_upstream_doh_backup', e.target.value)} />
           </Field>

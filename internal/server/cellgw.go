@@ -144,12 +144,71 @@ func (h *Hub) pushCellgwRestore(nodeID int64) {
 	}
 }
 
+// ClockSkewToleranceSec bounds the node clock skew the panel calls
+// normal (v0.25.12). Beyond it the precheck flags the clock and the
+// card names it next to probe failures: REALITY handshakes carry a
+// timestamp, and a server that sees a client minutes off silently
+// treats it as unauthenticated — an EOF at handshake time, with no
+// error anywhere. 120s is generous for any NTP-disciplined machine
+// and far below the window that breaks REALITY.
+const ClockSkewToleranceSec = 120
+
+// injectClockSkew measures the node's clock skew from the agent's
+// own reported UTC time (agent_time_unix, merged into the status by
+// the daemon since v0.25.12) against the server's receive time, and
+// stores the signed difference (server − agent, seconds) back into
+// the status document as clock_skew_sec, so the card and the
+// precheck read a number computed at receipt — never at display
+// time, when the stored document is already old. Statuses without
+// the agent field (older agents) pass through untouched: unknown
+// skew is rendered as unknown, never as zero.
+func injectClockSkew(status json.RawMessage, now time.Time) json.RawMessage {
+	if len(status) == 0 {
+		return status
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(status, &doc); err != nil {
+		return status
+	}
+	raw, ok := doc["agent_time_unix"]
+	if !ok {
+		return status
+	}
+	agentUnix, ok := raw.(float64)
+	if !ok || agentUnix <= 0 {
+		return status
+	}
+	doc["clock_skew_sec"] = now.Unix() - int64(agentUnix)
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return status
+	}
+	return json.RawMessage(out)
+}
+
+// storedClockSkew extracts the skew the status handler injected at
+// receipt time from a stored status row. ok=false means the node has
+// never reported with a clock field (old agent / no status yet).
+func storedClockSkew(row *db.CellgwStatusRow) (int64, bool) {
+	if row == nil || len(row.Status) == 0 {
+		return 0, false
+	}
+	var probe struct {
+		ClockSkewSec *int64 `json:"clock_skew_sec"`
+	}
+	if err := json.Unmarshal(row.Status, &probe); err != nil || probe.ClockSkewSec == nil {
+		return 0, false
+	}
+	return *probe.ClockSkewSec, true
+}
+
 // handleCellgwStatus stores one agent status report.
 func (h *Hub) handleCellgwStatus(ac *agentConn, env wsproto.Envelope) {
 	var st wsproto.CellgwStatus
 	if err := json.Unmarshal(env.Payload, &st); err != nil {
 		return
 	}
+	st.Status = injectClockSkew(st.Status, time.Now())
 	if err := db.UpsertCellgwStatus(h.DB, ac.nodeID, st.Running, st.Restarts, st.LastError, st.Status); err != nil {
 		log.Printf("hub: node %d cellgw status store: %v", ac.nodeID, err)
 	}
