@@ -8,6 +8,7 @@ import { Loading, Empty, Badge, ProtoBadge, ModeBadge, SensText, NodeTypeBadge, 
 import { TableBox, TopbarTitle } from '../../components/page'
 import CellgwCard from '../../components/CellgwCard'
 import { copyToClipboard } from '../../lib/clipboard'
+import { takeNodeSecret } from '../../lib/secretHandoff'
 import { parsePo0Proxy, po0ProxyError, po0ExitCommand, po0InstallCommand } from '../../lib/installCmd'
 
 const card = 'bg-surface border border-line rounded-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)]'
@@ -109,15 +110,27 @@ export default function NodeDetail() {
   const [logsOpen, setLogsOpen] = useState(false)
   const [logs, setLogs] = useState(null)
   const [logsErr, setLogsErr] = useState('')
-  // revealedSecret holds the one-time plaintext token returned by a reset; it
-  // is never persisted server-side and is cleared when the reveal modal closes.
+  // revealedSecret holds the one-time plaintext token returned by a create /
+  // reset (or handed over in memory from the create flow). It lives only in
+  // this page's memory — never persisted anywhere — so the install command
+  // below can carry the real token until the operator leaves the page or
+  // switches to another node.
   const [revealedSecret, setRevealedSecret] = useState('')
+  const [secretModalOpen, setSecretModalOpen] = useState(false)
+  // Node the revealed secret belongs to; applyData drops the secret when
+  // data for a different node loads.
+  const revealedNodeRef = useRef(null)
   const toast = useToast()
   const blurred = useBlur()
   const confirm = useConfirm()
   const upgradePollRef = useRef(null)
 
   const applyData = (d) => {
+    if (d?.node?.id != null && revealedNodeRef.current != null && String(d.node.id) !== String(revealedNodeRef.current)) {
+      revealedNodeRef.current = null
+      setRevealedSecret('')
+      setSecretModalOpen(false)
+    }
     setData(d)
     setName(d.node?.name || '')
     setRelayHost(d.node?.relay_host || '')
@@ -141,7 +154,20 @@ export default function NodeDetail() {
   // which would wipe in-progress child edits (e.g. binding rows) — the silent
   // path keeps them mounted and just refreshes the data underneath.
   const reloadSilent = () => api.get(`/nodes/${id}`).then(applyData).catch(console.error)
-  useEffect(() => { load() }, [id])
+  useEffect(() => {
+    // Switching nodes drops any revealed one-time token; then adopt a
+    // secret handed over in memory from the create flow, if one is waiting
+    // for this node.
+    revealedNodeRef.current = null
+    setRevealedSecret('')
+    setSecretModalOpen(false)
+    load()
+    const handed = takeNodeSecret(id)
+    if (handed) {
+      revealedNodeRef.current = id
+      setRevealedSecret(handed)
+    }
+  }, [id])
   useEffect(() => {
     const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 30000)
     return () => clearInterval(t)
@@ -304,7 +330,9 @@ export default function NodeDetail() {
     if (!(await confirm({ title: '重置 Token', message: '重置后旧 Token 立即失效，正在运行的 Agent 会在下次重连时被拒绝，需用新 Token 重新配置并重装。', confirmText: '重置', danger: true }))) return
     try {
       const d = await api.post(`/nodes/${id}/reset-token`)
+      revealedNodeRef.current = id
       setRevealedSecret(d.secret || '')
+      setSecretModalOpen(!!d.secret)
       // Reload so the Token row and install command pick up the new plaintext.
       reloadSilent()
       toast('Token 已重置')
@@ -390,6 +418,12 @@ export default function NodeDetail() {
   const installCmd = cmdChina
     ? `curl -fsSL ${ghInstallSh} | bash -s -- agent \\\n  --gh-proxy ${ghProxy} \\\n  --panel-url ${normalizedPanelUrl} \\\n  --token ${tokenForCmd}${portRangePart}${relayHostPart}${relayHostV6Part}${insecurePart}`
     : `curl -fsSL ${normalizedPanelUrl}/v1/install-agent | bash -s -- \\\n  --panel-url ${normalizedPanelUrl} \\\n  --token ${tokenForCmd}${portRangePart}${relayHostPart}${relayHostV6Part}${insecurePart}`
+  // What the reveal modal's "复制完整安装命令" copies: the same command the
+  // operator sees below (the Po0 variant when that mode is on).
+  const po0CmdForCopy = po0Parsed.ok
+    ? po0InstallCommand({ panelUrl: normalizedPanelUrl, token: tokenForCmd, portRange: node.port_range, relayHost: cmdRelayHost.trim(), relayHostV6: cmdRelayHostV6.trim(), insecure: needsInsecure, proxy: cmdPo0Proxy })
+    : ''
+  const fullCmdForCopy = cmdPo0 && po0CmdForCopy ? po0CmdForCopy : installCmd
 
   return (
     <Layout>
@@ -589,6 +623,11 @@ export default function NodeDetail() {
                     setCmdPo0Proxy(e.target.value)
                     sessionStorage.setItem('nodes.install.po0proxy', e.target.value)
                   }} placeholder="http://出口地址:18443" />
+              </div>
+            )}
+            {revealedSecret && (
+              <div className="mb-3 px-3 py-2 bg-transparent border-[1.5px] border-emerald-500/45 rounded-xl text-emerald-800 dark:text-emerald-300 text-[13px]">
+                新 Token 已填入下方命令，离开本页后不再显示，请及时复制保存。
               </div>
             )}
             {cmdPo0 ? (
@@ -827,14 +866,17 @@ export default function NodeDetail() {
 
       </div>
 
-      {/* One-time reveal of a freshly reset Token. Closing clears it from memory. */}
-      <Modal open={!!revealedSecret} onClose={() => setRevealedSecret('')} title="新的 Token">
-        <div className="text-[13px] text-ink-soft mb-3">请立即复制并保存。关闭后无法再次查看，只能重新重置。</div>
+      {/* One-time reveal of a freshly reset Token. Closing the modal keeps
+          the secret in page memory so the install command below stays
+          usable; it is dropped when leaving the page or switching nodes. */}
+      <Modal open={secretModalOpen} onClose={() => setSecretModalOpen(false)} title="新的 Token">
+        <div className="text-[13px] text-ink-soft mb-3">新 Token 已自动填入下方安装命令，在本页内可随时复制。离开本页后不再显示，只能重新重置。</div>
         <div className="rounded-[10px] border border-line bg-surface px-3.5 py-3 font-mono text-[13px] break-all">
           <CopyText text={revealedSecret} />
         </div>
-        <div className="flex justify-end mt-5">
-          <button onClick={() => setRevealedSecret('')} className="btn-primary px-5">我已保存</button>
+        <div className="flex justify-end gap-2 mt-5">
+          <button onClick={() => setSecretModalOpen(false)} className="btn-secondary px-5">我已保存</button>
+          <button onClick={() => copyToClipboard(fullCmdForCopy).then(() => toast('已复制')).catch(() => toast('复制失败', 'error'))} className="btn-primary px-5">复制完整安装命令</button>
         </div>
       </Modal>
 

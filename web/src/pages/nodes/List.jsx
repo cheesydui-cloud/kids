@@ -3,6 +3,7 @@ import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../../lib/api'
 import { fmtTime, fmtBytes, fmtDate, fmtDuration, nullStr, nullInt, expiryBadge, disconnectReasonLabel } from '../../lib/fmt'
 import { controlRemainLabel, isControlDown } from '../../lib/nodeLink'
+import { stashNodeSecret } from '../../lib/secretHandoff'
 import { useSpeed, usePresence, useNodeSpeedValue, fmtSpeed } from '../../lib/useSpeed'
 import { useIsMobile } from '../../lib/useIsMobile'
 import { Layout, useToast } from '../../components/Layout'
@@ -536,8 +537,9 @@ function AddNodeModal({ open, onClose, onDone }) {
   const [userIds, setUserIds] = useState([])
   const [loading, setLoading] = useState(false)
   // Holds the freshly created node's one-time plaintext secret + id. While set,
-  // a reveal modal shows the token; the caller navigates on to detail only after
-  // the operator dismisses it, since the token can never be read back later.
+  // a reveal modal shows the token; on dismiss the secret is handed to the
+  // detail page in memory only (secretHandoff), so its install command can
+  // carry the real token until the operator leaves that page.
   const [created, setCreated] = useState(null)
   const users = useGrantableUsers(open)
   const toast = useToast()
@@ -561,14 +563,20 @@ function AddNodeModal({ open, onClose, onDone }) {
   }
 
   if (created) {
+    const dismissCreated = () => {
+      const cid = created.id
+      stashNodeSecret(cid, created.secret)
+      setCreated(null)
+      navigate(`/nodes/${cid}`)
+    }
     return (
-      <Modal open={open} onClose={() => { const cid = created.id; setCreated(null); navigate(`/nodes/${cid}`) }} title="节点已创建 · Token">
-        <div className="text-[13px] text-ink-soft mb-3">这是该节点的 Token，只显示这一次：请立即复制保存。之后面板只存哈希、无法再查看；忘了只能在详情页重置（旧 Token 立即失效）。</div>
+      <Modal open={open} onClose={dismissCreated} title="节点已创建 · Token">
+        <div className="text-[13px] text-ink-soft mb-3">这是该节点的 Token：请复制保存。前往详情页后它会自动填入安装命令，在详情页内可随时复制；离开详情页后无法再查看，忘了只能在详情页重置（旧 Token 立即失效）。</div>
         <div className="rounded-[10px] border border-line bg-surface px-3.5 py-3 font-mono text-[13px] break-all">
           <CopyText text={created.secret} />
         </div>
         <div className="flex justify-end mt-5">
-          <button onClick={() => { const cid = created.id; setCreated(null); navigate(`/nodes/${cid}`) }} className="btn-primary px-5">我已保存，前往详情</button>
+          <button onClick={dismissCreated} className="btn-primary px-5">我已保存，前往详情</button>
         </div>
       </Modal>
     )
