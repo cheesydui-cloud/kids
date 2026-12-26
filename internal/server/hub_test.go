@@ -195,7 +195,7 @@ func createStandaloneRuleHop(t *testing.T, d *sql.DB, nodeID int64, proto string
 
 func TestHubCountersUpdatesRuleHopBytes(t *testing.T) {
 	srv, hub, n := newHubTestServer(t)
-	_, hopID := createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "10.0.0.10", 9000, sql.NullInt64{})
+	_, hopID := createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "203.0.113.10", 9000, sql.NullInt64{})
 
 	// Get the actual listen port allocated
 	hops, _ := db.ListRuleHopsByNode(hub.DB, n.ID)
@@ -251,7 +251,7 @@ func TestHubCountersAccumulatesUserTrafficAndNotifies(t *testing.T) {
 	if _, err := hub.DB.Exec(`UPDATE users SET traffic_quota_bytes=? WHERE id=?`, 1000, uid); err != nil {
 		t.Fatal(err)
 	}
-	_, hopID := createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "10.0.0.20", 9100, sql.NullInt64{Int64: uid, Valid: true})
+	_, hopID := createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "203.0.113.20", 9100, sql.NullInt64{Int64: uid, Valid: true})
 
 	hops, _ := db.ListRuleHopsByNode(hub.DB, n.ID)
 	var listenPort int
@@ -318,7 +318,7 @@ func TestEnforceUserQuotaDisablesOverQuotaUser(t *testing.T) {
 	if err := db.AddUserTraffic(d, uid, 1500); err != nil {
 		t.Fatal(err)
 	}
-	createStandaloneRuleHop(t, d, self.ID, "tcp", 0, "10.0.0.30", 9200, sql.NullInt64{Int64: uid, Valid: true})
+	createStandaloneRuleHop(t, d, self.ID, "tcp", 0, "203.0.113.30", 9200, sql.NullInt64{Int64: uid, Valid: true})
 
 	s.enforceUserQuota(uid)
 

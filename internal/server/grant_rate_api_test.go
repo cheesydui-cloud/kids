@@ -100,7 +100,7 @@ func TestAPISetPerNodeRate(t *testing.T) {
 	if _, err := d.Exec(`UPDATE user_nodes SET rate_limit_mbytes=4 WHERE user_id=? AND node_id=?`, uid, n.ID); err != nil {
 		t.Fatal(err)
 	}
-	owned, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "10.0.0.9", 9000, sql.NullInt64{Int64: uid, Valid: true})
+	owned, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "203.0.113.9", 9000, sql.NullInt64{Int64: uid, Valid: true})
 	s := newServer(t, d)
 	adminCookie := loginAsAdmin(t, d)
 

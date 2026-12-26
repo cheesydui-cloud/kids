@@ -364,7 +364,7 @@ type nodeRepoCFSession struct {
 
 // cfClientAndZone builds a CF client and resolves Zone ID (explicit or system default).
 func (s *Server) cfClientAndZone(ctx context.Context, zoneID string) (*cloudflare.Client, string, error) {
-	token, _ := db.GetSetting(s.DB, "cf_api_token")
+	token, _ := db.GetSettingSecret(s.DB, "cf_api_token")
 	if strings.TrimSpace(token) == "" {
 		return nil, "", fmt.Errorf("未配置 Cloudflare API Token（请到系统设置填写）")
 	}

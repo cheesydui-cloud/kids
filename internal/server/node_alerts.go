@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"nft/internal/db"
+	"nft/internal/netguard"
 )
 
 const (
@@ -34,7 +36,36 @@ type nodeAlert struct {
 	At     int64  `json:"at"`
 }
 
-var alertHTTP = &http.Client{Timeout: nodeAlertHTTPTimeout}
+// alertHTTP sends alert webhooks through a guarded transport
+// (audit A7): every dial — including redirect hops — resolves the
+// host and refuses when any answer is not a public address, so a
+// webhook URL cannot be used to blind-POST internal services. The
+// Telegram caller shares the client; its host is fixed and public.
+var alertHTTP = &http.Client{
+	Timeout: nodeAlertHTTPTimeout,
+	Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("alert target %s: no addresses", host)
+			}
+			for _, ip := range ips {
+				if err := netguard.CheckIP(ip, netguard.TierUser); err != nil {
+					return nil, fmt.Errorf("alert target %s: %v", host, err)
+				}
+			}
+			d := net.Dialer{Timeout: nodeAlertHTTPTimeout}
+			return d.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
+		},
+	},
+}
 
 func (s *Server) nodeAlertLoop() {
 	ticker := time.NewTicker(nodeAlertTick)
@@ -51,7 +82,7 @@ func (s *Server) nodeAlertLoop() {
 
 func (s *Server) scanNodeAlerts(now time.Time) {
 	webhook, _ := db.GetSetting(s.DB, "alert_webhook_url")
-	token, _ := db.GetSetting(s.DB, "alert_telegram_bot_token")
+	token, _ := db.GetSettingSecret(s.DB, "alert_telegram_bot_token")
 	chat, _ := db.GetSetting(s.DB, "alert_telegram_chat_id")
 	webhook = strings.TrimSpace(webhook)
 	token = strings.TrimSpace(token)

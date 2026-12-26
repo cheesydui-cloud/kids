@@ -73,8 +73,15 @@ func (s *Service) listenerClaims() []portClaim {
 func (s *Service) claimListenerPorts() error {
 	cfgPath := filepath.Join(s.cfg.WorkDir, "config.json")
 	exe, _ := os.Executable()
-	return claimPorts(s.listenerClaims(), childClaimTimeout, func() []int {
-		return findStaleCellgwChildren(exe, cfgPath)
+	claims := s.listenerClaims()
+	addrs := make([]string, 0, len(claims))
+	for _, c := range claims {
+		addrs = append(addrs, c.addr)
+	}
+	return claimPorts(claims, childClaimTimeout, func() []int {
+		// Audit D4: only candidates verified to actually hold one
+		// of this gateway's listen ports may be terminated.
+		return claimCandidatesAny(addrs, findStaleCellgwChildren(exe, cfgPath))
 	}, terminateProcess)
 }
 

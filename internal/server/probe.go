@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -58,6 +59,15 @@ func (s *Server) probeEndpoint(w http.ResponseWriter, r *http.Request) {
 			if _, err := db.CheckNodeAccess(s.DB, actor.ID, nodeID); err != nil {
 				w.WriteHeader(http.StatusForbidden)
 				json.NewEncoder(w).Encode(probeResult{Error: "无权操作该节点"})
+				return
+			}
+			// And only toward exits of their own rules on that node —
+			// a grant alone must not turn the node into a general
+			// internal-network scanner (audit A3). The agent enforces
+			// the public-only segment guard as a second layer.
+			if !userOwnsExitOnNode(s.DB, actor.ID, nodeID, target) {
+				w.WriteHeader(http.StatusForbidden)
+				json.NewEncoder(w).Encode(probeResult{Error: "只能探测自己规则的出口"})
 				return
 			}
 		}
@@ -134,6 +144,42 @@ func dialPublicTarget(target string) (net.Conn, error) {
 		last = fmt.Errorf("连接失败")
 	}
 	return nil, last
+}
+
+// userOwnsExitOnNode reports whether target (host:port) is the exit of
+// a rule owned by userID whose chain runs on nodeID.
+func userOwnsExitOnNode(d *sql.DB, userID, nodeID int64, target string) bool {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return false
+	}
+	rules, err := db.ListRulesByUser(d, userID)
+	if err != nil {
+		return false
+	}
+	for _, r := range rules {
+		if r.ExitHost != host || r.ExitPort != port {
+			continue
+		}
+		if r.NodeID == nodeID {
+			return true
+		}
+		// Chain rules: any hop on this node counts.
+		nodeIDs, err := db.RuleChainNodeIDs(d, []int64{r.ID})
+		if err != nil {
+			continue
+		}
+		for _, nid := range nodeIDs[r.ID] {
+			if nid == nodeID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func publicDialIP(ip net.IP) bool {

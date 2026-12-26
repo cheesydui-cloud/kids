@@ -123,10 +123,14 @@ func NewFailoverResolver(primary, backup Resolver) Resolver {
 
 func (r *failoverResolver) Exchange(ctx context.Context, q *dns.Msg, clientSubnet net.IP) (*dns.Msg, error) {
 	resp, err := r.primary.Exchange(ctx, q, clientSubnet)
-	if err == nil && resp != nil {
+	if err == nil && resp != nil && responseMatchesQuery(q, resp) {
 		return resp, nil
 	}
-	return r.backup.Exchange(ctx, q, clientSubnet)
+	resp, err = r.backup.Exchange(ctx, q, clientSubnet)
+	if err == nil && resp != nil && !responseMatchesQuery(q, resp) {
+		return nil, fmt.Errorf("cellgw: upstream response does not match the query")
+	}
+	return resp, err
 }
 
 // setECS attaches an EDNS0 CLIENT-SUBNET option carrying the client's
@@ -146,8 +150,17 @@ func setECS(m *dns.Msg, client net.IP) {
 		SourceScope:   0,
 		Address:       ip4.Mask(net.CIDRMask(24, 32)),
 	})
-	// Replace any existing OPT.
-	m.Extra = append(m.Extra[:0], o)
+	// Replace any existing OPT record but keep the client's other
+	// EDNS options (audit D8): the pre-fix code truncated m.Extra to
+	// just this OPT, silently dropping e.g. DNS cookies the client
+	// sent. Other (non-OPT) extra records are untouched either way.
+	var kept []dns.RR
+	for _, rr := range m.Extra {
+		if _, isOPT := rr.(*dns.OPT); !isOPT {
+			kept = append(kept, rr)
+		}
+	}
+	m.Extra = append(kept, o)
 }
 
 // clientSubnetOf returns the /24-masked source IP for ECS, or nil.
@@ -172,16 +185,42 @@ func firstA(m *dns.Msg) net.IP {
 	return nil
 }
 
-// aRecords returns all A addresses in a response.
+// aRecords returns the A addresses in a response that belong to the
+// queried name or its CNAME chain (audit D6). The pre-fix version
+// collected EVERY A record in the Answer section: a poisoned or
+// off-path response could smuggle unrelated addresses into both the
+// geoip verdict and the takeover dial set. Records owned by names
+// outside the chain are ignored.
 func aRecords(m *dns.Msg) []net.IP {
 	var out []net.IP
-	if m == nil {
+	if m == nil || len(m.Question) == 0 {
 		return out
 	}
+	allowed := map[string]bool{dns.CanonicalName(m.Question[0].Name): true}
+	// Walk the chain in order: a CNAME extends the allowed set only
+	// when its owner is already allowed.
 	for _, rr := range m.Answer {
-		if a, ok := rr.(*dns.A); ok {
+		if c, ok := rr.(*dns.CNAME); ok && allowed[dns.CanonicalName(c.Hdr.Name)] {
+			allowed[dns.CanonicalName(c.Target)] = true
+		}
+	}
+	for _, rr := range m.Answer {
+		if a, ok := rr.(*dns.A); ok && allowed[dns.CanonicalName(a.Hdr.Name)] {
 			out = append(out, a.A)
 		}
 	}
 	return out
+}
+
+// responseMatchesQuery reports whether an upstream response answers
+// the question that was asked (audit D6): same name and type in the
+// Question section. miekg/dns already matches the transaction ID; the
+// content check stops a confused or malicious upstream from answering
+// a different name than the one queried.
+func responseMatchesQuery(q, resp *dns.Msg) bool {
+	if q == nil || resp == nil || len(q.Question) == 0 || len(resp.Question) == 0 {
+		return false
+	}
+	qq, rq := q.Question[0], resp.Question[0]
+	return qq.Qtype == rq.Qtype && dns.CanonicalName(qq.Name) == dns.CanonicalName(rq.Name)
 }

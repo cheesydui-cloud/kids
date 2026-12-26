@@ -77,7 +77,17 @@ func TestAdminOnlyDashboardSubFetchNodeRoles(t *testing.T) {
 	assert("GET", "/api/dashboard", http.StatusForbidden, http.StatusOK)
 	assert("GET", "/api/node-roles", http.StatusForbidden, http.StatusOK)
 	assert("GET", "/api/settings/update?status=1", http.StatusForbidden, http.StatusOK)
-	assert("GET", "/api/settings/migrate", http.StatusForbidden, http.StatusOK)
+	assert("GET", "/api/settings/migrate", http.StatusForbidden, http.StatusBadRequest) // admin passes the role gate; 400 = passphrase now required (audit B3)
+	{
+		req := newTestRequest("GET", "/api/settings/migrate", nil)
+		req.Header.Set("X-Migrate-Passphrase", "test-passphrase-1")
+		req.AddCookie(admin)
+		rec := httptest.NewRecorder()
+		s.Router().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET /api/settings/migrate as admin with passphrase: %d, want 200", rec.Code)
+		}
+	}
 
 	req := newTestRequest("POST", "/api/sub-fetch", bytes.NewReader([]byte(`{"url":"https://example.com/sub"}`)))
 	req.Header.Set("Content-Type", "application/json")

@@ -542,12 +542,21 @@ func SetSetting(d *sql.DB, key, value string) error {
 
 // Nodes
 
-// CreateNode inserts a node with its secret stored in plaintext (secret_hashed=0).
-// Unlike session/API tokens, the agent install command must show the node token
-// so an operator can copy it, and the panel already holds full control over its
-// nodes (it pushes their binaries), so the token is not the weakest link. An
-// empty secret means "generate one" — every agent node needs a credential.
+// CreateNode inserts a node. Only the SHA-256 hash of its secret is
+// stored (secret_hashed=1, audit B1) — use CreateNodeWithSecret when
+// the caller needs the one-time plaintext for the create response.
 func CreateNode(d DBTX, name, address, secret string) (*Node, error) {
+	n, _, err := CreateNodeWithSecret(d, name, address, secret)
+	return n, err
+}
+
+// CreateNodeWithSecret is CreateNode plus the plaintext secret, returned
+// exactly once for the create response (the install command is built
+// from it; it can never be read back afterwards). An empty secret means
+// "generate one" — every agent node needs a credential. A secret that
+// another node already uses is rejected (audit C5: shared secrets made
+// two nodes authenticate as one).
+func CreateNodeWithSecret(d DBTX, name, address, secret string) (*Node, string, error) {
 	plaintext := secret
 	if plaintext == "" {
 		plaintext = RandToken(32)
@@ -556,26 +565,34 @@ func CreateNode(d DBTX, name, address, secret string) (*Node, error) {
 	// registered node can be picked as an entry or bound as a middle layer
 	// without an extra edit; the numeric literal mirrors NodeRoleEntry|NodeRoleVia.
 	res, err := d.Exec(`INSERT INTO nodes(name, address, secret, secret_hashed, roles, port_range, sort_order, created_at)
-			VALUES (?,?,?,0,3,?, (SELECT COALESCE(MAX(sort_order),0)+1 FROM nodes), ?)`,
-		name, address, plaintext, DefaultPortRange, now())
+			VALUES (?,?,?,1,3,?, (SELECT COALESCE(MAX(sort_order),0)+1 FROM nodes), ?)`,
+		name, address, hashNodeSecretValue(plaintext), DefaultPortRange, now())
 	if err != nil {
-		return nil, err
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return nil, "", fmt.Errorf("该 Token 已被其他节点使用，请换一个")
+		}
+		return nil, "", err
 	}
 	id, _ := res.LastInsertId()
-	return GetNode(d, id)
+	n, err := GetNode(d, id)
+	if err != nil {
+		return nil, "", err
+	}
+	return n, plaintext, nil
 }
 
-// ResetNodeSecret generates a fresh plaintext secret for a node and returns it.
-// The old secret stops working immediately (the agent must reconnect with the
-// new one). secret_hashed is cleared to 0 so the detail view shows the token.
+// ResetNodeSecret generates a fresh secret for a node and returns the
+// plaintext once. Only the hash is stored; the old secret stops working
+// immediately (the agent must reconnect with the new one).
 func ResetNodeSecret(d *sql.DB, id int64) (string, error) {
 	plaintext := RandToken(32)
-	if _, err := d.Exec(`UPDATE nodes SET secret=?, secret_hashed=0 WHERE id=?`,
-		plaintext, id); err != nil {
+	if _, err := d.Exec(`UPDATE nodes SET secret = ?, secret_hashed=1 WHERE id=?`,
+		hashNodeSecretValue(plaintext), id); err != nil {
 		return "", err
 	}
 	return plaintext, nil
 }
+
 
 // NOTE: scanNode and the inline scan in grants.go (ListNodesForUser) read these
 // columns in this exact order — keep all three in lockstep when adding a column.

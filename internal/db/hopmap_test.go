@@ -16,7 +16,7 @@ func TestHopMapKeepsOldKeyOnEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := &Rule{NodeID: n, OwnerID: sql.NullInt64{Int64: uid, Valid: true}, Name: "r", Proto: "tcp", ExitHost: "10.0.0.8", ExitPort: 443}
+	rl := &Rule{NodeID: n, OwnerID: sql.NullInt64{Int64: uid, Valid: true}, Name: "r", Proto: "tcp", ExitHost: "203.0.113.8", ExitPort: 443}
 	id, err := CreateRule(tx, rl)
 	if err != nil {
 		tx.Rollback()
@@ -43,7 +43,7 @@ func TestHopMapKeepsOldKeyOnEdit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl.ExitHost = "10.0.0.9"
+	rl.ExitHost = "203.0.113.9"
 	if _, _, _, err = RegenerateRule(tx, rl, []HopInput{{NodeID: n}}, nil); err != nil {
 		tx.Rollback()
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestHopMapKeepsOldKeyOnEdit(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := got[oldKey]
-	if e == nil || e.UserID != uid || e.ExitHost != "10.0.0.8" || !e.IsLast || e.ViaNodeID != n {
+	if e == nil || e.UserID != uid || e.ExitHost != "203.0.113.8" || !e.IsLast || e.ViaNodeID != n {
 		t.Fatalf("frozen old key = %+v", e)
 	}
 

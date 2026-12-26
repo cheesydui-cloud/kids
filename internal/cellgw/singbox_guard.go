@@ -45,7 +45,9 @@ const singBoxClaimTimeout = 10 * time.Second
 // something we must not kill.
 func claimSingBoxSocks(binPath, cfgPath, addr string, timeout time.Duration) error {
 	return claimSocksPort(addr, timeout, func() []int {
-		return findOurSingBoxProcesses(binPath, cfgPath)
+		// Audit D4: only candidates verified to actually hold THIS
+		// port may be terminated (see claimCandidates).
+		return claimCandidates(addr, findOurSingBoxProcesses(binPath, cfgPath))
 	})
 }
 

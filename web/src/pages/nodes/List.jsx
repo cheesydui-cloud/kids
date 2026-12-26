@@ -563,7 +563,7 @@ function AddNodeModal({ open, onClose, onDone }) {
   if (created) {
     return (
       <Modal open={open} onClose={() => { const cid = created.id; setCreated(null); navigate(`/nodes/${cid}`) }} title="节点已创建 · Token">
-        <div className="text-[13px] text-ink-soft mb-3">这是该节点的 Token，可点击复制。在节点详情页也能随时查看它和完整安装命令。</div>
+        <div className="text-[13px] text-ink-soft mb-3">这是该节点的 Token，只显示这一次：请立即复制保存。之后面板只存哈希、无法再查看；忘了只能在详情页重置（旧 Token 立即失效）。</div>
         <div className="rounded-[10px] border border-line bg-surface px-3.5 py-3 font-mono text-[13px] break-all">
           <CopyText text={created.secret} />
         </div>

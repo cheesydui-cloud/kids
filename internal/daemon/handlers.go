@@ -32,17 +32,17 @@ type Daemon struct {
 	countersFn  func() ([]forward.Counter, error)
 	resolveFn   resolveFunc
 
-	// countersMu guards lastCounters, pendingCounters, and hopKeys.
+	// countersMu guards lastCounters, pendingCounterFrames, and hopKeys.
 	// lastCounters is the per-rule byte total observed on the previous
-	// sample. pendingCounters holds deltas sampled immediately before a
+	// sample. pendingCounterFrames holds frames sampled immediately before a
 	// successful nft flush; the next counterSamples reports them, because
 	// the flush itself zeroes the kernel counters those bytes lived in.
 	// hopKeys is the identity of the applied ruleset. Pre-flush samples are
 	// tagged from it before it is replaced.
-	countersMu      sync.Mutex
-	lastCounters    map[string][2]int64
-	pendingCounters []wsproto.CounterSample
-	hopKeys         map[string]string
+	countersMu           sync.Mutex
+	lastCounters         map[string][2]int64
+	pendingCounterFrames [][]wsproto.CounterSample
+	hopKeys              map[string]string
 
 	// connectURL/connectTok configure the outbound WebSocket dialer to
 	// the panel. Empty connectURL = tui/server-local mode (no dialer).
@@ -66,8 +66,13 @@ type Daemon struct {
 	// reconcileMu.
 	reconcileMu sync.Mutex
 
-	mu           sync.Mutex
-	owners       OwnerRuleset
+	mu     sync.Mutex
+	owners OwnerRuleset
+	// ownersGen increments on every committed owners change.
+	// reconcileOwners snapshots it and refuses to commit over a
+	// baseline that moved underneath it (audit C4: the blind commit
+	// silently overwrote a concurrent writer's update).
+	ownersGen    uint64
 	meta         AgentMeta
 	lastResolved []nft.Rule
 
@@ -95,19 +100,23 @@ type Daemon struct {
 func (d *Daemon) applySerialized(ctx context.Context, resolved []nft.Rule) error {
 	// Sample before the flush. sampleDeltas takes countersMu only around the
 	// cursor update and releases it before Reconcile, which holds the
-	// dataplane lock. On failure, rewind just this sample. On success, stash
-	// it: nft deletes the table and the kernel counters go back to zero, so
-	// the next poll cannot see these bytes.
+	// dataplane lock. On success, stash the sample: nft deletes the table
+	// and the kernel counters go back to zero, so the next poll cannot see
+	// these bytes.
+	//
+	// A FAILED sample aborts the reconcile (audit E3): flushing anyway
+	// would zero the kernel counters and silently destroy every byte
+	// since the last good sample, while the old code even reported
+	// success. The ruleset apply is retried by the next trigger; the
+	// counters stay in the kernel where a later sample can still read
+	// them.
 	fresh, serr := d.sampleDeltas()
 	if serr != nil {
-		log.Printf("counters: pre-apply sample: %v", serr)
+		return fmt.Errorf("counters: pre-apply sample (reconcile aborted, counters preserved): %w", serr)
 	}
 	d.reconcileMu.Lock()
 	defer d.reconcileMu.Unlock()
 	err := d.dp.Reconcile(ctx, resolved)
-	if serr != nil {
-		return err
-	}
 	if err != nil {
 		d.reAddCounters(fresh)
 		return err
@@ -116,8 +125,11 @@ func (d *Daemon) applySerialized(ctx context.Context, resolved []nft.Rule) error
 	// fresh was already tagged with the previous map.
 	d.replaceHopKeys(resolved)
 	if len(fresh) > 0 {
+		// The pre-flush totals are their own frame (audit E1): they end
+		// the current counter epoch and must settle before any sample
+		// from the next epoch.
 		d.countersMu.Lock()
-		d.pendingCounters = append(d.pendingCounters, fresh...)
+		d.pendingCounterFrames = append(d.pendingCounterFrames, fresh)
 		d.countersMu.Unlock()
 	}
 	return nil
@@ -155,6 +167,7 @@ func (d *Daemon) reconcileOwners(
 ) (resolved []nft.Rule, unresolved []nft.Rule, committed bool, err error) {
 	d.mu.Lock()
 	candidate := cloneOwners(d.owners)
+	baseGen := d.ownersGen
 	prev := append([]nft.Rule(nil), d.lastResolved...)
 	d.mu.Unlock()
 
@@ -175,6 +188,16 @@ func (d *Daemon) reconcileOwners(
 	// if never resolved). Hold back the still-unresolved ones instead of
 	// failing the whole apply, so one bad target can't red the whole node.
 	applyable, unresolved := partitionResolved(resolved)
+	// Destination guard (audit A1/A2): a guarded exit whose address is
+	// refused by netguard for its tier is held back exactly like an
+	// unresolved target — the rest of the node still applies, and the
+	// held-back rule is surfaced in status instead of silently proxying
+	// into a blocked segment.
+	applyable, blocked := partitionGuarded(applyable)
+	if len(blocked) > 0 {
+		log.Printf("reconcile: holding back %d rule(s) with blocked exit target: %v", len(blocked), blockedTargets(blocked))
+		unresolved = append(unresolved, blocked...)
+	}
 	d.noteUnresolved(unresolved)
 	if len(unresolved) > 0 {
 		log.Printf("reconcile: holding back %d rule(s) with unresolved target (retry in refresh loop): %v", len(unresolved), rerr)
@@ -197,6 +220,15 @@ func (d *Daemon) reconcileOwners(
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.ownersGen != baseGen {
+		// A concurrent writer committed while this reconcile was
+		// resolving/applying. Committing the stale candidate would
+		// silently drop their change (audit C4). The data plane may
+		// already carry this candidate's rules; the next reconcile
+		// (refresh loop / caller retry) re-derives from the
+		// committed owners and re-applies, so state converges.
+		return nil, unresolved, false, fmt.Errorf("本地规则在处理期间被其他操作修改，请重试")
+	}
 	meta := d.meta
 	// Persist the map applySerialized just installed. A skipped apply leaves
 	// the previous map in place, which is the one still on the data plane.
@@ -210,6 +242,7 @@ func (d *Daemon) reconcileOwners(
 		}
 	}
 	d.owners = candidate
+	d.ownersGen++
 	d.meta = meta
 	d.lastResolved = append([]nft.Rule(nil), applyable...)
 	return applyable, unresolved, true, nil
@@ -337,11 +370,17 @@ func (d *Daemon) noteUnresolved(rules []nft.Rule) {
 	hosts := make([]string, 0, len(rules))
 	seen := map[string]bool{}
 	for _, r := range rules {
-		if r.DestHost == "" || seen[r.DestHost] {
+		h := r.DestHost
+		if h == "" && r.GuardExit {
+			// A blocked literal-IP exit has no hostname; surface the
+			// address so the operator can find the offending rule.
+			h = r.DestIP
+		}
+		if h == "" || seen[h] {
 			continue
 		}
-		seen[r.DestHost] = true
-		hosts = append(hosts, r.DestHost)
+		seen[h] = true
+		hosts = append(hosts, h)
 	}
 	d.mu.Lock()
 	d.unresolvedHosts = hosts
@@ -433,19 +472,12 @@ func (d *Daemon) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Standalone: manage locally in "tui" segment.
+	// Standalone: manage locally in "tui" segment. The free-port
+	// pick happens inside the reconcile mutate below, computed from
+	// the very candidate that gets committed (audit C4: picking
+	// under d.mu and occupying later let two concurrent creates
+	// choose the same port).
 	listenPort := req.ListenPort
-	if listenPort == 0 {
-		proto := req.Proto
-		if proto == "" {
-			proto = "tcp"
-		}
-		listenPort = d.pickLocalFreePort(proto)
-		if listenPort == 0 {
-			http.Error(w, "no free port available", http.StatusServiceUnavailable)
-			return
-		}
-	}
 
 	rule := nft.Rule{
 		ID:       nft.NewRuleID(),
@@ -467,10 +499,22 @@ func (d *Daemon) handleCreateRule(w http.ResponseWriter, r *http.Request) {
 
 	_, _, _, err := d.reconcileOwners(r.Context(),
 		func(candidate OwnerRuleset) {
+			if rule.SrcPort == 0 {
+				proto := rule.Proto
+				if proto == "" {
+					proto = "tcp"
+				}
+				rule.SrcPort = pickFreePortFromOwners(candidate, proto)
+				listenPort = rule.SrcPort
+			}
 			candidate["tui"] = append(candidate["tui"], rule)
 		}, nil, true)
 	if err != nil {
 		http.Error(w, err.Error(), d.classifyWriteError(err).(*ownerWriteError).status)
+		return
+	}
+	if listenPort == 0 {
+		http.Error(w, "no free port available", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -646,8 +690,15 @@ func (d *Daemon) handleDeleteRule(w http.ResponseWriter, r *http.Request, id str
 func (d *Daemon) pickLocalFreePort(proto string) int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return pickFreePortFromOwners(d.owners, proto)
+}
+
+// pickFreePortFromOwners is pickLocalFreePort over an explicit owners
+// snapshot — used inside reconcile mutates so the pick and the occupy
+// are the same atomic step (audit C4).
+func pickFreePortFromOwners(owners OwnerRuleset, proto string) int {
 	occupied := make(map[int]bool)
-	for _, rules := range d.owners {
+	for _, rules := range owners {
 		for _, r := range rules {
 			if r.Proto == proto || r.Proto == "tcp+udp" || proto == "tcp+udp" {
 				occupied[r.SrcPort] = true

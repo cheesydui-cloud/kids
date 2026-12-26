@@ -46,6 +46,17 @@ func New(cfg Config) *Dataplane {
 // firewall (best-effort). A hard kernel failure rolls userspace back to the
 // last good set.
 func (d *Dataplane) Reconcile(ctx context.Context, rules []nft.Rule) error {
+	// Last-resort validation at the applying component (audit A1): a
+	// ruleset that bypassed every upstream check is refused whole,
+	// before anything is touched, so the previously working ruleset
+	// keeps running. The daemon's reconcile path additionally holds
+	// back individual blocked rules ahead of this (partitionGuarded),
+	// so reaching this error means a non-daemon caller pushed a bad set.
+	for _, r := range rules {
+		if err := nft.Validate(r); err != nil {
+			return err
+		}
+	}
 	kernelRules, userspaceRules, err := Partition(rules)
 	if err != nil {
 		return err

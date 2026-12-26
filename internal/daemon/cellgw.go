@@ -44,14 +44,16 @@ type CellgwManager struct {
 	applier *cellgw.NftApplier
 	portsFn func() map[int]string
 
-	mu          sync.Mutex
-	sup         *cellgw.Supervisor
-	cancel      context.CancelFunc
-	cfgRaw      []byte // last applied config (normalized), for change detect
-	nftApplied  bool
-	nftErr      string
-	nftWarnings []cellgw.PortConflict
-	reconciled  bool // kernel table existence probed once (audit M6)
+	mu               sync.Mutex
+	observeWatchOnce sync.Once
+	observeExpired   bool
+	sup              *cellgw.Supervisor
+	cancel           context.CancelFunc
+	cfgRaw           []byte // last applied config (normalized), for change detect
+	nftApplied       bool
+	nftErr           string
+	nftWarnings      []cellgw.PortConflict
+	reconciled       bool // kernel table existence probed once (audit M6)
 
 	// dist owns the managed sing-box binary (official releases,
 	// checksum-verified) the child's full-protocol exit runs on.
@@ -245,6 +247,71 @@ func (m *CellgwManager) nftApplier() *cellgw.NftApplier {
 }
 
 func (m *CellgwManager) configPath() string { return filepath.Join(m.dir, "config.json") }
+
+func (m *CellgwManager) observeSincePath() string {
+	return filepath.Join(m.dir, "observe_since.txt")
+}
+
+// observeMaxDuration bounds observation mode (audit D-observation).
+const observeMaxDuration = 24 * time.Hour
+
+// ensureObserveWatcher starts (once) the goroutine that auto-disables
+// observation mode once it has been on for observeMaxDuration. The
+// disable goes through Apply itself, so nft and the child config are
+// re-rendered consistently.
+func (m *CellgwManager) ensureObserveWatcher() {
+	m.observeWatchOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(10 * time.Minute)
+			defer t.Stop()
+			for range t.C {
+				m.checkObserveExpiry()
+			}
+		}()
+	})
+}
+
+func (m *CellgwManager) checkObserveExpiry() {
+	b, err := os.ReadFile(m.observeSincePath())
+	if err != nil {
+		return
+	}
+	since, err := strconv.ParseInt(string(b), 10, 64)
+	if err != nil || time.Since(time.Unix(since, 0)) < observeMaxDuration {
+		return
+	}
+	m.mu.Lock()
+	raw := append([]byte(nil), m.cfgRaw...)
+	m.mu.Unlock()
+	if len(raw) == 0 {
+		_ = os.Remove(m.observeSincePath())
+		return
+	}
+	var cfg cellgw.NodeConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return
+	}
+	changed := false
+	for i := range cfg.Profiles {
+		if cfg.Profiles[i].ObserveOnly {
+			cfg.Profiles[i].ObserveOnly = false
+			changed = true
+		}
+	}
+	if !changed {
+		_ = os.Remove(m.observeSincePath())
+		return
+	}
+	out, err := json.Marshal(cfg)
+	if err != nil {
+		return
+	}
+	log.Printf("cellgw: observation mode auto-disabled after %v (audit D-observation)", observeMaxDuration)
+	m.Apply(wsproto.CellgwConfig{Enabled: true, Config: out})
+	m.mu.Lock()
+	m.observeExpired = true
+	m.mu.Unlock()
+}
 func (m *CellgwManager) statusPath() string { return filepath.Join(m.dir, "status.json") }
 
 // Apply handles one cellgw_config push from the panel.
@@ -260,7 +327,13 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 	}
 	var cfg cellgw.NodeConfig
 	if err := json.Unmarshal(push.Config, &cfg); err != nil {
+		// Audit D3: a parse failure used to be log-only — the old
+		// child kept running the old config and the panel heard
+		// nothing. Record the reason where Status() surfaces it.
 		log.Printf("cellgw: bad config from panel: %v", err)
+		m.mu.Lock()
+		m.nftErr = fmt.Sprintf("面板下发的网关配置解析失败（子进程继续跑旧配置）: %v", err)
+		m.mu.Unlock()
 		return
 	}
 	cfg.WorkDir = m.dir
@@ -329,7 +402,28 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 		return
 	}
 
-	// nftables first: render + conflict scan + apply for the default
+	// Config file FIRST (audit D3): the pre-fix order applied the
+	// nft table and only then wrote config.json, so a write failure
+	// left new rules steering traffic to a child still running the
+	// OLD config, with nft.applied=true claiming all was well. Now a
+	// failed write aborts before the table changes, and the reason
+	// is recorded in Status.
+	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+		log.Printf("cellgw: mkdir %s: %v", m.dir, err)
+		m.mu.Lock()
+		m.nftErr = fmt.Sprintf("网关配置目录创建失败: %v", err)
+		m.mu.Unlock()
+		return
+	}
+	if err := os.WriteFile(m.configPath(), normalized, 0o600); err != nil {
+		log.Printf("cellgw: write config: %v", err)
+		m.mu.Lock()
+		m.nftErr = fmt.Sprintf("网关配置写入失败（规则未变更，子进程继续跑旧配置）: %v", err)
+		m.mu.Unlock()
+		return
+	}
+
+	// nftables: render + conflict scan + apply for the default
 	// profile. Any failure leaves the gateway OFF (child stopped,
 	// table removed best-effort) with the reason in Status().
 	prof, ok := cfg.Profile("default")
@@ -363,19 +457,21 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 	m.mu.Lock()
 	m.nftErr = ""
 	m.nftApplied = true
-	m.mu.Unlock()
-
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
-		log.Printf("cellgw: mkdir %s: %v", m.dir, err)
-		return
-	}
-	if err := os.WriteFile(m.configPath(), normalized, 0o600); err != nil {
-		log.Printf("cellgw: write config: %v", err)
-		return
-	}
-	m.mu.Lock()
 	m.cfgRaw = normalized
 	m.mu.Unlock()
+	// Observation mode bookkeeping (audit D-observation): stamp the
+	// moment observe mode was first applied; the watcher below turns
+	// it off after 24h — an observing gateway is an open DNS +
+	// takeover point for the whole internet, and it was found left
+	// on for days in the field.
+	if prof.ObserveOnly {
+		if _, err := os.Stat(m.observeSincePath()); err != nil {
+			_ = os.WriteFile(m.observeSincePath(), []byte(strconv.FormatInt(time.Now().Unix(), 10)), 0o600)
+		}
+		m.ensureObserveWatcher()
+	} else {
+		_ = os.Remove(m.observeSincePath())
+	}
 	m.startLocked()
 }
 
@@ -870,6 +966,20 @@ func (m *CellgwManager) Status() *wsproto.CellgwStatus {
 	}
 	if m.dist != nil {
 		merged["singbox_dist"] = m.dist.State()
+		dirty = true
+	}
+	if b, err := os.ReadFile(m.observeSincePath()); err == nil {
+		if since, perr := strconv.ParseInt(string(b), 10, 64); perr == nil {
+			merged["observe_since_unix"] = since
+			merged["observe_auto_off_unix"] = since + int64(observeMaxDuration/time.Second)
+			dirty = true
+		}
+	}
+	m.mu.Lock()
+	expired := m.observeExpired
+	m.mu.Unlock()
+	if expired {
+		merged["observe_auto_disabled"] = true
 		dirty = true
 	}
 	// v0.25.9: ship the evidence for the NAT-shape diagnosis in the

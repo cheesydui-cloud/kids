@@ -165,3 +165,21 @@ func CloseUserRequest(d *sql.DB, userID, id int64) error {
 	}
 	return nil
 }
+
+// DedupeOpenUserRequests closes duplicate open requests (keeping the
+// earliest per user+kind) and installs the partial unique index that
+// keeps it that way (audit C2). It runs from db.Open AFTER the SQL
+// migrations: building the index inside a migration would fail on
+// exactly the legacy databases that carry duplicates. Idempotent.
+func DedupeOpenUserRequests(d *sql.DB) error {
+	if _, err := d.Exec(`
+		UPDATE user_requests SET status='closed'
+		WHERE status='open' AND id NOT IN (
+			SELECT MIN(id) FROM user_requests WHERE status='open' GROUP BY user_id, kind
+		)`); err != nil {
+		return err
+	}
+	_, err := d.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_user_requests_open_unique
+		ON user_requests(user_id, kind) WHERE status = 'open'`)
+	return err
+}

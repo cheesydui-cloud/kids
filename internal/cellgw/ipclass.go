@@ -99,6 +99,24 @@ func IsBlockedTargetIP(ip net.IP) bool {
 		if ip4[0] == 100 && ip4[1]&0xC0 == 0x40 {
 			return true
 		}
+		// Remaining non-routable ranges (audit D8): this guard calls
+		// itself an SSRF guard, so its list matches the netguard
+		// baseline — 0.0.0.0/8 ("this host"), 192.0.0.0/24 (IETF
+		// special), 240.0.0.0/4 (reserved, incl. the broadcast
+		// host address). Two audit-D8 candidates are deliberately
+		// NOT blocked: the documentation ranges (netguard does not
+		// block them either; unroutable in practice) and
+		// 198.18.0.0/15 — the fake-ip range common resolver setups
+		// (and this project's own test sandbox) answer from, where
+		// blocking it would refuse every hostname outright.
+		switch {
+		case ip4[0] == 0:
+			return true
+		case ip4[0] == 192 && ip4[1] == 0 && ip4[2] == 0:
+			return true
+		case ip4[0] >= 240:
+			return true
+		}
 	}
 	return false
 }

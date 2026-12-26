@@ -155,6 +155,15 @@ func (s *Service) buildExit(ctx context.Context) (ExitDialer, exitRuntime, error
 		return d, exitRuntime{SingBoxState: "disabled"}, err
 	case ExitSingBox:
 		scheme := linkScheme(prof.ExitNodeLink)
+		// Audit A5: the exit server is validated here, in the child,
+		// so panel-saved and hand-written configs are held to the
+		// same rule. The chain kind is exempt by design (its entry
+		// may be this node's own loopback chain address).
+		if srv, serr := exitServerHost(prof.ExitNodeLink); serr != nil {
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme}, serr
+		} else if gerr := guardExitServer(srv); gerr != nil {
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme}, gerr
+		}
 		bin := s.resolveSingBoxBinary()
 		if bin == "" {
 			d, nerr := NativeDialerForLink(prof.ExitNodeLink)
@@ -283,6 +292,14 @@ func (s *Service) run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("cellgw: takeover: %w", err)
 		}
+	case err := <-servers.Errors():
+		// A DNS serve goroutine died after binding (audit D2).
+		// Report the whole service as failed so the supervisor
+		// restarts it and the status stops claiming "running".
+		if err != nil {
+			return fmt.Errorf("cellgw: dns serve: %w", err)
+		}
+		return fmt.Errorf("cellgw: dns serve exited unexpectedly")
 	}
 	s.servers.Shutdown()
 	return nil

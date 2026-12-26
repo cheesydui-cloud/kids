@@ -53,7 +53,7 @@ func TestBuildRulesCarriesHopKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl := &db.Rule{NodeID: n.ID, Name: "seed", Proto: "tcp", ExitHost: "10.0.0.2", ExitPort: 443}
+	rl := &db.Rule{NodeID: n.ID, Name: "seed", Proto: "tcp", ExitHost: "203.0.113.2", ExitPort: 443}
 	ruleID, err := db.CreateRule(tx, rl)
 	if err != nil {
 		tx.Rollback()
@@ -84,7 +84,7 @@ func TestBuildRulesCarriesHopKey(t *testing.T) {
 // Same content and the same hop_key still match, so a reconnect skips the push.
 func TestReconcileSkipsUnchangedHopKey(t *testing.T) {
 	_, hub, n := newHubTestServer(t)
-	createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "10.0.0.50", 9300, sql.NullInt64{})
+	createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "203.0.113.50", 9300, sql.NullInt64{})
 	ruleHops, err := db.ActiveRuleHopsForPush(hub.DB, n.ID)
 	if err != nil {
 		t.Fatal(err)

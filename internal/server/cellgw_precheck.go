@@ -179,6 +179,9 @@ func (s *Server) apiCellgwPrecheck(w http.ResponseWriter, r *http.Request) {
 			if err := s.resolveCellgwRepoExits(&cfg); err != nil {
 				repoErr = err.Error()
 			} else {
+				// A card-built document carries an empty link when one
+				// is stored (audit B2 masking); probe the real one.
+				s.restoreCellgwStoredLinks(id, &cfg)
 				// Same fill as the formal config push (v0.25.6): the
 				// agent must probe the document it would actually
 				// run, with the effective GatewayIP the server

@@ -109,28 +109,63 @@ func (h *Hub) counterLoop(ac *agentConn) {
 			ac.signalClose()
 		}
 	}()
+	var retry <-chan time.Time
 	for {
 		select {
 		case <-ac.closed:
-			h.flushPendingCounters(ac)
+			_ = h.flushPendingCounters(ac)
 			return
 		case <-ac.counterWake:
-			h.flushPendingCounters(ac)
+		case <-retry:
+			retry = nil
+		}
+		// A failed batch waits in the retry slot (audit E2); back off
+		// briefly instead of spinning on a sick database.
+		if err := h.flushPendingCounters(ac); err != nil && retry == nil {
+			retry = time.After(2 * time.Second)
 		}
 	}
 }
 
-func (h *Hub) flushPendingCounters(ac *agentConn) {
+// flushPendingCounters applies queued batches strictly in arrival
+// order. A batch whose ledger write fails is parked in the retry slot
+// (audit E2) and the error returned: it is re-applied before any newer
+// batch and never folded into one, so a transient database failure no
+// longer silently drops traffic (the pre-fix code took the batch out
+// of the queue, logged the error, and lost it — permanently for legacy
+// delta samples).
+func (h *Hub) flushPendingCounters(ac *agentConn) error {
+	ac.counterFlushMu.Lock()
+	defer ac.counterFlushMu.Unlock()
 	for {
 		ac.counterMu.Lock()
-		batch := ac.counterPending
-		ac.counterPending = nil
-		ac.counterIndex = map[string]int{}
+		fromRetry := len(ac.counterRetry) > 0
+		var batch []accountedSample
+		if fromRetry {
+			batch = ac.counterRetry
+		} else {
+			batch = ac.counterPending
+			ac.counterPending = nil
+			ac.counterIndex = map[string]int{}
+		}
 		ac.counterMu.Unlock()
 		if len(batch) == 0 {
-			return
+			return nil
 		}
-		h.applyBatch(ac.nodeID, batch)
+		if err := h.applyBatch(ac.nodeID, batch); err != nil {
+			if !fromRetry {
+				ac.counterMu.Lock()
+				ac.counterRetry = batch
+				ac.counterMu.Unlock()
+			}
+			log.Printf("hub: node %d counter batch parked for retry: %v", ac.nodeID, err)
+			return err
+		}
+		if fromRetry {
+			ac.counterMu.Lock()
+			ac.counterRetry = nil
+			ac.counterMu.Unlock()
+		}
 	}
 }
 
@@ -180,8 +215,11 @@ func (h *Hub) resetDueCycles(nodeID int64) {
 
 // applyBatch sends cumulative samples through the ledger and keeps legacy
 // delta samples on the existing billing path. A frame that carries both is
-// billed only from the cumulative total.
-func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
+// billed only from the cumulative total. Ledger write failures are
+// returned so the caller can park the batch for retry (audit E2);
+// best-effort side writes (speed cache, legacy columns) keep their
+// internal logging.
+func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) error {
 	// Roll the window before the ledger write. Doing it afterwards would add
 	// this sample and then zero the counter, so the new cycle would drop it.
 	h.resetDueCycles(nodeID)
@@ -196,10 +234,14 @@ func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
 	}
 	ledgerOnly := db.TrafficLedgerOnly(h.DB)
 	if len(cums) > 0 {
-		h.applyCumulative(nodeID, cums)
+		if err := h.applyCumulative(nodeID, cums); err != nil {
+			return err
+		}
 	}
 	if len(deltas) > 0 {
-		h.dualWriteLegacy(nodeID, deltas)
+		if err := h.dualWriteLegacy(nodeID, deltas); err != nil {
+			return err
+		}
 		// The ledger write above already notified quota. This pass only
 		// keeps the speed cache in step with the same deltas.
 		if ledgerOnly {
@@ -208,12 +250,13 @@ func (h *Hub) applyBatch(nodeID int64, batch []accountedSample) {
 			h.applyAccounted(nodeID, deltas)
 		}
 	}
+	return nil
 }
 
 // dualWriteLegacy copies an old delta frame into the ledger. A sample that
 // has no hop_key is resolved by port and counted as a legacy fallback.
 // The ledger write is additive because the agent already sent a delta.
-func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) {
+func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) error {
 	now := time.Now()
 	hour, ts := db.LedgerHour(now)
 	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts, SampleTS: now.Unix()}
@@ -228,14 +271,14 @@ func (h *Hub) dualWriteLegacy(nodeID int64, samples []accountedSample) {
 	}
 	res, err := db.ApplyLedger(h.DB, in)
 	if err != nil {
-		log.Printf("hub: node %d legacy ledger: %v", nodeID, err)
-		return
+		return err
 	}
 	h.notifyQuota(nodeID, res.TouchedUserIDs)
 	if res.LegacyFallback > 0 {
 		log.Printf("hub: node %d legacy port fallback on %d sample(s)", nodeID, res.LegacyFallback)
 	}
 	h.logShadow(nodeID, samples, res.LegacyFallback)
+	return nil
 }
 
 func counterSlotKey(s wsproto.CounterSample) string {
@@ -302,7 +345,7 @@ func normalizeAccounted(samples []wsproto.CounterSample) []accountedSample {
 // Tests and any in-process caller stay synchronous; the websocket reader
 // queues through enqueueCounters instead.
 func (h *Hub) applyCounters(nodeID int64, samples []wsproto.CounterSample) {
-	h.applyBatch(nodeID, normalizeAccounted(samples))
+	_ = h.applyBatch(nodeID, normalizeAccounted(samples))
 }
 
 // applyCumulative diffs kernel totals into the ledger and also writes that
@@ -310,7 +353,7 @@ func (h *Hub) applyCounters(nodeID int64, samples []wsproto.CounterSample) {
 // both paths are enabled. The cursor advance happens inside the ledger
 // transaction; the legacy write uses the delta observed before that advance.
 // A replay of the same totals therefore adds nothing on either path.
-func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
+func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) error {
 	now := time.Now()
 	hour, ts := db.LedgerHour(now)
 	in := db.ApplyLedgerInput{NodeID: nodeID, Hour: hour, HourTS: ts, SampleTS: now.Unix(), Cum: true}
@@ -333,8 +376,7 @@ func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
 	}
 	res, err := db.ApplyLedger(h.DB, in)
 	if err != nil {
-		log.Printf("hub: node %d ledger: %v", nodeID, err)
-		return
+		return err
 	}
 	h.notifyQuota(nodeID, res.TouchedUserIDs)
 	if res.Discontinuities > 0 {
@@ -354,6 +396,7 @@ func (h *Hub) applyCumulative(nodeID int64, samples []accountedSample) {
 		}
 	}
 	h.logShadow(nodeID, samples, 0)
+	return nil
 }
 
 func hopKeysOf(samples []accountedSample) []string {

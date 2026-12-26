@@ -13,6 +13,21 @@ type APIToken struct {
 	Disabled    bool          `json:"disabled"`
 	CreatedAt   int64         `json:"created_at"`
 	LastUsedAt  sql.NullInt64 `json:"last_used_at"`
+	// ExpiresAt is an OPTIONAL expiry (audit C7): 0 = never expires.
+	ExpiresAt int64 `json:"expires_at,omitempty"`
+}
+
+// CreateAPITokenWithExpiry mints a token that stops working at
+// expiresAt (unix seconds; 0 = never). Audit C7.
+func CreateAPITokenWithExpiry(d *sql.DB, userID int64, expiresAt int64) (string, error) {
+	token := RandToken(32)
+	_, err := d.Exec(
+		`INSERT INTO api_tokens(user_id, token, token_prefix, created_at, expires_at) VALUES (?,?,?,?,?)`,
+		userID, HashToken(token), tokenPrefix(token), now(), expiresAt)
+	if err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 func CreateAPIToken(d *sql.DB, userID int64) (string, error) {
@@ -30,8 +45,8 @@ func GetAPITokenByUser(d *sql.DB, userID int64) (*APIToken, error) {
 	t := &APIToken{}
 	var disabled int
 	err := d.QueryRow(
-		`SELECT id, user_id, token, token_prefix, disabled, created_at, last_used_at FROM api_tokens WHERE user_id=?`,
-		userID).Scan(&t.ID, &t.UserID, &t.Token, &t.TokenPrefix, &disabled, &t.CreatedAt, &t.LastUsedAt)
+		`SELECT id, user_id, token, token_prefix, disabled, created_at, last_used_at, expires_at FROM api_tokens WHERE user_id=?`,
+		userID).Scan(&t.ID, &t.UserID, &t.Token, &t.TokenPrefix, &disabled, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt)
 	if err != nil {
 		return nil, err
 	}
@@ -43,13 +58,16 @@ func GetUserByAPIToken(d *sql.DB, token string) (*User, *APIToken, error) {
 	t := &APIToken{}
 	var disabled int
 	err := d.QueryRow(
-		`SELECT t.id, t.user_id, t.token, t.token_prefix, t.disabled, t.created_at, t.last_used_at
+		`SELECT t.id, t.user_id, t.token, t.token_prefix, t.disabled, t.created_at, t.last_used_at, t.expires_at
 		 FROM api_tokens t WHERE t.token=?`, HashToken(token),
-	).Scan(&t.ID, &t.UserID, &t.Token, &t.TokenPrefix, &disabled, &t.CreatedAt, &t.LastUsedAt)
+	).Scan(&t.ID, &t.UserID, &t.Token, &t.TokenPrefix, &disabled, &t.CreatedAt, &t.LastUsedAt, &t.ExpiresAt)
 	if err != nil {
 		return nil, nil, err
 	}
 	t.Disabled = disabled == 1
+	if t.ExpiresAt > 0 && t.ExpiresAt < now() {
+		return nil, nil, sql.ErrNoRows // expired tokens authenticate as if absent (audit C7)
+	}
 	u, err := GetUserByID(d, t.UserID)
 	if err != nil {
 		return nil, nil, err

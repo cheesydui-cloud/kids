@@ -185,7 +185,7 @@ func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 }
 
 // CountRulesForUserNode counts rules owned by a user on a specific node.
-func CountRulesForUserNode(d *sql.DB, userID, nodeID int64) (int, error) {
+func CountRulesForUserNode(d DBTX, userID, nodeID int64) (int, error) {
 	return count(d, `SELECT COUNT(*) FROM rules WHERE owner_id=? AND node_id=?`, userID, nodeID)
 }
 

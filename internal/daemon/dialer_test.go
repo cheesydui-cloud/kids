@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -429,8 +430,12 @@ func TestDoProbeRTTCountsRefused(t *testing.T) {
 	}
 	addr := ln.Addr().String()
 	ln.Close()
+	_, portStr, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(portStr)
 
-	ack := doProbe(addr, "rtt")
+	// The dial semantics live in probeDial (doProbe's guard refuses
+	// loopback targets outright since v0.25.15, audit A3).
+	ack := probeDial("127.0.0.1", port, "rtt")
 	if !ack.OK {
 		t.Fatalf("rtt refused: %+v", ack)
 	}
@@ -438,9 +443,15 @@ func TestDoProbeRTTCountsRefused(t *testing.T) {
 		t.Fatalf("latency = %d", ack.Latency)
 	}
 
-	ack = doProbe(addr, "")
+	ack = probeDial("127.0.0.1", port, "")
 	if ack.OK {
 		t.Fatalf("service probe should fail on refused: %+v", ack)
+	}
+
+	// And the guarded entry point must refuse the same target by policy.
+	ack = doProbe(addr, "rtt")
+	if ack.OK || ack.Error == "" {
+		t.Fatalf("doProbe must refuse loopback targets by policy: %+v", ack)
 	}
 }
 

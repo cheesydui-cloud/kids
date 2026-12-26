@@ -3,9 +3,11 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net"
 	"os"
 	"time"
 
+	"nft/internal/netguard"
 	"nft/internal/nft"
 	"nft/internal/resolver"
 )
@@ -38,6 +40,41 @@ func partitionResolved(rules []nft.Rule) (applyable, unresolved []nft.Rule) {
 		}
 	}
 	return
+}
+
+// partitionGuarded splits out rules whose guarded exit target (a panel
+// rule's final exit, see nft.Rule.GuardExit) resolves to an address the
+// shared netguard policy refuses for the rule's tier. Blocked rules are
+// held back — never handed to the data plane — while the rest of the
+// node keeps working; the caller surfaces them like unresolved targets
+// so the operator sees why the forward is down (audit A1/A2: the agent
+// re-checks at apply time, so a ruleset that bypassed panel validation
+// still cannot take effect).
+func partitionGuarded(rules []nft.Rule) (applyable, blocked []nft.Rule) {
+	for _, r := range rules {
+		if r.GuardExit && r.DestIP != "" {
+			ip := net.ParseIP(r.DestIP)
+			if ip == nil || netguard.CheckIP(ip, r.GuardTier()) != nil {
+				blocked = append(blocked, r)
+				continue
+			}
+		}
+		applyable = append(applyable, r)
+	}
+	return
+}
+
+// blockedTargets renders held-back guarded rules for logs/status.
+func blockedTargets(rules []nft.Rule) []string {
+	out := make([]string, 0, len(rules))
+	for _, r := range rules {
+		t := r.DestHost
+		if t == "" {
+			t = r.DestIP
+		}
+		out = append(out, fmt.Sprintf("%s:%d", t, r.DestPort))
+	}
+	return out
 }
 
 // refreshOnce performs a single DNS refresh pass: re-resolve and re-apply

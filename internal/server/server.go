@@ -583,6 +583,15 @@ func buildRulesChecked(d *sql.DB, ruleHops []*db.RuleHop) ([]nft.Rule, error) {
 		return nil, fmt.Errorf("读取授权限速失败: %w", err)
 	}
 
+	// The last hop of each rule is the one whose target is the
+	// user-supplied exit; earlier hops target the next node's
+	// operator-configured relay address. Only the exit hop is marked
+	// GuardExit so the agent applies the netguard destination policy to
+	// exactly the user-controlled target (audit A1). Positions run
+	// 0..hopCount-1 over the WHOLE rule — this push may carry only a
+	// subset of a rule's hops (one node's worth), so the exit position
+	// comes from hopCounts, not from the subset.
+
 	rules := make([]nft.Rule, 0, len(ruleHops))
 	for _, rh := range ruleHops {
 		rule := nft.Rule{
@@ -594,12 +603,18 @@ func buildRulesChecked(d *sql.DB, ruleHops []*db.RuleHop) ([]nft.Rule, error) {
 			HopKey:   rh.HopKey,
 			HopCount: hopCounts[rh.RuleID],
 		}
+		if rh.Position == hopCounts[rh.RuleID]-1 {
+			rule.GuardExit = true
+		}
 		if r := ruleMap[rh.RuleID]; r != nil {
 			rule.RuleID = r.ID
 			rule.RuleName = r.Name
 			if r.OwnerID.Valid {
 				if u := users[r.OwnerID.Int64]; u != nil {
 					rule.OwnerName = u.Username
+					if u.Role == "admin" {
+						rule.AllowPrivate = true
+					}
 				}
 				// The cap is the grant on the rule's panel node (a single
 				// node or a composite). Only the entry hop is shaped, so a
@@ -934,6 +949,11 @@ func logRequests(next http.Handler) http.Handler {
 func requestLogPath(path string) string {
 	if strings.HasPrefix(path, "/po0fw/") {
 		return "/po0fw/…"
+	}
+	// The cellgw profile download carries its one-time token in the
+	// PATH (audit B6) — same redaction standard as the Po0 key.
+	if strings.HasPrefix(path, "/api/cellgw/profile/") {
+		return "/api/cellgw/profile/…"
 	}
 	return path
 }

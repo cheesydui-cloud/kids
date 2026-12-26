@@ -231,7 +231,7 @@ func TestNodeCFRejectedOnComposite(t *testing.T) {
 
 	// Create a composite via API-ish: insert node with composite type.
 	res, err := d.Exec(`INSERT INTO nodes(name, node_type, address, secret, secret_hashed, roles, sort_order, created_at)
-		VALUES ('combo','composite','','',0,1,1,strftime('%s','now'))`)
+		VALUES ('combo','composite','','combo-secret',0,1,1,strftime('%s','now'))`)
 	if err != nil {
 		t.Fatal(err)
 	}

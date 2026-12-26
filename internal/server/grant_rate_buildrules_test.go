@@ -21,8 +21,8 @@ func TestGrantRateLimitDoesNotShapeRules(t *testing.T) {
 	if _, err := d.Exec(`UPDATE users SET speed_limit_mbytes=5 WHERE id=?`, uid); err != nil {
 		t.Fatal(err)
 	}
-	owned, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "10.0.0.9", 9000, sql.NullInt64{Int64: uid, Valid: true})
-	orphan, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "10.0.0.9", 9001, sql.NullInt64{})
+	owned, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "203.0.113.9", 9000, sql.NullInt64{Int64: uid, Valid: true})
+	orphan, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "203.0.113.9", 9001, sql.NullInt64{})
 
 	ruleHops, _ := db.ActiveRuleHopsForPush(d, n.ID)
 	rules := buildRules(d, ruleHops)
@@ -73,9 +73,9 @@ func TestGrantRateMbpsShapesOwnedEntry(t *testing.T) {
 		t.Fatal("missing grant id")
 	}
 
-	first, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "10.0.0.9", 9000, sql.NullInt64{Int64: uid, Valid: true})
-	second, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "10.0.0.9", 9001, sql.NullInt64{Int64: uid, Valid: true})
-	orphan, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "10.0.0.9", 9002, sql.NullInt64{})
+	first, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "203.0.113.9", 9000, sql.NullInt64{Int64: uid, Valid: true})
+	second, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "203.0.113.9", 9001, sql.NullInt64{Int64: uid, Valid: true})
+	orphan, _ := createStandaloneRuleHop(t, d, n.ID, "tcp", 0, "203.0.113.9", 9002, sql.NullInt64{})
 
 	rules := buildRules(d, mustActiveHops(t, d, n.ID))
 	found := map[int64]bool{}

@@ -94,7 +94,7 @@ func TestPo0FWSettingsHideToken(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "homeTokenValue") || strings.Contains(rec.Body.String(), "eastTokenValue") {
 		t.Fatal("save response echoed a credential")
 	}
-	stored, _ := db.GetSetting(d, po0FWSettingKey)
+	stored, _ := db.GetSettingSecret(d, po0FWSettingKey)
 	if !strings.Contains(stored, "pgnfw_homeTokenValue@0") || !strings.Contains(stored, "广州入口") {
 		t.Fatalf("stored=%q", stored)
 	}
@@ -132,7 +132,7 @@ func TestPo0FWSettingsHideToken(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("unrelated save: %d %s", rec.Code, rec.Body.String())
 	}
-	kept, _ := db.GetSetting(d, po0FWSettingKey)
+	kept, _ := db.GetSettingSecret(d, po0FWSettingKey)
 	if kept != stored {
 		t.Fatalf("unrelated save changed credentials: %q", kept)
 	}
@@ -149,7 +149,7 @@ func TestPo0FWSettingsHideToken(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("clear: %d %s", rec.Code, rec.Body.String())
 	}
-	cleared, _ := db.GetSetting(d, po0FWSettingKey)
+	cleared, _ := db.GetSettingSecret(d, po0FWSettingKey)
 	if cleared != "" {
 		t.Fatalf("clear left %q", cleared)
 	}

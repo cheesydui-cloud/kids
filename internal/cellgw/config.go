@@ -500,8 +500,16 @@ func (p ProfileConfig) ValidateForSave() error {
 		}
 	}
 	for _, c := range p.ClientCIDRs {
-		if _, _, err := net.ParseCIDR(c); err != nil {
+		_, ipnet, err := net.ParseCIDR(c)
+		if err != nil {
 			return fmt.Errorf("来源白名单 %q 不是合法的网段：请按 CIDR 格式填写，如 203.0.113.0/24", c)
+		}
+		// Audit D1: IPv6 CIDRs could be saved but never matched
+		// (CIDRSet is IPv4-only) and, worse, were spliced verbatim
+		// into the nft `ip saddr` set, failing the WHOLE table
+		// apply. Reject them at save time with the reason.
+		if ipnet.IP.To4() == nil {
+			return fmt.Errorf("来源白名单 %q 是 IPv6 网段：本网关只支持 IPv4（手机侧走 IPv4 接管），请改填 IPv4 网段", c)
 		}
 	}
 	for _, n := range p.ProtectedPorts {
@@ -518,6 +526,20 @@ func (p ProfileConfig) ValidateForSave() error {
 	if p.CNUpstreamDoHBackup != "" {
 		if u, err := url.Parse(p.CNUpstreamDoHBackup); err != nil || u.Scheme != "https" || u.Host == "" {
 			return fmt.Errorf("备用国内上游 DoH %q 格式不对：应为 https:// 开头的 DoH 地址，如 https://doh.pub/dns-query", p.CNUpstreamDoHBackup)
+		}
+	}
+	// ProbeURL (audit A6): must be https with a public host. The
+	// child fetches it through the exit every probe interval; an
+	// unvalidated URL let a config point the prober at internal
+	// http services. A literal blocked IP is refused here; hostnames
+	// are re-checked at probe time in probeThrough.
+	if p.ProbeURL != "" {
+		u, err := url.Parse(p.ProbeURL)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return fmt.Errorf("探活地址 %q 格式不对：应为 https:// 开头的地址，如 https://www.gstatic.com/generate_204", p.ProbeURL)
+		}
+		if ip := net.ParseIP(u.Hostname()); ip != nil && IsBlockedTargetIP(ip) {
+			return fmt.Errorf("探活地址 %q 指向禁止的地址段（回环/内网/元数据等），已拒绝", p.ProbeURL)
 		}
 	}
 	if !validHostPort(p.ForeignUpstream) {

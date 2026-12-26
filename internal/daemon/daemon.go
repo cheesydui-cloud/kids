@@ -554,8 +554,8 @@ func (d *Daemon) newPanelDialer() *Dialer {
 		ResourceWarning: resourceWarning,
 		OnHelloRejected: func() { d.dropPanelRuleset("hello rejected") },
 		OnMigrated:      d.clearTuiSegment,
-		CountersFn:      d.counterSamples,
-		CountersReadd:   d.reAddCounters,
+		CountersFn:      d.counterFrames,
+		CountersRequeue: d.requeueCounterFrames,
 		SnapshotFn:      d.snapshotCounters,
 		OnConfigUpdate: func(poolSize int, lease time.Duration) {
 			if lease > 0 {

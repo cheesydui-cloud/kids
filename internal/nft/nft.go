@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 
+	"nft/internal/netguard"
 	"nft/internal/resolver"
 )
 
@@ -60,6 +61,27 @@ type Rule struct {
 	// class. A group id above 16 bits cannot be a tc class minor.
 	ShapeGroup int64 `json:"shape_group,omitempty"`
 	RateMBytes int   `json:"rate_mbytes,omitempty"`
+	// GuardExit marks this hop's target as a user-supplied final exit (the
+	// last hop of a panel rule), as opposed to an inter-node hop whose
+	// target is the next node's operator-configured relay address (which
+	// may legitimately be a LAN address). The agent enforces the shared
+	// netguard destination policy on guarded targets at resolve and apply
+	// time; unguarded targets are operator infrastructure and are not
+	// policy-checked. Set by the panel in buildRules; absent (false) on
+	// agent-local rules and old-panel pushes.
+	GuardExit bool `json:"guard_exit,omitempty"`
+	// AllowPrivate selects the admin netguard tier for a guarded target
+	// (the rule owner's role): private/CGNAT exits allowed, loopback and
+	// link-local still refused. Only meaningful with GuardExit.
+	AllowPrivate bool `json:"allow_private,omitempty"`
+}
+
+// GuardTier returns the netguard tier this rule's exit target is held to.
+func (r Rule) GuardTier() netguard.Tier {
+	if r.AllowPrivate {
+		return netguard.TierAdmin
+	}
+	return netguard.TierUser
 }
 
 // EffectiveMode normalizes the mode: an empty or unrecognized value means
@@ -135,8 +157,18 @@ func Validate(r Rule) error {
 		return fmt.Errorf("目标必须填 IP 或域名")
 	}
 	if hasIP {
-		if net.ParseIP(r.DestIP) == nil {
+		ip := net.ParseIP(r.DestIP)
+		if ip == nil {
 			return fmt.Errorf("目标 IP 格式非法")
+		}
+		// Guarded targets (panel rule exits) are held to the shared
+		// netguard policy at the applying component too, so a ruleset
+		// that bypassed the panel's save-time validation is still
+		// refused here (audit A1).
+		if r.GuardExit {
+			if err := netguard.CheckIP(ip, r.GuardTier()); err != nil {
+				return err
+			}
 		}
 	}
 	if hasHost {
@@ -397,9 +429,36 @@ func ResolveHosts(ctx context.Context, rules []Rule, r *resolver.Resolver) ([]Ru
 		if out[i].DestHost == "" {
 			continue
 		}
-		ip, err := r.LookupIPv4(ctx, out[i].DestHost)
+		ips, err := r.LookupAll(ctx, out[i].DestHost)
 		if err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", out[i].DestHost, err))
+			continue
+		}
+		// Guarded exits are re-validated on EVERY resolution, against
+		// the full answer set: a name that flips to a blocked segment
+		// (DNS rebinding, audit A2) loses its resolved IP, so the rule
+		// is held back instead of being silently followed into the
+		// internal network. Unguarded targets (inter-node relay hosts)
+		// keep the historical first-answer behaviour.
+		if out[i].GuardExit {
+			if err := netguard.CheckIPs(ips, out[i].GuardTier()); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", out[i].DestHost, err))
+				if out[i].DestIP != "" {
+					changed = true
+					out[i].DestIP = ""
+				}
+				continue
+			}
+		}
+		ip := ""
+		for _, a := range ips {
+			if a4 := a.To4(); a4 != nil {
+				ip = a4.String()
+				break
+			}
+		}
+		if ip == "" {
+			errs = append(errs, fmt.Sprintf("%s: %v", out[i].DestHost, resolver.ErrNoIPv4))
 			continue
 		}
 		if ip != out[i].DestIP {

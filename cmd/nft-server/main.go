@@ -158,6 +158,8 @@ func runExport(args []string) int {
 	fs := flag.NewFlagSet("export", flag.ExitOnError)
 	fs.StringVar(&dbPath, "db", "/var/lib/nft/panel.db", "SQLite database path")
 	fs.StringVar(&out, "o", "", "output .tgz path")
+	var passphrase string
+	fs.StringVar(&passphrase, "passphrase", "", "用该密码加密搬家包（强烈建议设置）")
 	fs.Parse(args)
 	if out == "" {
 		out = "kids-migrate-" + time.Now().Format("20060102-150405") + ".tgz"
@@ -171,13 +173,17 @@ func runExport(args []string) int {
 	dataDir := db.DataDirFromDBPath(dbPath)
 	brandDir := filepath.Join(dataDir, "brand")
 	docsDir := filepath.Join(dataDir, "docs-assets")
-	man, err := server.ExportPanelToFile(d, brandDir, docsDir, out, "")
+	man, err := server.ExportPanelToFileWithPassphrase(d, brandDir, docsDir, out, "", passphrase)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "导出失败:", err)
 		return 1
 	}
 	fmt.Printf("已导出 %s（用户 %d / 节点 %d / 规则 %d）\n", out, man.Users, man.Nodes, man.Rules)
-	fmt.Println("文件含订阅口令和设置密钥，按机密保存。")
+	if passphrase == "" {
+		fmt.Println("警告：未设置 -passphrase，搬家包未加密。文件含订阅口令和全部设置密钥，按机密保存。")
+	} else {
+		fmt.Println("搬家包已用密码加密；导入时需要同一密码。")
+	}
 	return 0
 }
 
@@ -187,6 +193,8 @@ func runImport(args []string) int {
 	fs := flag.NewFlagSet("import", flag.ExitOnError)
 	fs.StringVar(&dbPath, "db", "/var/lib/nft/panel.db", "SQLite database path")
 	fs.BoolVar(&noRestart, "no-restart", false, "only stage; do not restart nft-server")
+	var passphrase string
+	fs.StringVar(&passphrase, "passphrase", "", "加密搬家包的密码（导出时设置的）")
 	fs.Parse(args)
 	if fs.NArg() != 1 {
 		fmt.Fprintln(os.Stderr, "用法: nft-server import [-db /var/lib/nft/panel.db] <搬家包.tgz>")
@@ -197,7 +205,7 @@ func runImport(args []string) int {
 		fmt.Fprintln(os.Stderr, "无法从数据库路径推断数据目录")
 		return 1
 	}
-	man, err := server.ImportPanelFromFile(fs.Arg(0), dataDir)
+	man, err := server.ImportPanelFromFileWithPassphrase(fs.Arg(0), dataDir, passphrase)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "导入失败:", err)
 		return 1

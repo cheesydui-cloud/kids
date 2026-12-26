@@ -42,18 +42,32 @@ func (s *Server) brandDirForMigrate() string {
 
 func (s *Server) apiExportMigrate(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
-	name := "kids-migrate-" + time.Now().Format("20060102-150405") + ".tgz"
-	w.Header().Set("Content-Type", "application/gzip")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
-	w.Header().Set("Cache-Control", "no-store")
-	man, err := db.WriteMigrateArchive(s.DB, s.brandDirForMigrate(), s.DocsDir, serverVersion(), w)
-	if err != nil {
-		http.Error(w, `{"error":"导出失败"}`, http.StatusInternalServerError)
+	// The archive carries the subscription key and every settings
+	// secret's decryption capability (audit B3): it leaves the server
+	// only sealed under an admin-chosen passphrase.
+	pass := r.Header.Get("X-Migrate-Passphrase")
+	if len(pass) < 8 {
+		jsonErr(w, http.StatusBadRequest, "导出搬家包必须设置至少 8 位的密码（包内含全部凭证，密码请另行保管）")
 		return
 	}
+	plain, man, err := db.BuildMigrateArchive(s.DB, s.brandDirForMigrate(), s.DocsDir, serverVersion())
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, "导出失败")
+		return
+	}
+	sealed, err := db.SealMigrateArchive(plain, pass)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, "导出加密失败")
+		return
+	}
+	name := "kids-migrate-" + time.Now().Format("20060102-150405") + ".tgz.enc"
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(sealed)
 	if u != nil && man != nil {
 		db.WriteAudit(s.DB, u.ID, "settings.migrate_export", "",
-			fmt.Sprintf("users=%d nodes=%d rules=%d", man.Users, man.Nodes, man.Rules))
+			fmt.Sprintf("users=%d nodes=%d rules=%d encrypted=1", man.Users, man.Nodes, man.Rules))
 	}
 }
 
@@ -90,7 +104,7 @@ func (s *Server) apiImportMigrate(w http.ResponseWriter, r *http.Request) {
 	defer os.RemoveAll(tmp)
 
 	extract := filepath.Join(tmp, "extract")
-	man, err := db.ExtractMigrateArchive(file, extract)
+	man, err := db.ExtractMigrateArchiveWithPassphrase(file, extract, r.FormValue("passphrase"))
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -232,8 +246,37 @@ func ExportPanelToFile(d *sql.DB, brandDir, docsDir, dest, version string) (*db.
 	return man, nil
 }
 
+// ExportPanelToFileWithPassphrase is ExportPanelToFile, sealing the
+// archive with the passphrase when one is given (audit B3).
+func ExportPanelToFileWithPassphrase(d *sql.DB, brandDir, docsDir, dest, version, passphrase string) (*db.MigrateManifest, error) {
+	if passphrase == "" {
+		return ExportPanelToFile(d, brandDir, docsDir, dest, version)
+	}
+	plain, man, err := db.BuildMigrateArchive(d, brandDir, docsDir, version)
+	if err != nil {
+		return nil, err
+	}
+	sealed, err := db.SealMigrateArchive(plain, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil && filepath.Dir(dest) != "." && filepath.Dir(dest) != "" {
+		return nil, err
+	}
+	if err := os.WriteFile(dest, sealed, 0o600); err != nil {
+		return nil, err
+	}
+	return man, nil
+}
+
 // ImportPanelFromFile stages a migrate archive for the next process start.
 func ImportPanelFromFile(archivePath, dataDir string) (*db.MigrateManifest, error) {
+	return ImportPanelFromFileWithPassphrase(archivePath, dataDir, "")
+}
+
+// ImportPanelFromFileWithPassphrase is ImportPanelFromFile for sealed
+// archives (audit B3).
+func ImportPanelFromFileWithPassphrase(archivePath, dataDir, passphrase string) (*db.MigrateManifest, error) {
 	f, err := os.Open(archivePath)
 	if err != nil {
 		return nil, err
@@ -245,7 +288,7 @@ func ImportPanelFromFile(archivePath, dataDir string) (*db.MigrateManifest, erro
 	}
 	defer os.RemoveAll(tmp)
 	extract := filepath.Join(tmp, "extract")
-	man, err := db.ExtractMigrateArchive(f, extract)
+	man, err := db.ExtractMigrateArchiveWithPassphrase(f, extract, passphrase)
 	if err != nil {
 		return nil, err
 	}

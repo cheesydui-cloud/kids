@@ -168,8 +168,7 @@ func (d *ssNativeDialer) DialContext(ctx context.Context, network, addr string) 
 		return nil, err
 	}
 	keyLen := ssMethodKeyLen[d.link.Method]
-	nd := net.Dialer{Timeout: 15 * time.Second}
-	raw, err := nd.DialContext(ctx, "tcp", net.JoinHostPort(d.link.Host, strconv.Itoa(d.link.Port)))
+	raw, err := dialGuardedExitServer(ctx, d.link.Host, d.link.Port)
 	if err != nil {
 		return nil, err
 	}

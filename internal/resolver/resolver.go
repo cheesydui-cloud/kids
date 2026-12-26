@@ -95,6 +95,32 @@ func (r *Resolver) LookupIPv4(ctx context.Context, host string) (string, error) 
 	return "", ErrNoIPv4
 }
 
+// LookupAll returns every address (v4 and v6) the name resolves to, in
+// resolver order. Destination guards need the full answer set — checking
+// only the first answer is what let a name with a private sibling record
+// through (audit A2).
+func (r *Resolver) LookupAll(ctx context.Context, host string) ([]net.IP, error) {
+	if r.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, r.Timeout)
+		defer cancel()
+	}
+	addrs, err := r.Lookup(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); ip != nil {
+			out = append(out, ip)
+		}
+	}
+	if len(out) == 0 {
+		return nil, ErrNoIPv4
+	}
+	return out, nil
+}
+
 func (r *Resolver) LookupIPv6(ctx context.Context, host string) (string, error) {
 	if r.Timeout > 0 {
 		var cancel context.CancelFunc

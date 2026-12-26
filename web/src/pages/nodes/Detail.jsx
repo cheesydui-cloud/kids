@@ -379,11 +379,10 @@ export default function NodeDetail() {
   const relayHostPart = cmdRelayHost.trim() ? ` \\\n  --relay-host ${cmdRelayHost.trim()}` : ''
   const relayHostV6Part = cmdRelayHostV6.trim() ? ` \\\n  --relay-host-v6 ${cmdRelayHostV6.trim()}` : ''
   const insecurePart = needsInsecure ? ' \\\n  --insecure' : ''
-  // Tokens are stored in plaintext, so node.secret carries the real value for
-  // the command. revealedSecret (a fresh reset) takes priority before the reload
-  // lands. Legacy v3.0.0 nodes (secret_legacy) have an unusable hashed value —
-  // node.secret is empty there, so prompt a reset instead.
-  const tokenForCmd = revealedSecret || node.secret || (node.secret_legacy ? '<请先点“重置 Token”>' : '')
+  // Tokens are stored as hashes only (v0.25.16): the panel can never show
+  // an existing token again. revealedSecret carries the one-time value from
+  // a create / reset response; without it, prompt a reset.
+  const tokenForCmd = revealedSecret || '<请先点“重置 Token”>' 
   // Domestic machines often cannot reach a foreign panel to download nft-agent.
   // Pull install.sh + the binary from GitHub via gh-proxy, then dial the panel.
   const ghProxy = 'https://gh-proxy.com/'
@@ -481,9 +480,9 @@ export default function NodeDetail() {
               </InfoRow>
               <InfoRow label="Token" mono valueClass="text-[12.5px] break-all leading-relaxed">
                 <span className="inline-flex items-center gap-2 flex-wrap">
-                  {node.secret
-                    ? <SensText blurred={blurred}><CopyText text={node.secret} /></SensText>
-                    : <span className="text-ink-mut">{node.secret_legacy ? '旧版哈希 Token，无法显示，请重置' : '未设置'}</span>}
+                  {revealedSecret
+                    ? <SensText blurred={blurred}><CopyText text={revealedSecret} /></SensText>
+                    : <span className="text-ink-mut">已设置（哈希存储，不可查看；需要时请重置）</span>}
                   <button onClick={resetToken} className="btn-secondary !h-7 px-2.5 text-xs">重置 Token</button>
                 </span>
               </InfoRow>

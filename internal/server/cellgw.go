@@ -52,6 +52,11 @@ type cellgwNodeView struct {
 	// the stored PEM), so the card can reconcile it against the
 	// agent's cert_delivery receipt fingerprint.
 	ACMECert *cellgw.CertStatus `json:"acme_cert,omitempty"`
+	// ExitLinkSet reports that a profile carries a stored exit share
+	// link. The link itself is never sent back (audit B2): the card
+	// shows "configured" and an empty field on save keeps the stored
+	// value (see apiSaveCellgwNode).
+	ExitLinkSet bool `json:"exit_link_set,omitempty"`
 }
 
 // pushCellgwConfig sends the node's stored gateway config to its agent
@@ -232,7 +237,32 @@ func (s *Server) apiGetCellgwNode(w http.ResponseWriter, r *http.Request) {
 	}
 	view := cellgwNodeView{NodeID: id, Enabled: enabled, AgentVersion: node.AgentVersion, AgentOK: agentSupportsCellgw(node.AgentVersion)}
 	if raw != "" {
-		view.Config = json.RawMessage(raw)
+		// Mask stored exit share links (audit B2): the full link is a
+		// credential and never leaves the server again. The card shows
+		// ExitLinkSet instead; saving with the field empty keeps the
+		// stored link.
+		var cfg cellgw.NodeConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err == nil {
+			masked := false
+			for i := range cfg.Profiles {
+				if cfg.Profiles[i].ExitNodeLink != "" {
+					cfg.Profiles[i].ExitNodeLink = ""
+					masked = true
+				}
+			}
+			if masked {
+				view.ExitLinkSet = true
+				if out, err := json.Marshal(cfg); err == nil {
+					view.Config = json.RawMessage(out)
+				} else {
+					view.Config = json.RawMessage(raw)
+				}
+			} else {
+				view.Config = json.RawMessage(raw)
+			}
+		} else {
+			view.Config = json.RawMessage(raw)
+		}
 	}
 	if certPEM, _ := db.GetSetting(s.DB, cellgwACMECertSetting(id)); certPEM != "" {
 		if st, err := cellgw.CertStatusFromPEM([]byte(certPEM)); err == nil {
@@ -249,6 +279,38 @@ func (s *Server) apiGetCellgwNode(w http.ResponseWriter, r *http.Request) {
 type cellgwSaveRequest struct {
 	Enabled bool            `json:"enabled"`
 	Config  json.RawMessage `json:"config"`
+}
+
+// restoreCellgwStoredLinks fills empty hand-pasted exit links from the
+// stored config (audit B2): the GET view never returns the stored link,
+// so a card that round-trips its form would otherwise wipe it (or probe
+// an empty link). Matching is by profile position, falling back to
+// profile name. Repo exits are untouched — they resolve separately.
+func (s *Server) restoreCellgwStoredLinks(nodeID int64, cfg *cellgw.NodeConfig) {
+	_, storedRaw, err := db.GetCellgwConfig(s.DB, nodeID)
+	if err != nil || storedRaw == "" {
+		return
+	}
+	var stored cellgw.NodeConfig
+	if json.Unmarshal([]byte(storedRaw), &stored) != nil {
+		return
+	}
+	for i := range cfg.Profiles {
+		p := &cfg.Profiles[i]
+		if p.ExitKind != cellgw.ExitSingBox || p.ExitNodeLink != "" || p.ExitRepoEntryID != 0 {
+			continue
+		}
+		if i < len(stored.Profiles) && stored.Profiles[i].ExitNodeLink != "" {
+			p.ExitNodeLink = stored.Profiles[i].ExitNodeLink
+			continue
+		}
+		for _, sp := range stored.Profiles {
+			if sp.Name == p.Name && sp.ExitNodeLink != "" {
+				p.ExitNodeLink = sp.ExitNodeLink
+				break
+			}
+		}
+	}
 }
 
 func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
@@ -305,6 +367,8 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		// Empty link on save means "keep the stored one" (audit B2).
+		s.restoreCellgwStoredLinks(id, &cfg)
 		// Hand-pasted sing-box links are parse-checked NOW, with an
 		// operator-readable Chinese reason, instead of failing later
 		// on the node where the admin cannot see the real cause.

@@ -2,6 +2,7 @@ package db
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"database/sql"
@@ -68,6 +69,18 @@ func BundledMigrationNames() ([]string, error) {
 
 // WriteMigrateArchive writes a gzip tar of a consistent DB snapshot plus brand
 // and docs-assets directories. d must already be migrated (the live panel DB).
+// BuildMigrateArchive renders a whole .tgz archive into memory (used
+// when the caller needs the bytes, e.g. to seal them with a passphrase
+// before handing them out — audit B3).
+func BuildMigrateArchive(d *sql.DB, brandDir, docsDir, panelVersion string) ([]byte, *MigrateManifest, error) {
+	var buf bytes.Buffer
+	man, err := WriteMigrateArchive(d, brandDir, docsDir, panelVersion, &buf)
+	if err != nil {
+		return nil, nil, err
+	}
+	return buf.Bytes(), man, nil
+}
+
 func WriteMigrateArchive(d *sql.DB, brandDir, docsDir, panelVersion string, w io.Writer) (*MigrateManifest, error) {
 	tmp, err := os.MkdirTemp("", "kids-migrate-export-*")
 	if err != nil {
@@ -275,11 +288,31 @@ func hashFile(path string) (string, error) {
 // ExtractMigrateArchive unpacks a migrate tarball into destDir (created empty).
 // It verifies format, file hashes, that panel.db opens, and that the dump is not
 // from a newer panel than this binary.
+// ExtractMigrateArchive extracts a plain (legacy) archive. Sealed
+// archives need ExtractMigrateArchiveWithPassphrase.
 func ExtractMigrateArchive(r io.Reader, destDir string) (*MigrateManifest, error) {
+	return ExtractMigrateArchiveWithPassphrase(r, destDir, "")
+}
+
+// ExtractMigrateArchiveWithPassphrase extracts an archive, opening it
+// with the passphrase first when it is sealed (audit B3). Plain legacy
+// archives ignore the passphrase.
+func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase string) (*MigrateManifest, error) {
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return nil, err
 	}
-	gr, err := gzip.NewReader(r)
+	// Read the whole upload first so a sealed archive can be opened
+	// before streaming extraction (audit B3); the upload cap matches
+	// the HTTP layer's (1GB package + slack).
+	pkg, err := io.ReadAll(io.LimitReader(r, (1<<30)+64<<20))
+	if err != nil {
+		return nil, err
+	}
+	pkg, err = OpenMigrateArchive(pkg, passphrase)
+	if err != nil {
+		return nil, err
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(pkg))
 	if err != nil {
 		return nil, fmt.Errorf("不是有效的搬家包（gzip）")
 	}

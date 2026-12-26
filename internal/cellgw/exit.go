@@ -147,12 +147,115 @@ func SingBoxConfigJSON(link, socksAddr string) ([]byte, error) {
 	return json.MarshalIndent(cfg, "", "  ")
 }
 
+// exitServerHost extracts the server host from a node link or a raw
+// sing-box outbound JSON (audit A5). Raw JSON without a usable server
+// field is rejected: it used to pass through verbatim, so any server
+// (or detour target) could be smuggled past every other check.
+func exitServerHost(link string) (string, error) {
+	link = strings.TrimSpace(link)
+	if strings.HasPrefix(link, "{") {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(link), &m); err != nil {
+			return "", fmt.Errorf("singbox outbound json: %w", err)
+		}
+		srv, _ := m["server"].(string)
+		if srv == "" {
+			return "", fmt.Errorf("singbox outbound json: 缺少 server 字段，无法校验出口服务器地址")
+		}
+		return srv, nil
+	}
+	u, err := url.Parse(link)
+	if err != nil {
+		return "", fmt.Errorf("node link: %w", err)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("node link: 缺少服务器地址")
+	}
+	return u.Hostname(), nil
+}
+
+// exitIPBlocked is the blocked-range predicate for exit servers
+// (a test seam in the codebase's usual style: the native round-trip
+// tests run a real server on loopback and relax it; production
+// always uses IsBlockedTargetIP).
+var exitIPBlocked = IsBlockedTargetIP
+
+// guardExitServer validates an exit server host (audit A5): a literal
+// IP must not be in a blocked range; a hostname must resolve and ALL
+// its answers must be public — the same fail-closed rule the rest of
+// the panel's guards use. It runs in buildExit, so hand-written node
+// configs are covered too, not just panel-saved ones. The chain exit
+// kind is exempt by design (its SOCKS entry may be 127.0.0.1 on the
+// same node) and never passes through here.
+func guardExitServer(host string) error {
+	if ip := net.ParseIP(host); ip != nil {
+		if exitIPBlocked(ip) {
+			return fmt.Errorf("出口服务器 %s 在禁止的地址段（回环/内网/元数据等），已拒绝", host)
+		}
+		return nil
+	}
+	ips, err := net.DefaultResolver.LookupIP(context.Background(), "ip", host)
+	if err != nil {
+		return fmt.Errorf("出口服务器 %s 解析失败: %w", host, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("出口服务器 %s 没有解析结果", host)
+	}
+	for _, ip := range ips {
+		if exitIPBlocked(ip) {
+			return fmt.Errorf("出口服务器 %s 解析到禁止的地址 %s，已拒绝", host, ip)
+		}
+	}
+	return nil
+}
+
+// dialGuardedExitServer resolves an exit server host, drops blocked
+// answers, and dials a verified IP literal (audit A5) — the native
+// dialers' equivalent of the takeover proxy's ResolveDialTarget, so
+// a name that flips into a blocked range between build and dial is
+// still refused at dial time.
+func dialGuardedExitServer(ctx context.Context, host string, port int) (net.Conn, error) {
+	var ips []net.IP
+	if ip := net.ParseIP(host); ip != nil {
+		if exitIPBlocked(ip) {
+			return nil, fmt.Errorf("出口服务器 %s 在禁止的地址段，已拒绝拨号", host)
+		}
+		ips = []net.IP{ip}
+	} else {
+		resolved, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+		if err != nil {
+			return nil, err
+		}
+		for _, ip := range resolved {
+			if !exitIPBlocked(ip) {
+				ips = append(ips, ip)
+			}
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("出口服务器 %s 没有可用的公网解析结果", host)
+		}
+	}
+	nd := net.Dialer{Timeout: 15 * time.Second}
+	var lastErr error
+	for _, ip := range ips {
+		conn, err := nd.DialContext(ctx, "tcp", net.JoinHostPort(ip.String(), strconv.Itoa(port)))
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 func outboundFromLink(link string) (map[string]any, error) {
 	link = strings.TrimSpace(link)
 	if strings.HasPrefix(link, "{") {
 		var m map[string]any
 		if err := json.Unmarshal([]byte(link), &m); err != nil {
 			return nil, fmt.Errorf("singbox outbound json: %w", err)
+		}
+		if srv, _ := m["server"].(string); srv == "" {
+			return nil, fmt.Errorf("singbox outbound json: 缺少 server 字段，无法校验出口服务器地址")
 		}
 		return m, nil
 	}

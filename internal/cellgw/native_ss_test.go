@@ -157,6 +157,13 @@ func runSSTestServer(t *testing.T, method, password string) (*ssTestServer, stri
 }
 
 func TestNativeSSRoundTrip(t *testing.T) {
+	// The round trip runs a real SS server on loopback; the exit
+	// guard (audit A5) rightly refuses loopback servers in
+	// production, so relax the predicate for this test only — the
+	// guard itself is covered by TestExitServerGuardBlocksLocal.
+	old := exitIPBlocked
+	exitIPBlocked = func(net.IP) bool { return false }
+	defer func() { exitIPBlocked = old }()
 	for _, method := range []string{"aes-256-gcm", "chacha20-ietf-poly1305", "aes-128-gcm"} {
 		t.Run(method, func(t *testing.T) {
 			srv, addr := runSSTestServer(t, method, "test-password")

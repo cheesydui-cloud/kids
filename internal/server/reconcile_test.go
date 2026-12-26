@@ -17,7 +17,7 @@ import (
 // aren't lost. A matching rev skips the redundant push.
 func TestReconcileOnConnect(t *testing.T) {
 	_, hub, n := newHubTestServer(t)
-	createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "10.0.0.50", 9300, sql.NullInt64{})
+	createStandaloneRuleHop(t, hub.DB, n.ID, "tcp", 0, "203.0.113.50", 9300, sql.NullInt64{})
 
 	// Redispatch runs off-goroutine, so capture via a channel.
 	dispatched := make(chan []int64, 4)

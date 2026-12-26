@@ -552,7 +552,7 @@ export default function CellgwCard({ nodeId }) {
             )}
           </div>
           <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
-            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 兜底直答 {counters.direct_fallback ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管到达 {counters.takeover_arrived ?? 0} · 接管成功 {counters.takeover_conns ?? 0} · 白名单拒绝 {counters.takeover_refused_source ?? 0} · 无目标拒绝 {counters.takeover_no_target ?? 0} · 拨号失败 {counters.takeover_dial_failures ?? 0} · 上限拒绝 {counters.takeover_refused_limit ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)} · DoT 连接 {counters.dot_conns ?? 0} · TLS 握手失败 {counters.dot_handshake_failures ?? 0}
+            到达查询 {counters.queries ?? 0} · 已答 {counters.delivered ?? 0} · 直连答 {counters.direct_answers ?? 0} · 兜底直答 {counters.direct_fallback ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管到达 {counters.takeover_arrived ?? 0} · 接管成功 {counters.takeover_conns ?? 0} · 白名单拒绝 {counters.takeover_refused_source ?? 0} · 无目标拒绝 {counters.takeover_no_target ?? 0} · 拨号失败 {counters.takeover_dial_failures ?? 0} · 上限拒绝 {counters.takeover_refused_limit ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)} · DoT 连接 {counters.dot_conns ?? 0} · TLS 握手失败 {counters.dot_handshake_failures ?? 0}
             {counters.takeover_last_source_error && (
               <><br /><span className="text-rose-700 dark:text-rose-300">最近接管失败（白名单）：{counters.takeover_last_source_error}</span></>
             )}
@@ -702,7 +702,7 @@ export default function CellgwCard({ nodeId }) {
           </Field>
         )}
         {f.exit_kind === 'singbox' && (
-          <Field label="节点分享链接" hint="支持 ss / vmess / vless（含 REALITY）/ trojan / hysteria2 / tuic / socks，经节点上的 sing-box 出站（全协议）；sing-box 不可用时 ss/socks 走原生兼容模式，其他协议会明确报错，不会假装生效">
+          <Field label="节点分享链接" hint={view?.exit_link_set && !f.exit_node_link ? '已配置（出于安全不回显）：留空保存 = 保持不变；粘贴新链接 = 替换。协议支持同前：ss / vmess / vless（含 REALITY）/ trojan / hysteria2 / tuic / socks' : '支持 ss / vmess / vless（含 REALITY）/ trojan / hysteria2 / tuic / socks，经节点上的 sing-box 出站（全协议）；sing-box 不可用时 ss/socks 走原生兼容模式，其他协议会明确报错，不会假装生效'}>
             <input className="input-field font-mono w-full" value={f.exit_node_link} onChange={e => set('exit_node_link', e.target.value)} placeholder="ss://…" />
           </Field>
         )}
@@ -743,7 +743,12 @@ export default function CellgwCard({ nodeId }) {
           </div>
           {f.observe_only && (
             <p className="mt-1.5 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
-              ⚠ 观察模式期间网关对全网开放：任何人都能用你的解析与出口。它只用于头几天收集自己的来源段，收集完请立刻关掉观察模式并把白名单收紧。
+              ⚠ 观察模式期间网关对全网开放：任何人都能用你的解析与出口。它只用于头几天收集自己的来源段，收集完请立刻关掉观察模式并把白名单收紧。开启满 24 小时节点会自动关闭观察模式{child.observe_auto_off_unix ? `（预计 ${fmtTime(child.observe_auto_off_unix)}）` : ''}。
+            </p>
+          )}
+          {child.observe_auto_disabled && !f.observe_only && (
+            <p className="mt-1.5 mb-0 text-[12px] leading-relaxed text-amber-800 dark:text-amber-300">
+              观察模式已在开启满 24 小时后被节点自动关闭，现按白名单拦截白名单外来源。
             </p>
           )}
         </div>

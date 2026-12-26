@@ -32,6 +32,12 @@ type Supervisor struct {
 	running      bool
 	tail         *lineRing
 	lastExitTail []string
+	// failWindow/latched implement the restart circuit breaker
+	// (audit D5): a child that keeps failing fast (config error,
+	// bad certificate) must stop and say so, not crash-loop forever
+	// at the backoff cap.
+	failWindow []time.Time
+	latched    string
 
 	doneOnce sync.Once
 	doneCh   chan struct{}
@@ -221,6 +227,24 @@ func (s *Supervisor) LastExit() string {
 	return s.lastExit
 }
 
+// Latched returns the circuit-breaker message once the supervisor has
+// given up restarting (audit D5), or "" while it is still trying.
+func (s *Supervisor) Latched() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.latched
+}
+
+// Breaker limits: this many failed starts inside the window stop the
+// supervisor. A run that survives a minute counts as healthy and is
+// not a failure (the existing backoff reset already treats it so).
+// Vars, not consts, so tests can shrink the budget (the backoff
+// ladder makes a full-budget latch take ~90s of wall time).
+var (
+	breakerMaxFailures = 8
+	breakerWindow      = 10 * time.Minute
+)
+
 // Run blocks until ctx is cancelled, supervising the child.
 func (s *Supervisor) Run(ctx context.Context) {
 	defer close(s.doneChan())
@@ -251,6 +275,30 @@ func (s *Supervisor) Run(ctx context.Context) {
 		s.mu.Unlock()
 		if ctx.Err() != nil {
 			return
+		}
+		// Circuit breaker (audit D5): count fast failures in a
+		// sliding window; at the limit, latch the reason into the
+		// status surface and stop instead of crash-looping forever.
+		if err != nil && time.Since(started) <= time.Minute {
+			now := time.Now()
+			s.mu.Lock()
+			cutoff := now.Add(-breakerWindow)
+			kept := s.failWindow[:0]
+			for _, t := range s.failWindow {
+				if t.After(cutoff) {
+					kept = append(kept, t)
+				}
+			}
+			s.failWindow = append(kept, now)
+			count := len(s.failWindow)
+			if count >= breakerMaxFailures {
+				s.latched = fmt.Sprintf("supervisor stopped: %d failed starts in %v (last: %v)", count, breakerWindow, err)
+				s.lastExit = s.latched
+				s.mu.Unlock()
+				s.logf("circuit breaker open: %s", s.latched)
+				return
+			}
+			s.mu.Unlock()
 		}
 		s.mu.Lock()
 		s.restarts++

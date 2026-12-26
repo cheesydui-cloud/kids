@@ -32,26 +32,59 @@ func (d *Daemon) handleCounters(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"counters": counters})
 }
 
-// counterSamples computes per-rule byte deltas since the last call, for the
-// dialer to push to the panel. nft re-applies (flush+recreate) the table on
-// every reconcile, zeroing kernel counters, so a current value below the last
-// observed one is treated as a reset (delta = current). Deltas sampled just
-// before that flush are prepended from pendingCounters; a sample error leaves
-// that queue untouched for the next poll.
-func (d *Daemon) counterSamples() []wsproto.CounterSample {
+// counterFrames computes per-rule byte deltas since the last call, for
+// the dialer to push to the panel — as an ordered list of FRAMES that
+// must be sent and settled in order (audit E1). nft re-applies
+// (flush+recreate) the table on every reconcile, zeroing kernel
+// counters, so each flush ends a counter epoch: the pre-flush totals
+// and the post-flush totals are cumulative values from DIFFERENT
+// epochs, and folding them into one batch makes the panel keep only
+// the newest total, silently dropping the flushed epoch's tail.
+// Pending groups (one per pre-flush sample / requeue event) therefore
+// travel as their own frames ahead of the fresh frame. A sample error
+// leaves the pending queue untouched for the next poll.
+func (d *Daemon) counterFrames() [][]wsproto.CounterSample {
 	fresh, err := d.sampleDeltas()
 	if err != nil {
 		log.Printf("counters: %v", err)
 		return nil
 	}
 	d.countersMu.Lock()
-	out := append(append([]wsproto.CounterSample{}, d.pendingCounters...), fresh...)
-	d.pendingCounters = nil
+	frames := d.pendingCounterFrames
+	d.pendingCounterFrames = nil
 	d.countersMu.Unlock()
-	if len(out) == 0 {
+	if len(fresh) > 0 {
+		frames = append(frames, fresh)
+	}
+	if len(frames) == 0 {
 		return nil
 	}
+	return frames
+}
+
+// counterSamples flattens counterFrames for callers that only inspect
+// the values (tests, diagnostics). The dialer must use counterFrames:
+// flattening reintroduces the cross-epoch fold that E1 fixed.
+func (d *Daemon) counterSamples() []wsproto.CounterSample {
+	var out []wsproto.CounterSample
+	for _, f := range d.counterFrames() {
+		out = append(out, f...)
+	}
 	return out
+}
+
+// requeueCounterFrames puts unsent frames back at the head of the
+// pending queue, preserving frame boundaries and order, after a failed
+// send (audit E1). Cumulative samples are idempotent at the panel's
+// ledger cursor, so re-sending a frame whose write may have landed is
+// safe for them.
+func (d *Daemon) requeueCounterFrames(frames [][]wsproto.CounterSample) {
+	if len(frames) == 0 {
+		return
+	}
+	d.countersMu.Lock()
+	d.pendingCounterFrames = append(frames, d.pendingCounterFrames...)
+	d.countersMu.Unlock()
 }
 
 // sampleDeltas reads the dataplane, then updates the cursor. The dataplane
@@ -201,19 +234,22 @@ func (d *Daemon) hopKeysSnapshot() map[string]string {
 // send so the next counterSamples() call re-reports them. Without this, a
 // dropped counters frame silently discards traffic and undercounts quota.
 // Bytes that no longer fit in the cursor (the kernel counter was flushed to
-// zero after the sample) are put back on pendingCounters instead of dropped.
+// zero after the sample) are put back as a pending frame instead of dropped.
 func (d *Daemon) reAddCounters(samples []wsproto.CounterSample) {
 	d.countersMu.Lock()
 	defer d.countersMu.Unlock()
 	if d.lastCounters == nil {
-		d.pendingCounters = append(d.pendingCounters, samples...)
+		if len(samples) > 0 {
+			d.pendingCounterFrames = append(d.pendingCounterFrames, samples)
+		}
 		return
 	}
+	var lost []wsproto.CounterSample
 	for _, s := range samples {
 		key := s.Proto + "/" + strconv.Itoa(s.ListenPort)
 		last, ok := d.lastCounters[key]
 		if !ok {
-			d.pendingCounters = append(d.pendingCounters, s)
+			lost = append(lost, s)
 			continue
 		}
 		up := last[0] - s.BytesUp
@@ -234,10 +270,13 @@ func (d *Daemon) reAddCounters(samples []wsproto.CounterSample) {
 		}
 		d.lastCounters[key] = [2]int64{up, down}
 		if lostUp > 0 || lostDown > 0 {
-			d.pendingCounters = append(d.pendingCounters, wsproto.CounterSample{
+			lost = append(lost, wsproto.CounterSample{
 				ListenPort: s.ListenPort, Proto: s.Proto, HopKey: s.HopKey,
 				BytesUp: lostUp, BytesDown: lostDown,
 			})
 		}
+	}
+	if len(lost) > 0 {
+		d.pendingCounterFrames = append(d.pendingCounterFrames, lost)
 	}
 }

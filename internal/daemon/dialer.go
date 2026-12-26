@@ -20,6 +20,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"nft/internal/netguard"
 	"nft/internal/nft"
 	"nft/internal/wsproto"
 )
@@ -119,13 +120,15 @@ type DialerConfig struct {
 	// The daemon clears the tui segment so rules now live server-side only.
 	OnMigrated func()
 
-	// CountersFn returns deltas since the last call. nil = skip counters.
-	CountersFn func() []wsproto.CounterSample
+	// CountersFn returns counter samples as ordered frames since the
+	// last call (audit E1: pre/post-flush epochs travel as separate
+	// frames and must be sent in order). nil = skip counters.
+	CountersFn func() [][]wsproto.CounterSample
 
-	// CountersReadd rolls a batch of deltas back into the sampler's cursor after
-	// a failed send, so the bytes are re-reported next tick instead of being
-	// silently lost (which would systematically undercount quota/billing).
-	CountersReadd func([]wsproto.CounterSample)
+	// CountersRequeue puts unsent frames back after a failed send, so
+	// the bytes are re-reported next tick instead of being silently
+	// lost (which would systematically undercount quota/billing).
+	CountersRequeue func([][]wsproto.CounterSample)
 
 	// SnapshotFn reads kernel totals and hop keys without moving the billing
 	// cursor. nil answers the pull with an error so a missing reader is not
@@ -890,24 +893,33 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 			if d.cfg.CountersFn == nil {
 				continue
 			}
-			samples := d.cfg.CountersFn()
-			if len(samples) == 0 {
+			frames := d.cfg.CountersFn()
+			if len(frames) == 0 {
 				continue
 			}
-			cp, err := json.Marshal(wsproto.Counters{Samples: samples})
-			if err != nil {
-				log.Printf("dialer: marshal %s: %v", wsproto.TypeCounters, err)
-				continue
-			}
-			if err := d.writeOne(ctx, ws, wsproto.Envelope{Type: wsproto.TypeCounters, Payload: cp}); err != nil {
-				log.Printf("dialer: write %s: %v", wsproto.TypeCounters, err)
-				if d.cfg.CountersReadd != nil {
-					d.cfg.CountersReadd(samples)
+			// Frames go out strictly in order (audit E1): a pre-flush
+			// epoch's totals must settle at the panel before the next
+			// epoch's, or the fold at the panel drops the older tail.
+			for i, frame := range frames {
+				cp, err := json.Marshal(wsproto.Counters{Samples: frame})
+				if err != nil {
+					log.Printf("dialer: marshal %s: %v", wsproto.TypeCounters, err)
+					if d.cfg.CountersRequeue != nil {
+						d.cfg.CountersRequeue(frames[i:])
+					}
+					break
 				}
-				// Counters are best-effort periodic telemetry; a single failed
-				// write on a flaky link should not tear the whole control
-				// channel down. The reader will still detect a truly dead conn.
-				continue
+				if err := d.writeOne(ctx, ws, wsproto.Envelope{Type: wsproto.TypeCounters, Payload: cp}); err != nil {
+					log.Printf("dialer: write %s: %v", wsproto.TypeCounters, err)
+					if d.cfg.CountersRequeue != nil {
+						d.cfg.CountersRequeue(frames[i:])
+					}
+					// Counters are best-effort periodic telemetry; a single
+					// failed write on a flaky link should not tear the whole
+					// control channel down. The reader will still detect a
+					// truly dead conn.
+					break
+				}
 			}
 		case res := <-d.upgradeCh:
 			ap, _ := json.Marshal(res.ack)
@@ -1009,9 +1021,40 @@ func jitter(d time.Duration) time.Duration {
 	return d + time.Duration((rand.Float64()*2-1)*delta)
 }
 
+// probeLookupIP is a test seam for doProbe's resolver.
+var probeLookupIP = net.LookupIP
+
+// doProbe dials a probe target. The target arrives from the panel,
+// where a non-admin only needs a node grant to name one — so the agent
+// applies the shared public-only destination guard itself (audit A3):
+// every resolved address must pass netguard's user tier, and the dial
+// uses a checked address literal so the checked set is the dialed set.
 func doProbe(target string, mode string) wsproto.ProbeAck {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return wsproto.ProbeAck{Error: "目标格式应为 host:port"}
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return wsproto.ProbeAck{Error: "目标端口无效"}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ips, err := netguard.CheckHost(ctx, host, netguard.TierUser, func(ctx context.Context, h string) ([]net.IP, error) {
+		return probeLookupIP(h)
+	})
+	cancel()
+	if err != nil {
+		return wsproto.ProbeAck{Error: err.Error()}
+	}
+	return probeDial(ips[0].String(), port, mode)
+}
+
+// probeDial performs the timed dial to an already-validated address and
+// applies the probe result semantics (in rtt mode a refused SYN still
+// proves reachability and counts as a latency sample).
+func probeDial(ip string, port int, mode string) wsproto.ProbeAck {
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", target, 5*time.Second)
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, strconv.Itoa(port)), 5*time.Second)
 	elapsed := time.Since(start)
 	if err != nil {
 		// RTT mode: a refused SYN still reached the host, so count that as

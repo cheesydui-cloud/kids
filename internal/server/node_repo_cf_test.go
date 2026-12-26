@@ -189,7 +189,7 @@ func TestSettingsCFTokenMaskAndClear(t *testing.T) {
 	if strings.Contains(string(raw), "abcd1234efgh5678") {
 		t.Fatal("full token leaked in GET /settings")
 	}
-	stored, _ := db.GetSetting(d, "cf_api_token")
+	stored, _ := db.GetSettingSecret(d, "cf_api_token")
 	if stored != "abcd1234efgh5678" {
 		t.Fatalf("stored=%q", stored)
 	}
@@ -205,7 +205,7 @@ func TestSettingsCFTokenMaskAndClear(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("clear: %d %s", rec.Code, rec.Body.String())
 	}
-	stored, _ = db.GetSetting(d, "cf_api_token")
+	stored, _ = db.GetSettingSecret(d, "cf_api_token")
 	if stored != "" {
 		t.Fatalf("token not cleared: %q", stored)
 	}

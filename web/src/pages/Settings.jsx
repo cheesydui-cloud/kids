@@ -110,6 +110,8 @@ export default function Settings() {
   const migrateFileRef = useRef(null)
   const [migrateBusy, setMigrateBusy] = useState(false)
   const [migrateConfirmText, setMigrateConfirmText] = useState('')
+  const [migratePass, setMigratePass] = useState('')
+  const [migrateImportPass, setMigrateImportPass] = useState('')
 
   useEffect(() => {
     api.get('/settings').then(data => {
@@ -358,10 +360,14 @@ export default function Settings() {
   }
 
   const exportMigrate = async () => {
+    if (migratePass.length < 8) {
+      toast('请先设置至少 8 位的导出密码（搬家包内含全部凭证）', 'error')
+      return
+    }
     setMigrateBusy(true)
     setError('')
     try {
-      const res = await fetch('/api/settings/migrate', { credentials: 'same-origin' })
+      const res = await fetch('/api/settings/migrate', { credentials: 'same-origin', headers: { 'X-Migrate-Passphrase': migratePass } })
       if (res.status === 401) {
         window.dispatchEvent(new CustomEvent('nf-unauthorized'))
         throw new Error('登录已过期，请重新登录')
@@ -390,7 +396,7 @@ export default function Settings() {
       a.click()
       a.remove()
       URL.revokeObjectURL(url)
-      toast('搬家包已下载，按机密文件保存')
+      toast('加密搬家包已下载，密码请另行保管（导入时需要）')
     } catch (err) {
       setError(err.message)
       toast(err.message, 'error')
@@ -420,6 +426,7 @@ export default function Settings() {
       const fd = new FormData()
       fd.append('file', file)
       fd.append('confirm', '覆盖本机数据')
+      if (migrateImportPass) fd.append('passphrase', migrateImportPass)
       const res = await fetch('/api/settings/migrate', { method: 'POST', body: fd, credentials: 'same-origin' })
       const ct = res.headers.get('content-type') || ''
       let data = null
@@ -491,6 +498,10 @@ export default function Settings() {
               busy={migrateBusy}
               confirmText={migrateConfirmText}
               setConfirmText={setMigrateConfirmText}
+              migratePass={migratePass}
+              setMigratePass={setMigratePass}
+              migrateImportPass={migrateImportPass}
+              setMigrateImportPass={setMigrateImportPass}
               fileRef={migrateFileRef}
               onExport={exportMigrate}
               onImport={importMigrate}
@@ -1154,7 +1165,7 @@ function backupKeySource(src, file) {
   return '尚未初始化。'
 }
 
-function MigratePanel({ busy, confirmText, setConfirmText, fileRef, onExport, onImport }) {
+function MigratePanel({ busy, confirmText, setConfirmText, migratePass, setMigratePass, migrateImportPass, setMigrateImportPass, fileRef, onExport, onImport }) {
   const [backup, setBackup] = useState(null)
   const [backupErr, setBackupErr] = useState('')
 
@@ -1173,7 +1184,7 @@ function MigratePanel({ busy, confirmText, setConfirmText, fileRef, onExport, on
       <div>
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">本地备份</h3>
         <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">
-          面板定时把数据库留在本机 backups 目录。这里只说明怎么恢复，不会在页面里覆盖正在使用的库。
+          面板定时把数据库留在本机 backups 目录。这里只说明怎么恢复，不会在页面里覆盖正在使用的库。备份与搬家包都包含全部凭证（节点 Token 为哈希，但订阅密钥与加密设置的解开能力都在其中），请按机密文件保管，不要外传。
         </p>
         {backupErr && <p className="text-[13px] text-rose-700 dark:text-rose-300 m-0 mb-3">{backupErr}</p>}
         {backup && (
@@ -1214,10 +1225,19 @@ function MigratePanel({ busy, confirmText, setConfirmText, fileRef, onExport, on
       <div className="border-t border-line-soft pt-8">
         <h3 className="text-[15px] font-semibold text-ink m-0 mb-1.5">导出全部数据</h3>
         <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">
-          打一份完整搬家包：用户、节点、规则、流量、订阅口令、落地库、公告、文档、Logo、设置。节点机器不用动。包里有密钥，按机密文件保存。
+          打一份完整搬家包：用户、节点、规则、流量、订阅口令、落地库、公告、文档、Logo、设置。节点机器不用动。包里有全部凭证，导出必须设置密码加密，密码忘了包就打不开。
         </p>
-        <button type="button" className="btn-secondary px-4" disabled={busy} onClick={onExport}>
-          {busy ? '处理中…' : '导出全部数据'}
+        <input
+          className="input-field w-full max-w-[360px] mb-3 block"
+          type="password"
+          autoComplete="new-password"
+          placeholder="导出密码（至少 8 位）"
+          value={migratePass}
+          onChange={e => setMigratePass(e.target.value)}
+          disabled={busy}
+        />
+        <button type="button" className="btn-secondary px-4" disabled={busy || migratePass.length < 8} onClick={onExport}>
+          {busy ? '处理中…' : '导出全部数据（加密）'}
         </button>
       </div>
       <div className="border-t border-line-soft pt-8">
@@ -1225,7 +1245,16 @@ function MigratePanel({ busy, confirmText, setConfirmText, fileRef, onExport, on
         <p className="text-[13px] text-ink-mut m-0 mb-4 leading-relaxed">
           新面板先空装，再把搬家包导进来。会清空本机现有数据，不能和现有账号合并。导入后面板重启；节点 token 不变，域名没换就会自己连回来。
         </p>
-        <p className="text-[13px] text-ink-soft m-0 mb-2">在下面打「覆盖本机数据」后再选文件。</p>
+        <p className="text-[13px] text-ink-soft m-0 mb-2">在下面打「覆盖本机数据」后再选文件。加密搬家包（.tgz.enc）先填导出时设置的密码；旧版未加密包可留空。</p>
+        <input
+          className="input-field w-full max-w-[360px] mb-3 block"
+          type="password"
+          autoComplete="off"
+          placeholder="搬家包密码（加密包必填）"
+          value={migrateImportPass}
+          onChange={e => setMigrateImportPass(e.target.value)}
+          disabled={busy}
+        />
         <input
           className="input-field w-full max-w-[360px] mb-3"
           type="text"
@@ -1247,13 +1276,13 @@ function MigratePanel({ busy, confirmText, setConfirmText, fileRef, onExport, on
           <input
             ref={fileRef}
             type="file"
-            accept=".tgz,.tar.gz,application/gzip"
+            accept=".tgz,.tar.gz,.enc,application/gzip,application/octet-stream"
             className="hidden"
             onChange={e => onImport(e.target.files?.[0])}
           />
         </div>
         <p className="text-[12px] text-ink-mut mt-3 m-0">
-          网站打不开时，SSH 执行 <span className="font-mono">nft-server export -o /root/kids-migrate.tgz</span> 和 <span className="font-mono">nft-server import 包.tgz</span>。
+          网站打不开时，SSH 执行 <span className="font-mono">nft-server export -passphrase 密码 -o /root/kids-migrate.tgz</span> 和 <span className="font-mono">nft-server import -passphrase 密码 包.tgz</span>。
         </p>
       </div>
     </div>

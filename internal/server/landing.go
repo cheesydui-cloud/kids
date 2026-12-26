@@ -217,7 +217,9 @@ func (s *Server) apiSetUserLanding(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	db.WriteAudit(s.DB, u.ID, "user.set_landing", strconv.FormatInt(id, 10), subURL)
+	// Audit B5: the subscription URL carries a token; the audit
+	// payload records only that one was set (and its host).
+	db.WriteAudit(s.DB, u.ID, "user.set_landing", strconv.FormatInt(id, 10), auditURLMarker(subURL))
 	// Return a fresh preview so the admin sees what the source resolved to,
 	// and materialize it while the resolution is known-good.
 	target, _ := db.GetUserByID(s.DB, id)

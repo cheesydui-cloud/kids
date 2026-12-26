@@ -67,7 +67,7 @@ func cellgwACMEAttemptSetting(nodeID int64) string {
 
 func (s *Server) cellgwACMEStoredPair(nodeID int64) (certPEM, keyPEM string) {
 	certPEM, _ = db.GetSetting(s.DB, cellgwACMECertSetting(nodeID))
-	keyPEM, _ = db.GetSetting(s.DB, cellgwACMEKeySetting(nodeID))
+	keyPEM, _ = db.GetSettingSecret(s.DB, cellgwACMEKeySetting(nodeID))
 	return certPEM, keyPEM
 }
 
@@ -99,7 +99,7 @@ func (s *Server) newACMEIssuer(cf *cloudflare.Client) *acmeIssuer {
 		settle:       5 * time.Second,
 		saveAccount: func(keyPEM, uri string) {
 			if keyPEM != "" {
-				_ = db.SetSetting(s.DB, settingACMEAccountKey, keyPEM)
+				_ = db.SetSettingSecret(s.DB, settingACMEAccountKey, keyPEM)
 			}
 			if uri != "" {
 				_ = db.SetSetting(s.DB, settingACMEAccountURI, uri)
@@ -458,7 +458,7 @@ func (s *Server) runCellgwACME(nodeID int64) {
 	}
 	iss := s.newACMEIssuer(cf)
 	// Account key bootstrap: load from settings or create + persist.
-	keyPEM, _ := db.GetSetting(s.DB, settingACMEAccountKey)
+	keyPEM, _ := db.GetSettingSecret(s.DB, settingACMEAccountKey)
 	if strings.TrimSpace(keyPEM) != "" {
 		blk, _ := pem.Decode([]byte(keyPEM))
 		if blk != nil {
@@ -479,7 +479,7 @@ func (s *Server) runCellgwACME(nodeID int64) {
 			return
 		}
 		iss.accountKey = k
-		_ = db.SetSetting(s.DB, settingACMEAccountKey, string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})))
+		_ = db.SetSettingSecret(s.DB, settingACMEAccountKey, string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})))
 	}
 	iss.accountURI, _ = db.GetSetting(s.DB, settingACMEAccountURI)
 
@@ -499,7 +499,7 @@ func (s *Server) runCellgwACME(nodeID int64) {
 		fail(fmt.Errorf("证书存不进面板：%w", err))
 		return
 	}
-	if err := db.SetSetting(s.DB, cellgwACMEKeySetting(nodeID), string(keyPEMb)); err != nil {
+	if err := db.SetSettingSecret(s.DB, cellgwACMEKeySetting(nodeID), string(keyPEMb)); err != nil {
 		fail(fmt.Errorf("私钥存不进面板：%w", err))
 		return
 	}

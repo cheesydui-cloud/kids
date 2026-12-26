@@ -101,7 +101,7 @@ func TestBuildRules_FillsOwnerName(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rl2 := &db.Rule{NodeID: n.ID, Name: "no-owner", Proto: "tcp", ExitHost: "10.0.0.1", ExitPort: 18000}
+	rl2 := &db.Rule{NodeID: n.ID, Name: "no-owner", Proto: "tcp", ExitHost: "203.0.113.1", ExitPort: 18000}
 	ruleID2, err := db.CreateRule(tx2, rl2)
 	if err != nil {
 		tx2.Rollback()

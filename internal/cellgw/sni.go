@@ -91,6 +91,15 @@ func SniffConnection(conn net.Conn) (*SniffResult, error) {
 		res.SNI = sni
 		return res, nil
 	}
+	// Not TLS: only plain HTTP is worth parsing. If the first bytes
+	// cannot be the start of any HTTP method, bail out immediately
+	// (audit D8) — the pre-fix code fed every client-speaks-first
+	// binary protocol to the HTTP reader, which waited for a blank
+	// line / 32KB / the sniff deadline before giving up, parking a
+	// takeover slot the whole time.
+	if !looksLikeHTTPStart(br) {
+		return res, errors.New("sniff: not TLS or HTTP")
+	}
 	// Plain HTTP: read until end of headers, extract Host.
 	host, err := readHTTPHost(br)
 	if err != nil {
@@ -224,6 +233,25 @@ func parseServerNameList(body []byte) (string, error) {
 // bound until the sniff deadline — on a 512MB node that is a real
 // hazard from a single connection. ReadSlice fragments keep every
 // step under the cap.
+var httpMethods = []string{"GET ", "POST", "HEAD", "PUT ", "DELETE", "OPTIONS", "PATCH", "CONNECT", "TRACE"}
+
+// looksLikeHTTPStart reports whether the buffered prefix could still
+// grow into one of the HTTP methods. A short peek that errors (peer
+// sent less) is judged on the bytes that did arrive.
+func looksLikeHTTPStart(br *bufio.Reader) bool {
+	b, _ := br.Peek(8)
+	if len(b) == 0 {
+		return false
+	}
+	cand := strings.ToUpper(string(b))
+	for _, m := range httpMethods {
+		if strings.HasPrefix(m, cand) || strings.HasPrefix(cand, m) {
+			return true
+		}
+	}
+	return false
+}
+
 func readHTTPHost(br *bufio.Reader) (string, error) {
 	var head, lineBuf bytes.Buffer
 	for {

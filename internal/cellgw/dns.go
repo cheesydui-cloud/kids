@@ -28,7 +28,12 @@ type RuleSets struct {
 // Counters are the display-only statistics the panel shows (design §7:
 // never billed, never per-domain).
 type Counters struct {
-	Queries       atomic.Uint64
+	Queries atomic.Uint64
+	// Delivered counts answers actually written back (audit D7):
+	// Queries is an ARRIVAL count (refused, rate-limited, FORMERR
+	// and failed writes all included) and the card now labels it
+	// that way instead of presenting it as served queries.
+	Delivered     atomic.Uint64
 	DirectAnswers atomic.Uint64
 	// DirectFallback counts direct answers that only exist because
 	// the domestic DoH path failed and the foreign resolver's answer
@@ -119,6 +124,7 @@ func loadReason(v *atomic.Value) string {
 
 type CountersSnapshot struct {
 	Queries        uint64 `json:"queries"`
+	Delivered      uint64 `json:"delivered"`
 	DirectAnswers  uint64 `json:"direct_answers"`
 	DirectFallback uint64 `json:"direct_fallback"`
 	GatewayAnswers uint64 `json:"gateway_answers"`
@@ -147,6 +153,7 @@ type CountersSnapshot struct {
 func (c *Counters) Snapshot() CountersSnapshot {
 	return CountersSnapshot{
 		Queries:                 c.Queries.Load(),
+		Delivered:               c.Delivered.Load(),
 		DirectAnswers:           c.DirectAnswers.Load(),
 		DirectFallback:          c.DirectFallback.Load(),
 		GatewayAnswers:          c.GatewayAnswers.Load(),
@@ -286,7 +293,6 @@ func (e *Engine) AllowedSource(src net.IP) bool { return e.allowedSource(src) }
 // response message to send (already addressed as a reply to q).
 func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg {
 	e.Counters.Queries.Add(1)
-	e.noteObserved(srcIP)
 	resp := new(dns.Msg)
 	resp.SetReply(q)
 	resp.RecursionAvailable = true
@@ -300,6 +306,12 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 		resp.Rcode = dns.RcodeRefused
 		return resp
 	}
+	// Observation bookkeeping only for sources that PASSED the gate
+	// (audit D8): recording before the check put refused strangers'
+	// /24s into the whitelist helper list, where an operator could
+	// bulk-approve scanner networks. In observe mode every source
+	// passes allowedSource, so observation capture still works.
+	e.noteObserved(srcIP)
 	// Per-source query rate limit (audit L1). Over-rate queries get the
 	// same REFUSED a non-whitelisted source gets: cheap to generate,
 	// and a well-behaved resolver backs off.
@@ -523,7 +535,9 @@ func (e *Engine) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	m := e.Decide(ctx, r, src)
-	_ = w.WriteMsg(m)
+	if err := w.WriteMsg(m); err == nil {
+		e.Counters.Delivered.Add(1)
+	}
 }
 
 func remoteIP(a net.Addr) net.IP {
@@ -647,7 +661,15 @@ func (l *dotListener) Accept() (net.Conn, error) {
 type Servers struct {
 	dot   *dns.Server
 	plain []*dns.Server
+	// errCh receives every serve goroutine's exit (audit D2): a DNS
+	// server that dies after a successful bind must surface as a
+	// service failure, not as a silently dead listener under a
+	// "running" status.
+	errCh chan error
 }
+
+// Errors returns the channel serve goroutine exits are reported on.
+func (s *Servers) Errors() <-chan error { return s.errCh }
 
 // StartServers starts the DoT listener (always) and the plain DNS
 // listener (only when PlainDNSAddr is set — tests / trusted LAN).
@@ -680,7 +702,8 @@ func (e *Engine) StartServers(tlsCfg *tls.Config) (*Servers, error) {
 	// before any of this runs.
 	dot.Listener = &dotListener{Listener: tcpLn, tlsCfg: tlsCfg, stats: &e.Counters, events: e.events}
 	s.dot = dot
-	go func() { _ = dot.ActivateAndServe() }()
+	s.errCh = make(chan error, 4)
+	go func() { s.errCh <- dot.ActivateAndServe() }()
 
 	if e.cfg.PlainDNSAddr != "" {
 		pc, err := net.ListenPacket("udp", e.cfg.PlainDNSAddr)
@@ -690,7 +713,7 @@ func (e *Engine) StartServers(tlsCfg *tls.Config) (*Servers, error) {
 		}
 		udpSrv := &dns.Server{Net: "udp", PacketConn: pc, Handler: e}
 		s.plain = append(s.plain, udpSrv)
-		go func() { _ = udpSrv.ActivateAndServe() }()
+		go func() { s.errCh <- udpSrv.ActivateAndServe() }()
 
 		ln, err := net.Listen("tcp", e.cfg.PlainDNSAddr)
 		if err != nil {
@@ -699,7 +722,7 @@ func (e *Engine) StartServers(tlsCfg *tls.Config) (*Servers, error) {
 		}
 		tcpSrv := &dns.Server{Net: "tcp", Listener: ln, Handler: e}
 		s.plain = append(s.plain, tcpSrv)
-		go func() { _ = tcpSrv.ActivateAndServe() }()
+		go func() { s.errCh <- tcpSrv.ActivateAndServe() }()
 	}
 	return s, nil
 }

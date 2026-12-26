@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sync"
 	"time"
 )
@@ -98,6 +99,16 @@ func (m *ExitManager) ProbeOnce(ctx context.Context) error {
 	m.mu.RLock()
 	url := m.probeURL
 	m.mu.RUnlock()
+	if verr := validateProbeTarget(ctx, url); verr != nil {
+		// A blocked configured target is a probe failure with the
+		// reason, never a dial (audit A6).
+		m.mu.Lock()
+		m.lastProbe = time.Now()
+		m.failStreak++
+		m.lastErr = verr.Error()
+		m.mu.Unlock()
+		return verr
+	}
 	err := probeThrough(ctx, m.configured, url)
 	if err != nil && probeURLFallback != "" && probeURLFallback != url {
 		if err2 := probeThrough(ctx, m.configured, probeURLFallback); err2 == nil {
@@ -218,6 +229,33 @@ var probeURLDefault = "https://www.gstatic.com/generate_204"
 
 // probeThrough fetches url through the exit dialer and requires a 204
 // or 200. It is a real end-to-end request (design §4), not a ping.
+// validateProbeTarget re-checks the CONFIGURED probe URL at probe
+// time (audit A6): the host must not be a blocked literal or resolve
+// into a blocked range, whatever the config says. The built-in
+// fallback target is a fixed public URL in code and is not subject
+// to config validation.
+func validateProbeTarget(ctx context.Context, rawurl string) error {
+	u, err := url.Parse(rawurl)
+	if err != nil || u.Hostname() == "" {
+		return nil // malformed URLs fail in the fetch itself, with the reason
+	}
+	host := u.Hostname()
+	if ip := net.ParseIP(host); ip != nil {
+		if IsBlockedTargetIP(ip) {
+			return fmt.Errorf("probe %s: host is in a blocked range", rawurl)
+		}
+		return nil
+	}
+	if ips, lerr := net.DefaultResolver.LookupIP(ctx, "ip", host); lerr == nil {
+		for _, ip := range ips {
+			if IsBlockedTargetIP(ip) {
+				return fmt.Errorf("probe %s: host resolves into a blocked range", rawurl)
+			}
+		}
+	}
+	return nil
+}
+
 func probeThrough(ctx context.Context, d ExitDialer, url string) error {
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {

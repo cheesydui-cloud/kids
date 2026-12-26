@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,9 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"time"
+
+	"nft/internal/netguard"
 )
 
 // DBTX is satisfied by both *sql.DB and *sql.Tx so rule helpers can run either
@@ -511,7 +515,7 @@ func DeleteRule(d *sql.DB, id int64) ([]int64, error) {
 	return nodes, nil
 }
 
-func CountRulesForUser(d *sql.DB, userID int64) (int, error) {
+func CountRulesForUser(d DBTX, userID int64) (int, error) {
 	return count(d, `SELECT COUNT(*) FROM rules WHERE owner_id=?`, userID)
 }
 
@@ -674,10 +678,53 @@ var ErrDuplicateChainNode = errors.New("同一节点不能在链路中重复")
 // Structural validation only: relay_host present, no repeated node,
 // port-range exhaustion, udp=>kernel. Policy (grant ownership, exit CIDR,
 // quota) is the caller's responsibility.
+// validateRuleExit enforces the shared netguard destination policy on a
+// rule's exit at materialization time (audit A1) — the layer every rule
+// write path funnels through, including the agent-WS handlers that
+// bypass the HTTP save validation. The tier comes from the rule owner's
+// role (an admin's own rules get the admin tier; a rule an admin created
+// for a user is held to the user's tier — the stricter reading).
+//
+// A literal IP is always checked. A hostname is checked against every
+// answer when it resolves from here; when it does not resolve from the
+// panel (split-horizon names, transient DNS), materialization does not
+// block — the agent independently refuses to apply the rule until the
+// name resolves to allowed addresses, so the fail-closed property holds
+// where the traffic would actually flow.
+func validateRuleExit(tx DBTX, r *Rule) error {
+	tier := netguard.TierUser
+	if r.OwnerID.Valid {
+		var role string
+		if err := tx.QueryRow(`SELECT role FROM users WHERE id=?`, r.OwnerID.Int64).Scan(&role); err == nil {
+			tier = netguard.TierForRole(role)
+		}
+	}
+	host := r.ExitHost
+	if ip := net.ParseIP(host); ip != nil {
+		if err := netguard.CheckIP(ip, tier); err != nil {
+			return fmt.Errorf("规则 %q 出口: %v", r.Name, err)
+		}
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	if err := netguard.CheckIPs(ips, tier); err != nil {
+		return fmt.Errorf("规则 %q 出口 %q: %v", r.Name, host, err)
+	}
+	return nil
+}
+
 func RegenerateRule(tx DBTX, r *Rule, hops []HopInput, avoid map[int64]int) (string, string, []int64, error) {
 	TouchDataEpoch()
 	if len(hops) == 0 {
 		return "", "", nil, fmt.Errorf("链路至少需要一跳")
+	}
+	if err := validateRuleExit(tx, r); err != nil {
+		return "", "", nil, err
 	}
 
 	type resolved struct {

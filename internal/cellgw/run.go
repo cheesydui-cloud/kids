@@ -33,6 +33,11 @@ func RunChild(configPath string) int {
 	cfg, err := LoadNodeConfig(configPath)
 	if err != nil {
 		log.Printf("cellgw: %v", err)
+		// The parsed config (and its WorkDir) is unavailable, but the
+		// config file's directory is the work dir by construction —
+		// record the reason there so the panel shows WHY, not just
+		// "exit status 1" (audit D8, completing the v0.25.14 work).
+		recordChildError(filepath.Dir(configPath), err)
 		return 1
 	}
 	svc, err := NewService(cfg)

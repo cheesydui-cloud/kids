@@ -287,7 +287,7 @@ func (s *Server) authorizedPo0FW(r *http.Request) ([]po0FWStoredItem, bool) {
 	if !ok || !po0FWKeyOK(mustPo0FWModuleKey(s.DB), key) {
 		return nil, false
 	}
-	raw, _ := db.GetSetting(s.DB, po0FWSettingKey)
+	raw, _ := db.GetSettingSecret(s.DB, po0FWSettingKey)
 	return parsePo0FWStored(raw), true
 }
 
@@ -378,7 +378,7 @@ func (s *Server) apiIssuePo0FWModule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	raw, _ := db.GetSetting(s.DB, po0FWSettingKey)
+	raw, _ := db.GetSettingSecret(s.DB, po0FWSettingKey)
 	items := parsePo0FWStored(raw)
 	phone := po0FWPhoneItems(items)
 	pinned := po0FWPinnedItems(items)

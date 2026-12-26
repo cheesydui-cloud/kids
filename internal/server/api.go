@@ -22,6 +22,7 @@ import (
 	"nft/internal/cloudflare"
 	"nft/internal/db"
 	"nft/internal/landing"
+	"nft/internal/netguard"
 	"nft/internal/resolver"
 )
 
@@ -43,6 +44,9 @@ func jsonErr(w http.ResponseWriter, code int, msg string) {
 
 func decodeJSON(r *http.Request, v any) error {
 	defer r.Body.Close()
+	// Audit E8: every JSON API body goes through here; cap it like
+	// the upload endpoints already do.
+	r.Body = http.MaxBytesReader(nil, r.Body, 1<<20)
 	return json.NewDecoder(r.Body).Decode(v)
 }
 
@@ -239,7 +243,7 @@ func (s *Server) apiMe(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	brand := s.brandingPayload()
 	panelName, _ := brand["panel_name"].(string)
-	userView := apiUserFullView(u)
+	userView := apiUserSelfView(u)
 	// Older clients still read has_landing_source. Fold in present landing
 	// exits, including node-pool imports with source='repo'. The panel no
 	// longer uses this flag for navigation.
@@ -615,14 +619,11 @@ func (s *Server) apiCreateNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer tx.Rollback()
-	n, err := db.CreateNode(tx, body.Name, "", strings.TrimSpace(body.Secret))
+	n, plaintextSecret, err := db.CreateNodeWithSecret(tx, body.Name, "", strings.TrimSpace(body.Secret))
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Secrets are stored in plaintext, so GetNode reloads carry it too; capturing
-	// it here keeps things clear regardless of whether the refresh below runs.
-	plaintextSecret := n.Secret
 	// Absent field and explicit 0 are indistinguishable on create, so 0 keeps
 	// the default 1.0; free (0) is set later via the dedicated endpoint.
 	if body.PortRange != "" {
@@ -655,17 +656,16 @@ func (s *Server) apiCreateNode(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]any{"node": nodeAdminView(n), "secret": plaintextSecret})
 }
 
-// nodeWithSecret re-exposes a node's secret on the admin node-detail response
-// only. db.Node.Secret is json:"-" so it never leaks elsewhere; the embedded
-// pointer promotes every other node field, and the explicit Secret field (at
-// depth 0) shadows the hidden embedded one, serializing as "secret" for the
-// install-command view. Secret is empty for legacy v3.0.0 rows whose stored
-// value is a non-recoverable hash (SecretHashed true) — the UI then prompts a
-// reset instead of showing an unusable value.
+// nodeWithSecret is the admin node-detail response shape. Since
+// v0.25.16 node secrets are stored only as SHA-256 hashes (audit B1),
+// the plaintext can never be read back: Secret is always empty and
+// SecretHashed tells the UI to prompt a token reset (which reveals the
+// fresh value once, in the reset response) instead of showing a token.
+// db.Node.Secret is json:"-" so the stored hash never leaks either.
 type nodeWithSecret struct {
 	adminNodeView
 	Secret       string `json:"secret"`
-	SecretLegacy bool   `json:"secret_legacy"`
+	SecretHashed bool   `json:"secret_hashed"`
 }
 
 func (s *Server) apiGetNode(w http.ResponseWriter, r *http.Request) {
@@ -746,18 +746,11 @@ func (s *Server) apiGetNode(w http.ResponseWriter, r *http.Request) {
 	}
 	lv := serverVersion()
 	normalizeAgentVersion(n, lv, latestAgentSHA)
-	// Node secrets are plaintext (secret_hashed=0) and shown for the install
-	// command. Legacy v3.0.0 rows stored a SHA-256 hash (secret_hashed=1) that
-	// can't be turned back into a usable token, so suppress it and flag the row
-	// so the UI prompts a reset.
-	var secretHashed int
-	s.DB.QueryRow(`SELECT secret_hashed FROM nodes WHERE id=?`, n.ID).Scan(&secretHashed)
-	shownSecret := n.Secret
-	if secretHashed == 1 {
-		shownSecret = ""
-	}
+	// Node secrets are hash-only at rest (audit B1): the detail view
+	// never carries the plaintext (it is unrecoverable by design). The
+	// UI prompts a reset when the operator needs the install command.
 	resp := map[string]any{
-		"node": nodeWithSecret{adminNodeView: nodeAdminView(n), Secret: shownSecret, SecretLegacy: secretHashed == 1}, "rule_hops": views, "panel_url": panelURL,
+		"node": nodeWithSecret{adminNodeView: nodeAdminView(n), Secret: "", SecretHashed: true}, "rule_hops": views, "panel_url": panelURL,
 		"panel_url_configured": panelURL != "",
 		"latest_agent_version": lv,
 		"latest_agent_sha":     latestAgentSHA,
@@ -1251,7 +1244,7 @@ func (s *Server) maybeSyncNodeCF(ctx context.Context, adminID int64, n *db.Node)
 	if n == nil || !n.CFSync {
 		return cfSyncResult{Attempted: false, Skipped: true, Message: "未开启 CF 同步"}
 	}
-	token, _ := db.GetSetting(s.DB, "cf_api_token")
+	token, _ := db.GetSettingSecret(s.DB, "cf_api_token")
 	if strings.TrimSpace(token) == "" {
 		msg := "未配置 Cloudflare API Token（请到系统设置填写）"
 		_ = db.SetNodeCFSyncResult(s.DB, n.ID, false, "", msg)
@@ -1690,6 +1683,11 @@ func (s *Server) apiResetNodeToken(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// Kick the live connection too (audit C6): the old credential must
+	// stop working now, not whenever the agent happens to reconnect.
+	if s.Hub != nil {
+		s.Hub.DisconnectNode(id)
+	}
 	db.WriteAudit(s.DB, u.ID, "node.reset_token", strconv.FormatInt(id, 10), n.Name)
 	jsonOK(w, map[string]any{"secret": secret})
 }
@@ -2028,8 +2026,43 @@ func normalizeMonitorURL(raw string) (string, error) {
 	return normalizeHTTPURL(raw, "监控地址")
 }
 
+// auditURLMarker reduces a URL to its host for audit logs (audit
+// B5): full subscription / webhook URLs carry credentials in path
+// or query and must never land in the audit table, which is both
+// admin-searchable and shipped inside every backup/export.
+func auditURLMarker(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		if raw == "" {
+			return "cleared"
+		}
+		return "set"
+	}
+	return "host:" + u.Host
+}
+
 func normalizeAlertWebhook(raw string) (string, error) {
-	return normalizeHTTPURL(raw, "告警地址")
+	// Audit A7: the webhook is POSTed node-event JSON by an
+	// unguarded client before this fix; require https at save time
+	// (the dial itself is guarded in node_alerts.go), and refuse a
+	// literal non-public host outright.
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", nil
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("告警地址必须是 https:// 开头的完整 URL")
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", fmt.Errorf("告警地址只支持 https")
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		if err := netguard.CheckIP(ip, netguard.TierUser); err != nil {
+			return "", fmt.Errorf("告警地址不允许指向非公网地址: %v", err)
+		}
+	}
+	return s, nil
 }
 
 func normalizeHTTPURL(raw, what string) (string, error) {
@@ -2054,7 +2087,7 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 	panelName, _ := db.GetSetting(s.DB, "panel_name")
 	showRate, _ := db.GetSetting(s.DB, "show_rate_to_user")
 	poolSize := poolSizeFromDB(s.DB)
-	cfToken, _ := db.GetSetting(s.DB, "cf_api_token")
+	cfToken, _ := db.GetSettingSecret(s.DB, "cf_api_token")
 	cfZone, _ := db.GetSetting(s.DB, "cf_zone_name")
 	cfTTLStr, _ := db.GetSetting(s.DB, "cf_ttl")
 	cfTTL := 1
@@ -2073,11 +2106,11 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	logoName, _ := db.GetSetting(s.DB, panelLogoSetting)
-	tgToken, _ := db.GetSetting(s.DB, "alert_telegram_bot_token")
+	tgToken, _ := db.GetSettingSecret(s.DB, "alert_telegram_bot_token")
 	tgConfigured, tgPrefix := maskedSecret(tgToken)
 	tgChat, _ := db.GetSetting(s.DB, "alert_telegram_chat_id")
 	webhook, _ := db.GetSetting(s.DB, "alert_webhook_url")
-	po0FW, _ := db.GetSetting(s.DB, po0FWSettingKey)
+	po0FW, _ := db.GetSettingSecret(s.DB, po0FWSettingKey)
 	po0Entries := po0FWEntriesFromStored(po0FW)
 	jsonOK(w, map[string]any{
 		"panel_url": panelURL, "panel_name": panelName,
@@ -2217,7 +2250,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		s.Hub.BroadcastConfigUpdate(poolSizeFromDB(s.DB), panelLeaseHoursFromDB(s.DB)*3600)
 	}
 	if body.CFClearToken {
-		if err := db.SetSetting(s.DB, "cf_api_token", ""); err != nil {
+		if err := db.SetSettingSecret(s.DB, "cf_api_token", ""); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -2227,7 +2260,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		// Empty means leave unchanged (UI password-style field).
 		if tok != "" {
 			tok = cloudflare.SanitizeAPIToken(tok)
-			if err := db.SetSetting(s.DB, "cf_api_token", tok); err != nil {
+			if err := db.SetSettingSecret(s.DB, "cf_api_token", tok); err != nil {
 				jsonErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -2252,10 +2285,10 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
-		db.WriteAudit(s.DB, u.ID, "settings.alert_webhook", hook, "")
+		db.WriteAudit(s.DB, u.ID, "settings.alert_webhook", auditURLMarker(hook), "")
 	}
 	if body.AlertClearTelegram {
-		if err := db.SetSetting(s.DB, "alert_telegram_bot_token", ""); err != nil {
+		if err := db.SetSettingSecret(s.DB, "alert_telegram_bot_token", ""); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -2267,7 +2300,7 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if tok != "" {
-			if err := db.SetSetting(s.DB, "alert_telegram_bot_token", tok); err != nil {
+			if err := db.SetSettingSecret(s.DB, "alert_telegram_bot_token", tok); err != nil {
 				jsonErr(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -2275,21 +2308,21 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if body.Po0ClearFW {
-		if err := db.SetSetting(s.DB, po0FWSettingKey, ""); err != nil {
+		if err := db.SetSettingSecret(s.DB, po0FWSettingKey, ""); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		_ = db.SetSetting(s.DB, po0FWModuleKeySetting, "")
 		db.WriteAudit(s.DB, u.ID, "settings.po0_fw", "cleared", "")
 	} else if body.Po0FWSet {
-		prev, _ := db.GetSetting(s.DB, po0FWSettingKey)
+		prev, _ := db.GetSettingSecret(s.DB, po0FWSettingKey)
 		existing := parsePo0FWStored(prev)
 		stored, entries, err := mergePo0FW(existing, body.Po0FWItems)
 		if err != nil {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if err := db.SetSetting(s.DB, po0FWSettingKey, stored); err != nil {
+		if err := db.SetSettingSecret(s.DB, po0FWSettingKey, stored); err != nil {
 			jsonErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -2520,6 +2553,10 @@ func (s *Server) apiCreateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	exitHost, exitPort, err := parseExit(body.Exit)
 	if err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateExitTarget(exitHost, netguard.TierAdmin); err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -2875,6 +2912,10 @@ func (s *Server) apiUpdateRule(w http.ResponseWriter, r *http.Request) {
 	}
 	exitHost, exitPort, err := parseExit(body.Exit)
 	if err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := validateExitTarget(exitHost, netguard.TierAdmin); err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -3240,6 +3281,18 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "角色须为 admin 或 user")
 		return
 	}
+	// Audit E4: an unparseable expiry used to be silently dropped
+	// AFTER the user was created, leaving a never-expiring account
+	// behind a 200 OK. Validate up front, like apiUpdateUserProfile.
+	var expiresAt *int64
+	if raw := strings.TrimSpace(body.ExpiresAt); raw != "" {
+		et, err := db.ParseBusinessDateEnd(raw)
+		if err != nil {
+			jsonErr(w, http.StatusBadRequest, "到期时间格式不正确（应为 YYYY-MM-DD）")
+			return
+		}
+		expiresAt = &et
+	}
 	hash, err := HashPassword(body.Password)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
@@ -3279,13 +3332,17 @@ func (s *Server) apiCreateUser(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if raw := strings.TrimSpace(body.ExpiresAt); raw != "" {
-		if et, err := db.ParseBusinessDateEnd(raw); err == nil {
-			s.DB.Exec(`UPDATE users SET expires_at=? WHERE id=?`, et, id)
+	if expiresAt != nil {
+		if _, err := s.DB.Exec(`UPDATE users SET expires_at=? WHERE id=?`, *expiresAt, id); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
 		}
 	}
 	if body.LandingSubURL != "" || body.AdminNote != "" {
-		s.DB.Exec(`UPDATE users SET landing_sub_url=?, admin_note=? WHERE id=?`, strings.TrimSpace(body.LandingSubURL), strings.TrimSpace(body.AdminNote), id)
+		if _, err := s.DB.Exec(`UPDATE users SET landing_sub_url=?, admin_note=? WHERE id=?`, strings.TrimSpace(body.LandingSubURL), strings.TrimSpace(body.AdminNote), id); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if body.GroupID > 0 {
 		if err := db.SetUserFolder(s.DB, id, body.GroupID); err != nil {
@@ -3410,6 +3467,22 @@ func (s *Server) apiBatchRevokeNodes(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, map[string]any{"ok": true})
 }
 
+// execUpdateChecked runs an UPDATE and reports whether it matched a
+// row (audit E5): several settings endpoints used to return
+// {"ok":true} for a target that does not exist, because they never
+// looked at RowsAffected.
+func execUpdateChecked(d *sql.DB, query string, args ...any) (bool, error) {
+	res, err := d.Exec(query, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (s *Server) apiSetUserQuota(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	id, err := urlParamInt64(r, "id")
@@ -3428,8 +3501,13 @@ func (s *Server) apiSetUserQuota(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "字节数无效")
 		return
 	}
-	if _, err := s.DB.Exec(`UPDATE users SET traffic_quota_bytes=? WHERE id=?`, body.TrafficQuotaBytes, id); err != nil {
+	matched, err := execUpdateChecked(s.DB, `UPDATE users SET traffic_quota_bytes=? WHERE id=?`, body.TrafficQuotaBytes, id)
+	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !matched {
+		jsonErr(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "user.set_quota_bytes", strconv.FormatInt(id, 10), strconv.FormatInt(body.TrafficQuotaBytes, 10))
@@ -3457,8 +3535,13 @@ func (s *Server) apiSetMaxForwards(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "配额数无效")
 		return
 	}
-	if _, err := s.DB.Exec(`UPDATE users SET max_forwards=? WHERE id=?`, body.MaxForwards, id); err != nil {
+	matched, err := execUpdateChecked(s.DB, `UPDATE users SET max_forwards=? WHERE id=?`, body.MaxForwards, id)
+	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !matched {
+		jsonErr(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "user.set_max_forwards", strconv.FormatInt(id, 10), strconv.Itoa(body.MaxForwards))
@@ -3523,13 +3606,16 @@ func (s *Server) apiResetUserTraffic(w http.ResponseWriter, r *http.Request) {
 		_ = db.SetUserDisabled(s.DB, id, false, "")
 	}
 	// re-dispatch rules on nodes that may have been excluded by per-node quota
+	dispatchFailed := false
 	if nodes, err := db.DistinctUserNodes(s.DB, id); err == nil {
 		for _, n := range nodes {
-			_ = s.dispatchToNode(n)
+			if err := s.dispatchToNode(n); err != nil {
+				dispatchFailed = true
+			}
 		}
 	}
 	db.WriteAudit(s.DB, u.ID, "user.reset_traffic", strconv.FormatInt(id, 10), "")
-	jsonOK(w, map[string]any{"ok": true})
+	jsonOK(w, map[string]any{"ok": true, "dispatch_failed": dispatchFailed})
 }
 
 func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
@@ -3582,14 +3668,28 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 		expiresAt = et
 	}
 
+	// Audit E6: cap before converting. 1e6 GB (~1 EB) and a 1000x
+	// rate are far beyond any real plan; beyond the caps the old
+	// code's float->int64 overflow wrapped to a negative value that
+	// was then "clamped" to 0 — which this column reads as
+	// UNLIMITED. Refuse instead.
+	if body.TrafficQuotaGB > 1_000_000 {
+		jsonErr(w, http.StatusBadRequest, "流量配额过大")
+		return
+	}
 	trafficQuotaBytes := int64(body.TrafficQuotaGB * 1073741824)
 	if trafficQuotaBytes < 0 {
-		trafficQuotaBytes = 0
+		jsonErr(w, http.StatusBadRequest, "流量配额无效")
+		return
 	}
 
 	billingRate := body.BillingRate
 	if billingRate <= 0 {
 		billingRate = 1.0
+	}
+	if billingRate > 1000 {
+		jsonErr(w, http.StatusBadRequest, "计费倍率过大（上限 1000）")
+		return
 	}
 	q := `UPDATE users SET expires_at=?, max_forwards=?, traffic_quota_bytes=?, traffic_reset_days=?, traffic_reset_day=?, admin_note=?, billing_rate_milli=?`
 	args := []any{expiresAt, body.MaxForwards, trafficQuotaBytes, body.TrafficResetDays, body.TrafficResetDay, strings.TrimSpace(body.AdminNote), db.RateMilli(billingRate)}
@@ -3606,8 +3706,13 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	q += ` WHERE id=?`
 	args = append(args, id)
-	if _, err := s.DB.Exec(q, args...); err != nil {
+	matched, err := execUpdateChecked(s.DB, q, args...)
+	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !matched {
+		jsonErr(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 
@@ -3616,12 +3721,15 @@ func (s *Server) apiUpdateUserProfile(w http.ResponseWriter, r *http.Request) {
 	// counter now exceeds the cap — enforce before the fan-out so the next
 	// push already excludes a freshly disabled owner.
 	s.enforceUserQuota(id)
+	dispatchFailed := false
 	if nodes, err := db.DistinctUserNodes(s.DB, id); err == nil {
 		for _, n := range nodes {
-			_ = s.dispatchToNode(n)
+			if err := s.dispatchToNode(n); err != nil {
+				dispatchFailed = true
+			}
 		}
 	}
-	jsonOK(w, map[string]any{"ok": true})
+	jsonOK(w, map[string]any{"ok": true, "dispatch_failed": dispatchFailed})
 }
 
 func (s *Server) apiToggleUser(w http.ResponseWriter, r *http.Request) {
@@ -3648,6 +3756,16 @@ func (s *Server) apiToggleUser(w http.ResponseWriter, r *http.Request) {
 	if err := db.SetUserDisabled(s.DB, id, willDisable, reason); err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if willDisable {
+		// Audit C8: kill live sessions too. Disabling alone left the
+		// sessions table untouched, so re-enabling resurrected any
+		// session issued before the ban (possibly the very device
+		// that caused it). The password-reset path already deletes
+		// sessions; disabling now matches it.
+		if _, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id); err != nil {
+			log.Printf("apiToggleUser: delete sessions for user %d: %v", id, err)
+		}
 	}
 	// Re-dispatch either way: disabling drops this user's rules from the
 	// affected nodes, enabling restores them.
@@ -3757,7 +3875,7 @@ func (s *Server) apiMyDashboard(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	showRate, _ := db.GetSetting(s.DB, "show_rate_to_user")
-	userView := apiUserFullView(u)
+	userView := apiUserSelfView(u)
 	// Same fix as apiMe: ensure has_landing_source is true for users with
 	// repo-imported exits so the sidebar stays consistent on the dashboard.
 	if !userView["has_landing_source"].(bool) {
@@ -3979,6 +4097,10 @@ func (s *Server) apiMyCreateRule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := validateExitTarget(exitHost, netguard.TierUser); err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	entryFamily, err := normalizeEntryFamily(body.EntryFamily)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
@@ -4020,26 +4142,10 @@ func (s *Server) apiMyCreateRule(w http.ResponseWriter, r *http.Request) {
 		hops[0].DesiredPort = body.EntryPort
 	}
 
-	// Per-node cap: counted by rule, so a composite rule counts once against
-	// the composite node's grant.
-	if cnt, _ := db.CountRulesForUserNode(s.DB, u.ID, body.NodeID); cnt+1 > grant.MaxForwards {
-		jsonErr(w, http.StatusConflict, fmt.Sprintf("超出该节点的转发上限（%d）", grant.MaxForwards))
-		return
-	}
-
-	// Global per-user quota.
-	if err := s.checkUserRuleQuota(u, len(hops), 0); err != nil {
-		jsonErr(w, http.StatusConflict, err.Error())
-		return
-	}
-
-	tx, err := s.DB.Begin()
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	defer tx.Rollback()
-
+	// Quota counts and the insert run inside one BEGIN IMMEDIATE
+	// transaction (audit C1): counting outside the transaction let
+	// concurrent creators all pass the same pre-limit count and
+	// overshoot the cap.
 	rl := &db.Rule{
 		NodeID:      body.NodeID,
 		OwnerID:     nullInt64(u.ID),
@@ -4051,20 +4157,44 @@ func (s *Server) apiMyCreateRule(w http.ResponseWriter, r *http.Request) {
 		EntryFamily: entryFamily,
 		ViaNodeIDs:  vias,
 	}
-	id, err := db.CreateRule(tx, rl)
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
+	var id int64
+	var entry, entryV6 string
+	var affected []int64
+	var regenErr error
+	txErr := db.RunImmediateTx(r.Context(), s.DB, func(tx db.DBTX) error {
+		// Per-node cap: counted by rule, so a composite rule counts once
+		// against the composite node's grant.
+		if cnt, _ := db.CountRulesForUserNode(tx, u.ID, body.NodeID); cnt+1 > grant.MaxForwards {
+			return &quotaError{msg: fmt.Sprintf("超出该节点的转发上限（%d）", grant.MaxForwards)}
+		}
+		// Global per-user quota.
+		if err := s.checkUserRuleQuota(tx, u, len(hops), 0); err != nil {
+			return err
+		}
+		var err error
+		id, err = db.CreateRule(tx, rl)
+		if err != nil {
+			return err
+		}
+		rl.ID = id
+		entry, entryV6, affected, err = db.RegenerateRule(tx, rl, hops, nil)
+		if err != nil {
+			regenErr = err
+			return err
+		}
+		return nil
+	})
+	if regenErr != nil {
+		jsonRegenerateErr(w, regenErr)
 		return
 	}
-	rl.ID = id
-
-	entry, entryV6, affected, err := db.RegenerateRule(tx, rl, hops, nil)
-	if err != nil {
-		jsonRegenerateErr(w, err)
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
+	if txErr != nil {
+		var qe *quotaError
+		if errors.As(txErr, &qe) {
+			jsonErr(w, http.StatusConflict, qe.msg)
+			return
+		}
+		jsonErr(w, http.StatusInternalServerError, txErr.Error())
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "rule.user_create", strconv.FormatInt(id, 10), name)
@@ -4138,6 +4268,10 @@ func (s *Server) apiMyUpdateRule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := validateExitTarget(exitHost, netguard.TierUser); err != nil {
+		jsonErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	entryFamily, err := normalizeEntryFamily(body.EntryFamily)
 	if err != nil {
 		jsonErr(w, http.StatusBadRequest, err.Error())
@@ -4192,19 +4326,7 @@ func (s *Server) apiMyUpdateRule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	// Per-node cap only when moving to a different node — the rule already
-	// counts against its current node, so a same-node edit can't exceed it.
-	if entryID != rl.NodeID {
-		if cnt, _ := db.CountRulesForUserNode(s.DB, u.ID, entryID); cnt+1 > grant.MaxForwards {
-			jsonErr(w, http.StatusConflict, fmt.Sprintf("超出该节点的转发上限（%d）", grant.MaxForwards))
-			return
-		}
-	}
-	// Global per-user quota, adjusted for this rule's existing hop count.
-	if err := s.checkUserRuleQuota(u, len(hops), len(oldHops)); err != nil {
-		jsonErr(w, http.StatusConflict, err.Error())
-		return
-	}
+	oldNodeID := rl.NodeID
 	rl.NodeID = entryID
 	rl.ViaNodeIDs = vias
 	rl.Name, rl.Proto, rl.ExitHost, rl.ExitPort = name, proto, exitHost, exitPort
@@ -4214,23 +4336,46 @@ func (s *Server) apiMyUpdateRule(w http.ResponseWriter, r *http.Request) {
 	if entryFamily != "" {
 		rl.EntryFamily = entryFamily
 	}
-	tx, err := s.DB.Begin()
-	if err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
+	// Quota counts and the update run inside one BEGIN IMMEDIATE
+	// transaction (audit C1), same as create.
+	var entry, entryV6 string
+	var affected []int64
+	var regenErr error
+	txErr := db.RunImmediateTx(r.Context(), s.DB, func(tx db.DBTX) error {
+		// Per-node cap only when moving to a different node — the rule
+		// already counts against its current node, so a same-node edit
+		// can't exceed it.
+		if entryID != oldNodeID {
+			if cnt, _ := db.CountRulesForUserNode(tx, u.ID, entryID); cnt+1 > grant.MaxForwards {
+				return &quotaError{msg: fmt.Sprintf("超出该节点的转发上限（%d）", grant.MaxForwards)}
+			}
+		}
+		// Global per-user quota, adjusted for this rule's existing hop count.
+		if err := s.checkUserRuleQuota(tx, u, len(hops), len(oldHops)); err != nil {
+			return err
+		}
+		if err := db.UpdateRuleHeader(tx, rl); err != nil {
+			return err
+		}
+		var err error
+		entry, entryV6, affected, err = db.RegenerateRule(tx, rl, hops, nil)
+		if err != nil {
+			regenErr = err
+			return err
+		}
+		return nil
+	})
+	if regenErr != nil {
+		jsonRegenerateErr(w, regenErr)
 		return
 	}
-	defer tx.Rollback()
-	if err := db.UpdateRuleHeader(tx, rl); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	entry, entryV6, affected, err := db.RegenerateRule(tx, rl, hops, nil)
-	if err != nil {
-		jsonRegenerateErr(w, err)
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		jsonErr(w, http.StatusInternalServerError, err.Error())
+	if txErr != nil {
+		var qe *quotaError
+		if errors.As(txErr, &qe) {
+			jsonErr(w, http.StatusConflict, qe.msg)
+			return
+		}
+		jsonErr(w, http.StatusInternalServerError, txErr.Error())
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "rule.user_save", strconv.FormatInt(id, 10), name)
@@ -4485,6 +4630,15 @@ func apiUserView(u *db.User) map[string]any {
 }
 
 // apiUserFullView includes quota/traffic/expiry fields for /api/me and admin detail.
+// apiUserSelfView is apiUserFullView for the user's own endpoints
+// (/api/me and the user dashboard): the admin-only internal note
+// must not be readable by its subject (audit B4).
+func apiUserSelfView(u *db.User) map[string]any {
+	m := apiUserFullView(u)
+	delete(m, "admin_note")
+	return m
+}
+
 func apiUserFullView(u *db.User) map[string]any {
 	m := apiUserView(u)
 	m["disabled"] = u.Disabled
@@ -4604,9 +4758,14 @@ func (s *Server) apiSetPerNodeMaxForwards(w http.ResponseWriter, r *http.Request
 		jsonErr(w, http.StatusBadRequest, "规则数上限至少为 1")
 		return
 	}
-	if _, err := s.DB.Exec(`UPDATE user_nodes SET max_forwards=? WHERE user_id=? AND node_id=?`,
-		body.MaxForwards, userID, nodeID); err != nil {
+	matched, err := execUpdateChecked(s.DB, `UPDATE user_nodes SET max_forwards=? WHERE user_id=? AND node_id=?`,
+		body.MaxForwards, userID, nodeID)
+	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !matched {
+		jsonErr(w, http.StatusNotFound, "该用户没有这个节点的授权记录")
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "user.set_node_max_forwards", strconv.FormatInt(userID, 10),
@@ -4637,9 +4796,14 @@ func (s *Server) apiSetPerNodeQuota(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusBadRequest, "字节数无效")
 		return
 	}
-	if _, err := s.DB.Exec(`UPDATE user_nodes SET traffic_quota_bytes=? WHERE user_id=? AND node_id=?`,
-		body.TrafficQuotaBytes, userID, nodeID); err != nil {
+	matched, err := execUpdateChecked(s.DB, `UPDATE user_nodes SET traffic_quota_bytes=? WHERE user_id=? AND node_id=?`,
+		body.TrafficQuotaBytes, userID, nodeID)
+	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !matched {
+		jsonErr(w, http.StatusNotFound, "该用户没有这个节点的授权记录")
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "user.set_node_quota", strconv.FormatInt(userID, 10),
@@ -4682,12 +4846,15 @@ func (s *Server) apiSetPerNodeRate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	affected, _ := db.RulesAffectedByNode(s.DB, userID, nodeID)
+	dispatchFailed := false
 	for _, id := range affected {
-		_ = s.dispatchToNode(id)
+		if err := s.dispatchToNode(id); err != nil {
+			dispatchFailed = true
+		}
 	}
 	db.WriteAudit(s.DB, u.ID, "user.set_node_rate", strconv.FormatInt(userID, 10),
 		fmt.Sprintf("node=%d mbps=%d", nodeID, body.RateMbps))
-	jsonOK(w, map[string]any{"ok": true})
+	jsonOK(w, map[string]any{"ok": true, "dispatch_failed": dispatchFailed})
 }
 
 func (s *Server) apiResetPerNodeTraffic(w http.ResponseWriter, r *http.Request) {
@@ -4708,11 +4875,14 @@ func (s *Server) apiResetPerNodeTraffic(w http.ResponseWriter, r *http.Request) 
 	}
 	// re-dispatch rules that may have been excluded due to this node's quota
 	affected, _ := db.RulesAffectedByNode(s.DB, userID, nodeID)
+	dispatchFailed := false
 	for _, n := range affected {
-		_ = s.dispatchToNode(n)
+		if err := s.dispatchToNode(n); err != nil {
+			dispatchFailed = true
+		}
 	}
 	db.WriteAudit(s.DB, u.ID, "user.reset_node_traffic", strconv.FormatInt(userID, 10), strconv.FormatInt(nodeID, 10))
-	jsonOK(w, map[string]any{"ok": true})
+	jsonOK(w, map[string]any{"ok": true, "dispatch_failed": dispatchFailed})
 }
 
 func (s *Server) apiSetResetDays(w http.ResponseWriter, r *http.Request) {
@@ -4746,8 +4916,13 @@ func (s *Server) apiSetResetDays(w http.ResponseWriter, r *http.Request) {
 	}
 	q += ` WHERE id=?`
 	args = append(args, id)
-	if _, err := s.DB.Exec(q, args...); err != nil {
+	matched, err := execUpdateChecked(s.DB, q, args...)
+	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !matched {
+		jsonErr(w, http.StatusNotFound, "用户不存在")
 		return
 	}
 	db.WriteAudit(s.DB, u.ID, "user.set_reset_days", strconv.FormatInt(id, 10), strconv.Itoa(body.TrafficResetDays))

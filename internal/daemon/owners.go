@@ -26,20 +26,25 @@ func MergedRuleset(owners OwnerRuleset) ([]nft.Rule, error) {
 		owner string
 		rule  nft.Rule
 	}
-	// (proto, src_port) → first owner that took it.
-	seen := make(map[string]holder)
+	// src_port → holders. Conflict detection uses the same overlap
+	// semantics as the free-port picker (audit C4): two rules clash
+	// when their protocols overlap — equal, or either is "tcp+udp".
+	// The pre-fix literal (proto, port) key let tcp/10001 and
+	// tcp+udp/10001 both through to a kernel-level failure.
+	byPort := make(map[int][]holder)
 	merged := make([]nft.Rule, 0)
 
 	for _, name := range names {
 		for _, r := range owners[name] {
-			key := fmt.Sprintf("%s/%d", r.Proto, r.SrcPort)
-			if prev, dup := seen[key]; dup {
-				return nil, fmt.Errorf(
-					"port %s already claimed by owner %q (rule %q); rejecting owner %q (rule %q)",
-					key, prev.owner, prev.rule.ID, name, r.ID,
-				)
+			for _, prev := range byPort[r.SrcPort] {
+				if prev.rule.Proto == r.Proto || prev.rule.Proto == "tcp+udp" || r.Proto == "tcp+udp" {
+					return nil, fmt.Errorf(
+						"port %s/%d already claimed by owner %q (rule %q); rejecting owner %q (rule %q)",
+						r.Proto, r.SrcPort, prev.owner, prev.rule.ID, name, r.ID,
+					)
+				}
 			}
-			seen[key] = holder{owner: name, rule: r}
+			byPort[r.SrcPort] = append(byPort[r.SrcPort], holder{owner: name, rule: r})
 			merged = append(merged, r)
 		}
 	}

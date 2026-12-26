@@ -93,6 +93,13 @@ func TestPlanNodeAlertSkipsDisabledAndComposite(t *testing.T) {
 }
 
 func TestPostAlertWebhook(t *testing.T) {
+	// Delivery mechanics are tested against a local httptest server;
+	// the production client's guarded dial (audit A7) rightly
+	// refuses loopback targets, so swap in a plain client here —
+	// the guard itself is covered by TestAlertWebhookGuardBlocksLocal.
+	oldClient := alertHTTP
+	alertHTTP = &http.Client{Timeout: nodeAlertHTTPTimeout}
+	defer func() { alertHTTP = oldClient }()
 	var got nodeAlert
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -136,9 +143,12 @@ func TestAlertSettingsHideToken(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("save: %d %s", rec.Code, rec.Body.String())
 	}
-	stored, _ := db.GetSetting(d, "alert_telegram_bot_token")
+	stored, _ := db.GetSettingSecret(d, "alert_telegram_bot_token")
 	if stored != token {
 		t.Fatalf("stored token mismatch")
+	}
+	if raw, _ := db.GetSetting(d, "alert_telegram_bot_token"); raw == token || raw == "" {
+		t.Fatalf("secret must be encrypted at rest (audit B2), raw=%q", raw)
 	}
 	req = newTestRequest("GET", "/api/settings", nil)
 	req.AddCookie(admin)

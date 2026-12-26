@@ -204,7 +204,7 @@ func loadPo0FWWhitelistMachine(ctx context.Context, name, token string) po0FWWhi
 }
 
 func (s *Server) apiPo0FWWhitelist(w http.ResponseWriter, r *http.Request) {
-	raw, err := db.GetSetting(s.DB, po0FWSettingKey)
+	raw, err := db.GetSettingSecret(s.DB, po0FWSettingKey)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, "读取失败")
 		return

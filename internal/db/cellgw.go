@@ -20,30 +20,71 @@ import (
 func cellgwConfigKey(nodeID int64) string  { return fmt.Sprintf("cellgw.config.%d", nodeID) }
 func cellgwEnabledKey(nodeID int64) string { return fmt.Sprintf("cellgw.enabled.%d", nodeID) }
 
+// cellgwStoredDoc is the single settings value for a node's gateway:
+// config + enabled in ONE document (audit C3). The pre-fix layout
+// wrote the two as separate settings in separate statements, so a
+// concurrent save (or a save racing a push) could hand the agent a
+// torn pair — new config with old enabled, or vice versa. One key,
+// one write, no tearing. The value stays encrypted via the secret
+// settings path (it embeds exit links).
+type cellgwStoredDoc struct {
+	Enabled bool   `json:"enabled"`
+	Config  string `json:"config"`
+}
+
+// decodeCellgwStored parses the stored value, accepting the legacy
+// plain-config shape (pre-C3 rows hold the bare config document).
+// The wrapper is recognised by having BOTH of its keys — a bare
+// NodeConfig document has neither a top-level "enabled" nor a
+// top-level "config" member.
+func decodeCellgwStored(raw string) (cellgwStoredDoc, bool) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+		return cellgwStoredDoc{}, false
+	}
+	if _, hasEnabled := probe["enabled"]; !hasEnabled {
+		return cellgwStoredDoc{}, false
+	}
+	if _, hasConfig := probe["config"]; !hasConfig {
+		return cellgwStoredDoc{}, false
+	}
+	var doc cellgwStoredDoc
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		return cellgwStoredDoc{}, false
+	}
+	return doc, true
+}
+
 // GetCellgwConfig returns (enabled, rawConfigJSON). rawConfigJSON is ""
 // when the node has never been configured.
 func GetCellgwConfig(d *sql.DB, nodeID int64) (bool, string, error) {
-	en, err := GetSetting(d, cellgwEnabledKey(nodeID))
+	raw, err := GetSettingSecret(d, cellgwConfigKey(nodeID))
 	if err != nil {
 		return false, "", err
 	}
-	raw, err := GetSetting(d, cellgwConfigKey(nodeID))
-	if err != nil {
-		return false, "", err
+	if raw != "" {
+		if doc, ok := decodeCellgwStored(raw); ok {
+			return doc.Enabled, doc.Config, nil
+		}
+		// Legacy row: the bare config document; enabled lives in the
+		// old separate key.
+		en, err := GetSetting(d, cellgwEnabledKey(nodeID))
+		if err != nil {
+			return false, "", err
+		}
+		return en == "1", raw, nil
 	}
-	return en == "1", raw, nil
+	return false, "", nil
 }
 
-// SetCellgwConfig stores the config document and the enabled flag.
+// SetCellgwConfig stores the config document and the enabled flag as
+// one atomic settings write (audit C3).
 func SetCellgwConfig(d *sql.DB, nodeID int64, enabled bool, rawConfig string) error {
-	if err := SetSetting(d, cellgwConfigKey(nodeID), rawConfig); err != nil {
+	doc, err := json.Marshal(cellgwStoredDoc{Enabled: enabled, Config: rawConfig})
+	if err != nil {
 		return err
 	}
-	v := "0"
-	if enabled {
-		v = "1"
-	}
-	return SetSetting(d, cellgwEnabledKey(nodeID), v)
+	return SetSettingSecret(d, cellgwConfigKey(nodeID), string(doc))
 }
 
 // CellgwStatusRow is one row of cellgw_status.

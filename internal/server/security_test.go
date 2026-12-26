@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -35,20 +36,21 @@ func TestNodeSecretNotLeakedToUser(t *testing.T) {
 		}
 	}
 
-	// Node secrets are stored in plaintext (secret_hashed=0) and echoed back to
-	// admins for the install command. Legacy v3.0.0 rows (secret_hashed=1) suppress
-	// the secret and flag secret_legacy=true instead.
+	// Since v0.25.16 (audit B1) node secrets are hash-only at rest: not
+	// even the admin detail may contain the plaintext — the value is
+	// shown exactly once, in the create/reset response. The detail
+	// reports secret_hashed=true and an empty secret.
 	admin := loginAsAdmin(t, d)
 	req := newTestRequest("GET", fmt.Sprintf("/api/nodes/%d", n.ID), nil)
 	req.AddCookie(admin)
 	rec := httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
 	body := rec.Body.String()
-	if !strings.Contains(body, secret) {
-		t.Errorf("admin node detail should contain the plaintext secret, body=%s", body)
+	if strings.Contains(body, secret) {
+		t.Errorf("admin node detail must NOT contain the plaintext secret, body=%s", body)
 	}
-	if !strings.Contains(body, `"secret_legacy":false`) {
-		t.Errorf("admin node detail should report secret_legacy=false for plaintext nodes, body=%s", body)
+	if !strings.Contains(body, `"secret_hashed":true`) {
+		t.Errorf("admin node detail should report secret_hashed=true, body=%s", body)
 	}
 }
 
@@ -60,13 +62,36 @@ func TestProbeNodeAuthorization(t *testing.T) {
 	s := newServer(t, d)
 
 	n, _ := db.CreateNode(d, "probe-node", "https://p", "sekret")
+	_ = db.UpdateNodeRelayHost(d, n.ID, "203.0.113.1")
 	granted, grantedCookie := loginAsUser(t, d, 10)
 	_ = db.GrantNode(d, granted, n.ID, 5, 0)
 	_, otherCookie := loginAsUser(t, d, 10)
 	adminCookie := loginAsAdmin(t, d)
 
-	probe := func(cookie *http.Cookie, node string) int {
-		url := "/api/probe?target=127.0.0.1:9"
+	// Seed a rule owned by the granted user exiting via this node, so
+	// the "own exit" probe target below exists (audit A3: a non-admin
+	// may only probe exits of their own rules on the node).
+	tx, err := d.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gr := &db.Rule{NodeID: n.ID, OwnerID: sql.NullInt64{Int64: granted, Valid: true}, Name: "mine", Proto: "tcp", ExitHost: "203.0.113.9", ExitPort: 443}
+	rid, err := db.CreateRule(tx, gr)
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	gr.ID = rid
+	if _, _, _, err := db.RegenerateRule(tx, gr, []db.HopInput{{NodeID: n.ID}}, nil); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	probe := func(cookie *http.Cookie, node, target string) int {
+		url := "/api/probe?target=" + target
 		if node != "" {
 			url += "&node=" + node
 		}
@@ -78,20 +103,26 @@ func TestProbeNodeAuthorization(t *testing.T) {
 	}
 
 	nodeParam := fmt.Sprintf("%d", n.ID)
-	if code := probe(otherCookie, nodeParam); code != http.StatusForbidden {
+	if code := probe(otherCookie, nodeParam, "127.0.0.1:9"); code != http.StatusForbidden {
 		t.Errorf("non-granted user probing node: want 403, got %d", code)
 	}
-	if code := probe(grantedCookie, nodeParam); code == http.StatusForbidden {
-		t.Errorf("granted user probing node: want non-403, got 403")
+	// Granted but arbitrary target: no longer allowed (A3) — a grant
+	// alone must not make the node a general-purpose scanner.
+	if code := probe(grantedCookie, nodeParam, "127.0.0.1:9"); code != http.StatusForbidden {
+		t.Errorf("granted user probing arbitrary target: want 403, got %d", code)
 	}
-	if code := probe(adminCookie, nodeParam); code == http.StatusForbidden {
+	// Granted and the target is their own rule's exit on this node.
+	if code := probe(grantedCookie, nodeParam, "203.0.113.9:443"); code == http.StatusForbidden {
+		t.Errorf("granted user probing own exit: want non-403, got 403")
+	}
+	if code := probe(adminCookie, nodeParam, "127.0.0.1:9"); code == http.StatusForbidden {
 		t.Errorf("admin probing node: want non-403, got 403")
 	}
 	// node-less panel dial: admin only.
-	if code := probe(grantedCookie, ""); code != http.StatusForbidden {
+	if code := probe(grantedCookie, "", "127.0.0.1:9"); code != http.StatusForbidden {
 		t.Errorf("non-admin node-less probe: want 403, got %d", code)
 	}
-	if code := probe(adminCookie, ""); code == http.StatusForbidden {
+	if code := probe(adminCookie, "", "127.0.0.1:9"); code == http.StatusForbidden {
 		t.Errorf("admin node-less probe: want non-403, got 403")
 	}
 }
@@ -195,11 +226,11 @@ func TestSecurityHeadersAndHealthz(t *testing.T) {
 		t.Fatalf("healthz status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	for k, want := range map[string]string{
-		"X-Content-Type-Options":    "nosniff",
-		"X-Frame-Options":           "DENY",
-		"Referrer-Policy":           "no-referrer",
-		"Content-Security-Policy":   "frame-ancestors 'none'",
-		"Permissions-Policy":        "camera=(), microphone=(), geolocation=()",
+		"X-Content-Type-Options":  "nosniff",
+		"X-Frame-Options":         "DENY",
+		"Referrer-Policy":         "no-referrer",
+		"Content-Security-Policy": "frame-ancestors 'none'",
+		"Permissions-Policy":      "camera=(), microphone=(), geolocation=()",
 	} {
 		if got := rec.Header().Get(k); got != want {
 			t.Errorf("%s = %q, want %q", k, got, want)

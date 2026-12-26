@@ -158,6 +158,8 @@ func StartBackups(d *sql.DB, dbPath string, interval time.Duration, keep int) fu
 			log.Printf("backup: ensure dir %s: %v", dir, err)
 			return
 		}
+		// Backups are full database copies (audit B2/S1): owner-only.
+		_ = os.Chmod(dir, 0o700)
 		dest := filepath.Join(dir, "panel-"+time.Now().Format("20060102-150405")+".db")
 		// VACUUM INTO refuses to overwrite. A backup for this second already
 		// existing means a near-simultaneous run (e.g. two processes overlapping
@@ -171,6 +173,7 @@ func StartBackups(d *sql.DB, dbPath string, interval time.Duration, keep int) fu
 			log.Printf("backup: %v", err)
 			return
 		}
+		_ = os.Chmod(dest, 0o600)
 		noteBackup(dir, keep, interval, filepath.Base(dest), nil)
 		pruneBackups(dir, keep)
 	}

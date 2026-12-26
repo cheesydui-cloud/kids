@@ -50,6 +50,7 @@ func TestMigrateExportImportRoundTrip(t *testing.T) {
 	}
 
 	req := newTestRequest("GET", "/api/settings/migrate", nil)
+	req.Header.Set("X-Migrate-Passphrase", "round-trip-pass")
 	req.AddCookie(admin)
 	rec := httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, req)
@@ -57,8 +58,8 @@ func TestMigrateExportImportRoundTrip(t *testing.T) {
 		t.Fatalf("export: %d %s", rec.Code, rec.Body.String())
 	}
 	ct := rec.Header().Get("Content-Type")
-	if !strings.Contains(ct, "gzip") {
-		t.Fatalf("content-type = %q", ct)
+	if !strings.Contains(ct, "octet-stream") {
+		t.Fatalf("content-type = %q (exports are passphrase-sealed since v0.25.16)", ct)
 	}
 	archive := rec.Body.Bytes()
 	if len(archive) < 32 {
@@ -73,6 +74,7 @@ func TestMigrateExportImportRoundTrip(t *testing.T) {
 	var body bytes.Buffer
 	w := multipart.NewWriter(&body)
 	_ = w.WriteField("confirm", "覆盖本机数据")
+	_ = w.WriteField("passphrase", "round-trip-pass")
 	part, err := w.CreateFormFile("file", "kids-migrate.tgz")
 	if err != nil {
 		t.Fatal(err)

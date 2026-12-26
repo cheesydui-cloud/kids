@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"embed"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"nft/internal/landing"
@@ -58,7 +60,43 @@ func Open(path string) (*sql.DB, error) {
 		d.Close()
 		return nil, err
 	}
+	// The database holds credential material (audit B2/S1): tighten the
+	// file (and its WAL sidecars) to owner-only on every open. Best
+	// effort — a read-only filesystem must not wedge startup.
+	if path != ":memory:" {
+		for _, p := range []string{path, path + "-wal", path + "-shm"} {
+			_ = os.Chmod(p, 0o600)
+		}
+	}
+	// Settings secrets (CF token, ACME keys, cellgw configs, …) are
+	// encrypted at rest with the subscription key (audit B2); convert
+	// any leftover plaintext rows now that the key is bound.
+	if err := EncryptPlainSettings(d); err != nil {
+		d.Close()
+		return nil, err
+	}
 	if err := hashLegacyAPITokens(d); err != nil {
+		d.Close()
+		return nil, err
+	}
+	// Node secrets: convert plaintext rows to hashes (values unchanged,
+	// agents keep working), dedupe shared secrets, and install the
+	// UNIQUE index (audit B1/C5). Deduped nodes get an audit trail —
+	// their credential changed under them and the operator must reset
+	// those tokens to learn the new values.
+	deduped, err := HashNodeSecrets(d)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	for _, nodeID := range deduped {
+		_ = WriteAudit(d, 0, "system.node_secret_dedupe",
+			strconv.FormatInt(nodeID, 10),
+			"节点 Token 与其他节点重复，已自动换新；请对该节点执行重置 Token 以获取新值")
+	}
+	// User requests: close duplicate open rows, then install the
+	// partial unique index behind the check-then-insert (audit C2).
+	if err := DedupeOpenUserRequests(d); err != nil {
 		d.Close()
 		return nil, err
 	}

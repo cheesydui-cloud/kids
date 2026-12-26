@@ -20,7 +20,9 @@ import (
 	"github.com/coder/websocket"
 
 	"nft/internal/db"
+	"nft/internal/netguard"
 	"nft/internal/nft"
+	"nft/internal/resolver"
 	"nft/internal/wsproto"
 )
 
@@ -87,6 +89,14 @@ type agentConn struct {
 	counterMu      sync.Mutex
 	counterPending []accountedSample
 	counterIndex   map[string]int
+	// counterRetry holds a batch whose ledger write failed (audit E2):
+	// it is never folded into newer samples and is re-applied, in
+	// order, before any newer batch. counterFlushMu serializes the
+	// flusher goroutines (counter worker, reader-sync flush, close
+	// path) so batches for one connection apply strictly in order
+	// (audit E1).
+	counterRetry   []accountedSample
+	counterFlushMu sync.Mutex
 	// lastSeenUnix is the last TouchNodeLastSeen attempt, in Unix nanoseconds.
 	lastSeenUnix atomic.Int64
 	// lastResourceWarning is the last watermark written for this session.
@@ -308,6 +318,23 @@ func (h *Hub) unregisterConn(ac *agentConn) {
 	_ = db.MarkNodeOffline(h.DB, ac.nodeID)
 }
 
+// DisconnectNode drops the node's live agent connection, if any. Used
+// when its credential is reset (audit C6): the old secret must stop
+// working immediately, not whenever the connection happens to drop.
+func (h *Hub) DisconnectNode(nodeID int64) {
+	h.mu.Lock()
+	ac, ok := h.conns[nodeID]
+	if ok {
+		delete(h.conns, nodeID)
+	}
+	h.mu.Unlock()
+	if !ok {
+		return
+	}
+	ac.signalClose()
+	_ = ac.ws.Close(websocket.StatusGoingAway, "token reset")
+}
+
 // Close gracefully shuts down every agent connection.
 func (h *Hub) Close() {
 	h.mu.Lock()
@@ -385,6 +412,13 @@ func (h *Hub) readerLoop(parent context.Context, ac *agentConn) {
 				continue
 			}
 			ac.enqueueCounters(co.Samples)
+			// Settle synchronously, in frame order (audit E1): the
+			// agent sends pre/post-flush epochs as separate frames,
+			// and the ledger cursor only advances correctly if each
+			// frame's totals are applied before the next frame folds
+			// in. A failure keeps the batch in the retry slot; the
+			// counter worker retries it (audit E2).
+			_ = h.flushPendingCounters(ac)
 		case wsproto.TypeCellgwStatus:
 			h.handleCellgwStatus(ac, env)
 		case wsproto.TypeRuleCreate:
@@ -921,11 +955,12 @@ func lookupNodeBySecret(d *sql.DB, secret string) (*db.Node, error) {
 	if secret == "" {
 		return nil, errors.New("empty secret")
 	}
-	// Node secrets are stored in plaintext; the agent presents the same value,
-	// so compare directly. (Legacy v3.0.0 rows stored a SHA-256 hash and will
-	// no longer match — those nodes must reset their token to reconnect.)
+	// Node secrets are stored as SHA-256 hashes (audit B1); the agent
+	// presents the plaintext value, so hash it and compare hashes. The
+	// UNIQUE index on nodes.secret (audit C5) guarantees the match is
+	// at most one node.
 	var id int64
-	err := d.QueryRow(`SELECT id FROM nodes WHERE secret=? AND disabled=0`, secret).Scan(&id)
+	err := d.QueryRow(`SELECT id FROM nodes WHERE secret=? AND disabled=0`, db.HashToken(secret)).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -1050,6 +1085,26 @@ func (h *Hub) applyRuleDelete(nodeID, ruleID int64) error {
 
 // handleRuleCreate creates a new single-hop rule on the requesting node.
 // The node must have an owner (via node.owner_id) who is active and within quota.
+// validateWSRuleExit applies the HTTP save path's exit checks to the
+// agent WS rule channel (audit A4): host syntax, port range, and the
+// netguard destination policy at the rule owner's tier. Before this,
+// the WS handlers wrote req.ExitHost/ExitPort straight into db.Rule,
+// bypassing every check the HTTP path enforces; the materialization
+// guard (batch 1) caught blocked destinations one step later, but
+// malformed hosts/ports were stored as-is.
+func validateWSRuleExit(host string, port int, ownerRole string) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("出口端口非法")
+	}
+	if host == "" {
+		return fmt.Errorf("出口地址不能为空")
+	}
+	if net.ParseIP(host) == nil && !resolver.PlausibleHostname(host) {
+		return fmt.Errorf("出口地址非法：%q 不是合法 IP 或域名", host)
+	}
+	return validateExitTarget(host, netguard.TierForRole(ownerRole))
+}
+
 func (h *Hub) handleRuleCreate(ac *agentConn, env wsproto.Envelope) {
 	var req wsproto.RuleCreate
 	if err := json.Unmarshal(env.Payload, &req); err != nil {
@@ -1079,19 +1134,11 @@ func (h *Hub) handleRuleCreate(ac *agentConn, env wsproto.Envelope) {
 		sendRuleAckErr(ac, env.ID, "用户已过期")
 		return
 	}
-	total, _ := db.CountRulesForUser(h.DB, ownerID)
-	if total >= u.MaxForwards {
-		sendRuleAckErr(ac, env.ID, fmt.Sprintf("超出用户最大转发数（%d）", u.MaxForwards))
+	if err := validateWSRuleExit(req.ExitHost, req.ExitPort, u.Role); err != nil {
+		sendRuleAckErr(ac, env.ID, err.Error())
 		return
 	}
-
-	tx, err := h.DB.Begin()
-	if err != nil {
-		sendRuleAckErr(ac, env.ID, "内部错误")
-		return
-	}
-	defer tx.Rollback()
-
+	// Quota count + insert in one BEGIN IMMEDIATE transaction (audit C1).
 	rl := &db.Rule{
 		NodeID:   ac.nodeID,
 		OwnerID:  sql.NullInt64{Int64: ownerID, Valid: true},
@@ -1101,24 +1148,32 @@ func (h *Hub) handleRuleCreate(ac *agentConn, env wsproto.Envelope) {
 		ExitPort: req.ExitPort,
 		Comment:  req.Comment,
 	}
-	id, err := db.CreateRule(tx, rl)
-	if err != nil {
-		sendRuleAckErr(ac, env.ID, err.Error())
-		return
-	}
-	rl.ID = id
-
 	hop := db.HopInput{NodeID: ac.nodeID, Mode: db.NormalizeForwardMode(req.Mode), ViaNodeID: ac.nodeID}
 	if req.ListenPort > 0 {
 		hop.DesiredPort = req.ListenPort
 	}
-	entry, _, affected, err := db.RegenerateRule(tx, rl, []db.HopInput{hop}, nil)
-	if err != nil {
-		sendRuleAckErr(ac, env.ID, err.Error())
-		return
-	}
-	if err := tx.Commit(); err != nil {
-		sendRuleAckErr(ac, env.ID, "提交失败")
+	var entry string
+	var affected []int64
+	txErr := db.RunImmediateTx(context.Background(), h.DB, func(tx db.DBTX) error {
+		total, _ := db.CountRulesForUser(tx, ownerID)
+		if total >= u.MaxForwards {
+			return &quotaError{msg: fmt.Sprintf("超出用户最大转发数（%d）", u.MaxForwards)}
+		}
+		id, err := db.CreateRule(tx, rl)
+		if err != nil {
+			return err
+		}
+		rl.ID = id
+		var e string
+		e, _, affected, err = db.RegenerateRule(tx, rl, []db.HopInput{hop}, nil)
+		if err != nil {
+			return err
+		}
+		entry = e
+		return nil
+	})
+	if txErr != nil {
+		sendRuleAckErr(ac, env.ID, txErr.Error())
 		return
 	}
 	if h.Redispatch != nil {
@@ -1165,6 +1220,12 @@ func (h *Hub) handleRuleUpdate(ac *agentConn, env wsproto.Envelope) {
 		return
 	}
 
+	if ou, oerr := db.GetUserByID(h.DB, *node.OwnerID); oerr == nil {
+		if err := validateWSRuleExit(req.ExitHost, req.ExitPort, ou.Role); err != nil {
+			sendRuleAckErr(ac, env.ID, err.Error())
+			return
+		}
+	}
 	rl.Name = req.Name
 	rl.Proto = req.Proto
 	rl.ExitHost = req.ExitHost
@@ -1234,57 +1295,54 @@ func (h *Hub) handleMigrateRules(ac *agentConn, env wsproto.Envelope) {
 		return
 	}
 
-	total, _ := db.CountRulesForUser(h.DB, ownerID)
-	if total+len(req.Rules) > u.MaxForwards {
-		sendRuleAckErr(ac, env.ID, fmt.Sprintf("超出用户最大转发数（%d），当前 %d 条，迁入 %d 条", u.MaxForwards, total, len(req.Rules)))
-		return
-	}
-
-	tx, err := h.DB.Begin()
-	if err != nil {
-		sendRuleAckErr(ac, env.ID, "内部错误")
-		return
-	}
-	defer tx.Rollback()
-
+	// Quota count + the whole batch insert in one BEGIN IMMEDIATE
+	// transaction (audit C1): the batch is admitted against the count
+	// read inside the transaction, and commits or rolls back as one.
 	var allAffected []int64
-	for _, r := range req.Rules {
-		exitHost := r.DestIP
-		if r.DestHost != "" {
-			exitHost = r.DestHost
+	txErr := db.RunImmediateTx(context.Background(), h.DB, func(tx db.DBTX) error {
+		total, _ := db.CountRulesForUser(tx, ownerID)
+		if total+len(req.Rules) > u.MaxForwards {
+			return &quotaError{msg: fmt.Sprintf("超出用户最大转发数（%d），当前 %d 条，迁入 %d 条", u.MaxForwards, total, len(req.Rules))}
 		}
-		name := r.Comment
-		if name == "" {
-			name = r.RuleName
+		for _, r := range req.Rules {
+			exitHost := r.DestIP
+			if r.DestHost != "" {
+				exitHost = r.DestHost
+			}
+			if err := validateWSRuleExit(exitHost, r.DestPort, u.Role); err != nil {
+				return err
+			}
+			name := r.Comment
+			if name == "" {
+				name = r.RuleName
+			}
+			rl := &db.Rule{
+				NodeID:   ac.nodeID,
+				OwnerID:  sql.NullInt64{Int64: ownerID, Valid: true},
+				Name:     name,
+				Proto:    r.Proto,
+				ExitHost: exitHost,
+				ExitPort: r.DestPort,
+			}
+			id, err := db.CreateRule(tx, rl)
+			if err != nil {
+				return fmt.Errorf("创建规则失败: %v", err)
+			}
+			rl.ID = id
+			hop := db.HopInput{NodeID: ac.nodeID, Mode: db.NormalizeForwardMode(r.Mode), ViaNodeID: ac.nodeID}
+			if r.SrcPort > 0 {
+				hop.DesiredPort = r.SrcPort
+			}
+			_, _, affected, err := db.RegenerateRule(tx, rl, []db.HopInput{hop}, nil)
+			if err != nil {
+				return fmt.Errorf("生成规则失败: %v", err)
+			}
+			allAffected = append(allAffected, affected...)
 		}
-		rl := &db.Rule{
-			NodeID:   ac.nodeID,
-			OwnerID:  sql.NullInt64{Int64: ownerID, Valid: true},
-			Name:     name,
-			Proto:    r.Proto,
-			ExitHost: exitHost,
-			ExitPort: r.DestPort,
-		}
-		id, err := db.CreateRule(tx, rl)
-		if err != nil {
-			sendRuleAckErr(ac, env.ID, fmt.Sprintf("创建规则失败: %v", err))
-			return
-		}
-		rl.ID = id
-		hop := db.HopInput{NodeID: ac.nodeID, Mode: db.NormalizeForwardMode(r.Mode), ViaNodeID: ac.nodeID}
-		if r.SrcPort > 0 {
-			hop.DesiredPort = r.SrcPort
-		}
-		_, _, affected, err := db.RegenerateRule(tx, rl, []db.HopInput{hop}, nil)
-		if err != nil {
-			sendRuleAckErr(ac, env.ID, fmt.Sprintf("生成规则失败: %v", err))
-			return
-		}
-		allAffected = append(allAffected, affected...)
-	}
-
-	if err := tx.Commit(); err != nil {
-		sendRuleAckErr(ac, env.ID, "提交失败")
+		return nil
+	})
+	if txErr != nil {
+		sendRuleAckErr(ac, env.ID, txErr.Error())
 		return
 	}
 	if h.Redispatch != nil {

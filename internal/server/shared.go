@@ -1,15 +1,18 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"log"
 	"net"
 	"strconv"
 	"strings"
+	"time"
 
 	"nft/internal/db"
 	"nft/internal/landing"
+	"nft/internal/netguard"
 	"nft/internal/resolver"
 )
 
@@ -273,6 +276,29 @@ func parseExit(raw string) (string, int, error) {
 	return host, port, nil
 }
 
+// exitLookupIP is the save-time exit resolver seam (same pattern as
+// cellgwLookupIP) so tests can stub DNS.
+var exitLookupIP = net.LookupIP
+
+// validateExitTarget enforces the shared netguard destination policy on
+// a rule exit at save time (audit A1/A2): a literal IP is checked
+// directly; a hostname is resolved and EVERY answer must pass — one
+// blocked answer refuses the name, and an unresolvable name is refused
+// too (fail-closed). The agent re-checks on every periodic resolution,
+// so a name that later flips into a blocked segment is held back there
+// even though it passed here.
+func validateExitTarget(host string, tier netguard.Tier) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := netguard.CheckHost(ctx, host, tier, func(ctx context.Context, h string) ([]net.IP, error) {
+		return exitLookupIP(h)
+	})
+	if err != nil {
+		return fmt.Errorf("出口目标不允许: %v", err)
+	}
+	return nil
+}
+
 // looksLikeBareIPv6 reports whether raw is very likely an IPv6 literal
 // missing the brackets host:port syntax requires: multiple colons with no
 // leading '[' isn't ambiguous with any valid IPv4/hostname:port form.
@@ -339,12 +365,20 @@ func viasOf(p *[]int64) []int64 {
 	return *p
 }
 
-// checkUserRuleQuota verifies a user hasn't exceeded their global max_forwards
-// limit or per-node grant limits.
-func (s *Server) checkUserRuleQuota(u *db.User, hopCount int, existingRuleHops int) error {
-	total, _ := db.CountRulesForUser(s.DB, u.ID)
+// quotaError marks a quota rejection so handlers can answer 409 while
+// other transaction failures answer 500 (audit C1 plumbing).
+type quotaError struct{ msg string }
+
+func (e *quotaError) Error() string { return e.msg }
+
+// checkUserRuleQuota verifies a user hasn't exceeded their global
+// max_forwards limit. It MUST be called with the transaction that will
+// perform the insert/update (audit C1): counting from the bare pool
+// outside the transaction is the race this type exists to prevent.
+func (s *Server) checkUserRuleQuota(tx db.DBTX, u *db.User, hopCount int, existingRuleHops int) error {
+	total, _ := db.CountRulesForUser(tx, u.ID)
 	if (total-existingRuleHops)+hopCount > u.MaxForwards {
-		return fmt.Errorf("超出用户最大转发数（%d）", u.MaxForwards)
+		return &quotaError{msg: fmt.Sprintf("超出用户最大转发数（%d）", u.MaxForwards)}
 	}
 	return nil
 }

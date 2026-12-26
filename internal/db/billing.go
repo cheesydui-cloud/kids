@@ -33,9 +33,15 @@ func RateMilli(rate float64) int64 {
 	if rate <= 0 {
 		return 1000
 	}
+	// Audit E6 (defense in depth): an absurd rate overflows the
+	// float->int64 conversion and can wrap negative, corrupting
+	// billed amounts. The API layer refuses rates above 1000 with a
+	// 400; this cap keeps direct db callers from manufacturing an
+	// overflow either. 1e6 milli = a 1000x rate.
+	const maxRateMilli = 1_000_000
 	milli := int64(rate*1000 + 0.5)
-	if rate < 0 {
-		milli = int64(rate*1000 - 0.5)
+	if milli > maxRateMilli {
+		return maxRateMilli
 	}
 	if milli <= 0 {
 		return 1000

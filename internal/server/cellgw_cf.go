@@ -29,7 +29,7 @@ import (
 // cellgwCFClient builds a CF client from the shared settings, exactly
 // like cfClientAndZone but without resolving a zone.
 func (s *Server) cellgwCFClient() (*cloudflare.Client, error) {
-	token, _ := db.GetSetting(s.DB, "cf_api_token")
+	token, _ := db.GetSettingSecret(s.DB, "cf_api_token")
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("未配置 Cloudflare API Token（请先到落地仓库的 CF 同步设置里配置）")
 	}
@@ -41,7 +41,7 @@ func (s *Server) cellgwCFClient() (*cloudflare.Client, error) {
 }
 
 func (s *Server) cellgwCFConfigured() bool {
-	token, _ := db.GetSetting(s.DB, "cf_api_token")
+	token, _ := db.GetSettingSecret(s.DB, "cf_api_token")
 	return strings.TrimSpace(token) != ""
 }
 
