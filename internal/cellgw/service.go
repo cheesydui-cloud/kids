@@ -83,8 +83,9 @@ type Service struct {
 	exitRT    exitRuntime
 	startedAt time.Time
 
-	mu     sync.Mutex
-	status Status
+	mu           sync.Mutex
+	status       Status
+	lastRunError string // most recent Run() failure, verbatim (v0.25.14)
 }
 
 // NewService builds a service from the node config's default profile.
@@ -221,7 +222,38 @@ func (s *Service) buildExit(ctx context.Context) (ExitDialer, exitRuntime, error
 }
 
 // Run starts everything and blocks until ctx is cancelled.
+//
+// Before anything is built, the child claims its own listener
+// ports (v0.25.14): a stale child of this same gateway, orphaned
+// when its daemon was replaced by an agent upgrade/restart, would
+// otherwise hold :853 / the takeover port forever and every new
+// child would die in StartServers with a bind error, restart-
+// looping on a bare "exit status 2" (see child_guard.go). Any
+// error Run returns is also recorded verbatim for the status
+// report (Status.LastError) and, by RunChild, into the status
+// file — the panel shows the child's own words, not just its
+// exit code.
 func (s *Service) Run(ctx context.Context) error {
+	if err := s.claimListenerPorts(); err != nil {
+		err = fmt.Errorf("cellgw: claim listener ports: %w", err)
+		s.setRunError(err)
+		return err
+	}
+	err := s.run(ctx)
+	if err != nil {
+		s.setRunError(err)
+	}
+	return err
+}
+
+// setRunError records the Run failure for Status().
+func (s *Service) setRunError(err error) {
+	s.mu.Lock()
+	s.lastRunError = err.Error()
+	s.mu.Unlock()
+}
+
+func (s *Service) run(ctx context.Context) error {
 	exit, rt, err := s.buildExit(ctx)
 	if err != nil {
 		return fmt.Errorf("cellgw: build exit: %w", err)
@@ -359,6 +391,9 @@ func (s *Service) Status() Status {
 	if s.exits != nil {
 		st.Probe = s.exits.State()
 	}
+	s.mu.Lock()
+	st.LastError = s.lastRunError
+	s.mu.Unlock()
 	return st
 }
 

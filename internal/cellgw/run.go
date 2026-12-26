@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 )
 
@@ -37,6 +38,7 @@ func RunChild(configPath string) int {
 	svc, err := NewService(cfg)
 	if err != nil {
 		log.Printf("cellgw: %v", err)
+		recordChildError(cfg.WorkDir, err)
 		return 1
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -45,8 +47,41 @@ func RunChild(configPath string) int {
 		svc.profile.Name, svc.profile.Domain, svc.profile.ExitKind, svc.sets.Version)
 	if err := svc.Run(ctx); err != nil {
 		log.Printf("cellgw: %v", err)
+		recordChildError(cfg.WorkDir, err)
 		return 2
 	}
 	log.Printf("cellgw: stopped")
 	return 0
+}
+
+// recordChildError persists the child's fatal error into its
+// status file (v0.25.14). Until now the error went only to the
+// node's own log via the log.Printf above, and all the panel ever
+// showed was the daemon supervisor's "exit status 2" — the reason
+// itself was invisible without shell access to the node. The
+// status loop cannot do this job: on a startup failure (the ports
+// held by a stale child, a bad exit build) it has either not
+// started yet or has already stopped, so the dying path writes
+// the file itself, merging the error into whatever status the
+// child last reported and marking it not-running. The write is
+// atomic (tmp + rename), matching the status loop's own writes.
+func recordChildError(workDir string, err error) {
+	if workDir == "" || err == nil {
+		return
+	}
+	path := filepath.Join(workDir, "status.json")
+	st := Status{}
+	if b, rerr := os.ReadFile(path); rerr == nil {
+		_ = json.Unmarshal(b, &st)
+	}
+	st.Running = false
+	st.LastError = err.Error()
+	b, merr := json.Marshal(st)
+	if merr != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, b, 0o644) == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
