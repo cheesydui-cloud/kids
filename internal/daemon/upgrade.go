@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -97,20 +100,108 @@ func fixUpgradeDownloadURL(raw string) string {
 	return "http://" + raw
 }
 
+// gzVariantURL asks the panel for the compressed form of the binary.
+// Panels before v0.25.22 ignore the unknown parameter and serve the raw
+// binary; downloadBinary detects that from the response headers.
+func gzVariantURL(raw string) string {
+	if raw == "" || strings.Contains(raw, "gz=") {
+		return raw
+	}
+	if strings.Contains(raw, "?") {
+		return raw + "&gz=1"
+	}
+	return raw + "?gz=1"
+}
+
+// parseContentRangeTotal extracts the total length from a
+// "bytes <start>-<end>/<total>" Content-Range header (-1 when absent
+// or "*").
+func parseContentRangeTotal(cr string) int64 {
+	i := strings.LastIndex(cr, "/")
+	if i < 0 {
+		return -1
+	}
+	total, err := strconv.ParseInt(strings.TrimSpace(cr[i+1:]), 10, 64)
+	if err != nil {
+		return -1
+	}
+	return total
+}
+
+func gunzipBytes(data []byte) ([]byte, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	defer zr.Close()
+	raw, err := io.ReadAll(io.LimitReader(zr, (64<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > 64<<20 {
+		return nil, fmt.Errorf("decompressed binary exceeds %d bytes", 64<<20)
+	}
+	return raw, nil
+}
+
 func downloadBinary(u wsproto.Upgrade) ([]byte, error) {
 	// Domestic reverse links often stall mid-file. Resume with Range and retry
 	// instead of one 3-minute all-or-nothing GET that dies with the control WS.
+	//
+	// Since v0.25.22 the download asks for the panel's gzip variant: the
+	// resume offsets and retries all track the COMPRESSED stream (fewer
+	// bytes over the slow link), the gz stream is verified against the
+	// X-SHA256 header, then the gunzipped binary is verified against the
+	// upgrade frame's SHA256/Size as before. The mode is pinned by the
+	// first response: a panel that predates the gz variant ignores the
+	// parameter and serves raw bytes with no X-Raw-SHA256 header, and the
+	// download then proceeds exactly as the pre-gz code did. In gz mode
+	// the frame's raw SHA must match the panel's X-Raw-SHA256 — a panel
+	// serving a different binary than the frame describes is rejected,
+	// not trusted.
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 
-	url := fixUpgradeDownloadURL(u.DownloadAt)
+	url := gzVariantURL(fixUpgradeDownloadURL(u.DownloadAt))
 	client := &http.Client{Timeout: 90 * time.Second}
-	want := u.Size
-	if want < 1 {
-		want = 64 << 20
-	}
-	var buf []byte
+
+	var buf []byte // bytes of the stream being fetched (gz or raw)
+	var streamTotal int64 = -1
+	modeKnown, gzMode := false, false
+	var gzSHA string
 	var lastErr error
+
+	finish := func() ([]byte, error) {
+		if gzMode {
+			if gzSHA != "" {
+				h := sha256.Sum256(buf)
+				if got := hex.EncodeToString(h[:]); got != gzSHA {
+					return nil, fmt.Errorf("gz sha256 mismatch: got %s, want %s", got, gzSHA)
+				}
+			}
+			raw, err := gunzipBytes(buf)
+			if err != nil {
+				return nil, fmt.Errorf("gunzip agent binary: %w", err)
+			}
+			log.Printf("upgrade: gunzipped %d -> %d bytes", len(buf), len(raw))
+			if u.SHA256 != "" {
+				h := sha256.Sum256(raw)
+				if got := hex.EncodeToString(h[:]); got != u.SHA256 {
+					return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", got, u.SHA256)
+				}
+			}
+			if u.Size > 0 && int64(len(raw)) != u.Size {
+				return nil, fmt.Errorf("raw size mismatch: got %d, want %d", len(raw), u.Size)
+			}
+			return raw, nil
+		}
+		h := sha256.Sum256(buf)
+		if got := hex.EncodeToString(h[:]); got != u.SHA256 {
+			return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", got, u.SHA256)
+		}
+		return buf, nil
+	}
+
 	for attempt := 1; attempt <= 8; attempt++ {
 		if ctx.Err() != nil {
 			if lastErr != nil {
@@ -133,7 +224,25 @@ func downloadBinary(u wsproto.Upgrade) ([]byte, error) {
 			time.Sleep(time.Duration(attempt) * time.Second)
 			continue
 		}
-		chunk, readErr := io.ReadAll(io.LimitReader(resp.Body, want+1024-int64(len(buf))))
+		if resp.StatusCode == http.StatusOK && resp.ContentLength > 0 {
+			streamTotal = resp.ContentLength
+		} else if resp.StatusCode == http.StatusPartialContent {
+			if total := parseContentRangeTotal(resp.Header.Get("Content-Range")); total > 0 {
+				streamTotal = total
+			}
+		}
+		// Cap the read at what the current stream still owes us (plus
+		// slack), so a lying endpoint cannot balloon memory.
+		limit := int64(96 << 20)
+		if streamTotal > 0 {
+			limit = streamTotal + 1024 - int64(len(buf))
+		} else if !gzMode && u.Size > 0 {
+			limit = u.Size + 1024 - int64(len(buf))
+		}
+		if limit < 0 {
+			limit = 0
+		}
+		chunk, readErr := io.ReadAll(io.LimitReader(resp.Body, limit))
 		resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
 			buf = chunk
@@ -145,9 +254,38 @@ func downloadBinary(u wsproto.Upgrade) ([]byte, error) {
 			time.Sleep(time.Duration(attempt) * time.Second)
 			continue
 		}
-		if readErr != nil || (u.Size > 0 && int64(len(buf)) < u.Size) {
+		// Pin the stream mode from the first successful response (an
+		// error response carries none of the binary headers and must not
+		// pin anything).
+		if !modeKnown {
+			if rawSHA := resp.Header.Get("X-Raw-SHA256"); rawSHA != "" {
+				if u.SHA256 != "" && rawSHA != u.SHA256 {
+					return nil, fmt.Errorf("panel raw sha256 %s does not match upgrade frame %s", rawSHA, u.SHA256)
+				}
+				gzMode = true
+				gzSHA = resp.Header.Get("X-SHA256")
+			}
+			modeKnown = true
+		}
+		// Completion: the frame's raw Size is authoritative in raw mode
+		// (a truncated 200 body advertises its own short Content-Length);
+		// in gz mode the stream's own length is.
+		var complete bool
+		switch {
+		case gzMode && streamTotal > 0:
+			complete = int64(len(buf)) >= streamTotal
+		case !gzMode && u.Size > 0:
+			complete = int64(len(buf)) >= u.Size
+		case streamTotal > 0:
+			complete = int64(len(buf)) >= streamTotal
+		case readErr == nil && resp.StatusCode == http.StatusOK:
+			complete = true // body read to EOF, no length advertised
+		}
+		if readErr != nil || !complete {
 			if readErr != nil {
 				lastErr = fmt.Errorf("read body: %w", readErr)
+			} else if gzMode {
+				lastErr = fmt.Errorf("GET %s: short gz body %d < %d", url, len(buf), streamTotal)
 			} else {
 				lastErr = fmt.Errorf("GET %s: short body %d < %d", url, len(buf), u.Size)
 			}
@@ -156,12 +294,7 @@ func downloadBinary(u wsproto.Upgrade) ([]byte, error) {
 			continue
 		}
 		log.Printf("upgrade: downloaded %d bytes from %s", len(buf), url)
-		h := sha256.Sum256(buf)
-		got := hex.EncodeToString(h[:])
-		if got != u.SHA256 {
-			return nil, fmt.Errorf("sha256 mismatch: got %s, want %s", got, u.SHA256)
-		}
-		return buf, nil
+		return finish()
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("GET %s: exhausted retries", url)

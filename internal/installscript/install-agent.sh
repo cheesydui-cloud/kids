@@ -230,32 +230,168 @@ dl_resume() {
   return 1
 }
 
+# --- v0.25.22: aria2 multi-connection preference -----------------------
+# A single curl stream is bounded by per-connection throttling on the
+# cross-border path to the panel. aria2c opens 8 parallel Range streams
+# against the same URL and multiplies real throughput there. Strictly
+# an accelerator: no aria2c (one tolerant apt attempt is made, never
+# fatal), an unusable proxy setup, or a failed aria2 run all fall back
+# to dl_resume unchanged, and the SHA checks below gate the result
+# either way. aria2 partials live in "<dest>.part" (+ .aria2 control
+# file) so they never share offsets with curl's resume file at <dest>.
+# aria2 cannot speak socks proxies — those keep the curl path, which
+# can; an http(s) proxy is translated to --all-proxy, and curl's -k to
+# --check-certificate=false.
+ARIA2C=""
+ARIA2_OPTS=()
+_ARIA2_TRIED=0
+
+aria2_setup() {
+  if [[ "$_ARIA2_TRIED" -eq 1 ]]; then
+    return 0
+  fi
+  _ARIA2_TRIED=1
+  if ! command -v aria2c >/dev/null 2>&1; then
+    if command -v apt-get >/dev/null 2>&1; then
+      note "尝试安装 aria2 加速下载（装不上自动改用 curl 续传）"
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        --no-install-recommends aria2 >/dev/null 2>&1 || true
+      if ! command -v aria2c >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          --no-install-recommends aria2 >/dev/null 2>&1 || true
+      fi
+    fi
+  fi
+  if ! command -v aria2c >/dev/null 2>&1; then
+    return 0
+  fi
+  case "${INSTALL_PROXY:-}" in
+    socks*) return 0 ;; # aria2 cannot use socks proxies; keep curl
+    http://*|https://*) ARIA2_OPTS+=(--all-proxy="$INSTALL_PROXY") ;;
+  esac
+  local a
+  for a in "${CURL_TLS[@]}"; do
+    if [[ "$a" == "-k" ]]; then
+      ARIA2_OPTS+=(--check-certificate=false)
+    fi
+  done
+  ARIA2C="aria2c"
+  return 0
+}
+
+dl_aria2() {
+  local url="$1" dest="$2"
+  local dir base
+  dir="$(dirname "$dest")"
+  base="$(basename "$dest")"
+  # --min-split-size=1M matters: aria2's 20M default would give a
+  # ~15MB binary a single stream no matter what -x/-s say.
+  "$ARIA2C" -x 8 -s 8 -c --retry-wait=3 --max-tries=10 \
+    --connect-timeout=20 --min-split-size=1M --file-allocation=none \
+    --console-log-level=warn \
+    "${ARIA2_OPTS[@]}" -d "$dir" -o "$base.part" "$url" >&2 || return 1
+  [[ -f "$dest.part" ]] || return 1
+  mv -f "$dest.part" "$dest"
+}
+
+# dl_best <url> <dest> [extra curl args...]: aria2 multi-connection
+# when usable, dl_resume otherwise. Extra args only reach the curl
+# fallback; callers that need response headers probe them separately.
+dl_best() {
+  local url="$1" dest="$2"
+  shift 2
+  aria2_setup
+  if [[ -n "$ARIA2C" ]]; then
+    if dl_aria2 "$url" "$dest"; then
+      return 0
+    fi
+    note "aria2 下载失败，改用 curl 断点续传"
+  fi
+  dl_resume "$url" "$dest" "$@"
+}
+
 note "[1/4] 从面板下载 nft-agent ($ARCH) ..."
-note "      $url"
-for try in 1 2; do
-  if [[ "$try" -eq 2 ]]; then
-    note "校验未过，删除后全量重下一次"
-    rm -f "$bin"
-  fi
-  dl_resume "$url" "$bin" -D "$hdr" \
-    || die "从面板下载失败。请确认本机能访问 $PANEL_URL（或代理可达），且面板已升级到含节点安装接口的版本"
+# v0.25.22: prefer the panel's gzip variant (?gz=1) — fewer bytes over
+# the slow link, and dl_best/aria2 resume tracks the gz stream. The
+# variant answers with X-SHA256 = hash of the gz bytes and
+# X-Raw-SHA256 = hash of the raw binary; verify gz, gunzip, verify raw.
+# Panels too old for the variant ignore the parameter and serve the raw
+# binary with no X-Raw-SHA256 — the HEAD probe detects that and the
+# legacy raw loop below runs unchanged.
+gzurl="$url&gz=1"
+gzbin="$tmp/nft-agent.gz"
+gz_want=""
+raw_want=""
+if curl -fsSI --http1.1 --connect-timeout 20 -o /dev/null \
+    "${CURL_TLS[@]}" "${CURL_PROXY[@]}" "$gzurl" -D "$hdr" 2>/dev/null; then
+  gz_want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+  raw_want="$(awk 'BEGIN{IGNORECASE=1} /^X-Raw-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+fi
 
-  size="$(wc -c < "$bin" | tr -d ' ')"
-  if [[ -z "$size" || "$size" -lt 1048576 ]]; then
-    head -c 200 "$bin" >&2 || true
-    die "下载内容不是二进制（${size:-0} bytes）。面板可能还没准备好 agent，请先升级面板"
-  fi
+if [[ -n "$raw_want" && -n "$gz_want" ]] && command -v gzip >/dev/null 2>&1; then
+  note "      $gzurl"
+  for try in 1 2; do
+    if [[ "$try" -eq 2 ]]; then
+      note "校验未过，删除后全量重下一次"
+      rm -f "$gzbin" "$gzbin.part" "$gzbin.part.aria2" "$bin"
+    fi
+    dl_best "$gzurl" "$gzbin" \
+      || die "从面板下载失败。请确认本机能访问 $PANEL_URL（或代理可达），且面板已升级到含节点安装接口的版本"
+    gz_got="$(sha256sum "$gzbin" | awk '{print $1}')"
+    if [[ "$gz_got" != "$gz_want" ]]; then
+      if [[ "$try" -eq 2 ]]; then
+        die "gz sha256 校验失败（期望 ${gz_want:0:12}…，实际 ${gz_got:0:12}…）"
+      fi
+      note "gz sha256 校验失败（期望 ${gz_want:0:12}…，实际 ${gz_got:0:12}…）"
+      continue
+    fi
+    gzip -dc "$gzbin" > "$bin" \
+      || die "解压面板返回的 gz 失败"
+    size="$(wc -c < "$bin" | tr -d ' ')"
+    if [[ -z "$size" || "$size" -lt 1048576 ]]; then
+      head -c 200 "$bin" >&2 || true
+      die "下载内容不是二进制（${size:-0} bytes）。面板可能还没准备好 agent，请先升级面板"
+    fi
+    got="$(sha256sum "$bin" | awk '{print $1}')"
+    if [[ "$got" == "$raw_want" ]]; then
+      break
+    fi
+    if [[ "$try" -eq 2 ]]; then
+      die "sha256 校验失败（期望 ${raw_want:0:12}…，实际 ${got:0:12}…）"
+    fi
+    note "sha256 校验失败（期望 ${raw_want:0:12}…，实际 ${got:0:12}…）"
+  done
+else
+  note "      $url"
+  for try in 1 2; do
+    if [[ "$try" -eq 2 ]]; then
+      note "校验未过，删除后全量重下一次"
+      rm -f "$bin" "$bin.part" "$bin.part.aria2"
+    fi
+    dl_best "$url" "$bin" -D "$hdr" \
+      || die "从面板下载失败。请确认本机能访问 $PANEL_URL（或代理可达），且面板已升级到含节点安装接口的版本"
+    # aria2 ignores curl's -D; if the HEAD probe also failed there may
+    # be no header file — the checks below tolerate an empty want.
+    [[ -f "$hdr" ]] || : > "$hdr"
 
-  want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
-  got="$(sha256sum "$bin" | awk '{print $1}')"
-  if [[ -z "$want" || "$got" == "$want" ]]; then
-    break
-  fi
-  if [[ "$try" -eq 2 ]]; then
-    die "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
-  fi
-  note "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
-done
+    size="$(wc -c < "$bin" | tr -d ' ')"
+    if [[ -z "$size" || "$size" -lt 1048576 ]]; then
+      head -c 200 "$bin" >&2 || true
+      die "下载内容不是二进制（${size:-0} bytes）。面板可能还没准备好 agent，请先升级面板"
+    fi
+
+    want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+    got="$(sha256sum "$bin" | awk '{print $1}')"
+    if [[ -z "$want" || "$got" == "$want" ]]; then
+      break
+    fi
+    if [[ "$try" -eq 2 ]]; then
+      die "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
+    fi
+    note "sha256 校验失败（期望 ${want:0:12}…，实际 ${got:0:12}…）"
+  done
+fi
 ver="$(awk 'BEGIN{IGNORECASE=1} /^X-Agent-Version:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
 ver="${ver:-panel}"
 

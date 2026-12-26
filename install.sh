@@ -559,6 +559,86 @@ dl_resume() {
   return 1
 }
 
+# dl_clean removes a download target and every partial-state side file
+# the download engines may have left for it, so a "re-download from
+# scratch" really starts at byte 0 for BOTH engines.
+dl_clean() {
+  rm -f "$1" "$1.part" "$1.part.aria2" "$1.aria2"
+}
+
+# --- v0.25.22: aria2 multi-connection preference -------------------------
+# dl_resume fixed correctness (a cut transfer now finishes), but a
+# single curl stream is still bounded by per-connection throttling on
+# the cross-border path — the panel is overseas, the nodes are domestic,
+# and one TCP stream gets a trickle. aria2c opens 8 parallel Range
+# streams against the same URL, which multiplies real throughput on
+# such links. It is strictly an accelerator:
+#   - no aria2c on the box → try ONE tolerant apt install (never die);
+#   - aria2c ran but failed → fall back to dl_resume untouched.
+# aria2 partials live in "<dest>.part" (+ its .aria2 control file) so
+# they never share offsets with curl's resume file at <dest> itself —
+# the two engines' partial state stays fully separate, and the SHA256
+# verification every caller performs remains the final arbiter.
+ARIA2C=""
+_ARIA2_TRIED=0
+
+ensure_aria2() {
+  if [[ "$_ARIA2_TRIED" -eq 1 ]]; then
+    return 0
+  fi
+  _ARIA2_TRIED=1
+  if command -v aria2c >/dev/null 2>&1; then
+    ARIA2C="aria2c"
+    return 0
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    note "    尝试安装 aria2 加速下载（装不上自动改用 curl 续传）" >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y \
+      --no-install-recommends aria2 >/dev/null 2>&1 || true
+    if ! command -v aria2c >/dev/null 2>&1; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        --no-install-recommends aria2 >/dev/null 2>&1 || true
+    fi
+  fi
+  if command -v aria2c >/dev/null 2>&1; then
+    ARIA2C="aria2c"
+  fi
+  return 0
+}
+
+dl_aria2() {
+  local url="$1" dest="$2"
+  local dir base
+  dir="$(dirname "$dest")"
+  base="$(basename "$dest")"
+  # --min-split-size=1M matters: aria2's 20M default would give a
+  # ~15MB binary a single stream no matter what -x/-s say.
+  "$ARIA2C" -x 8 -s 8 -c --retry-wait=3 --max-tries=10 \
+    --connect-timeout=20 --min-split-size=1M --file-allocation=none \
+    --console-log-level=warn \
+    -d "$dir" -o "$base.part" "$url" >&2 || return 1
+  [[ -f "$dest.part" ]] || return 1
+  mv -f "$dest.part" "$dest"
+}
+
+# dl_best <url> <dest> [extra curl args...]: aria2 multi-connection
+# when usable, dl_resume otherwise. Extra args only reach the curl
+# fallback (aria2 has no use for curl's -D header dumps; callers that
+# need response headers probe them separately).
+dl_best() {
+  local url="$1" dest="$2"
+  shift 2
+  ensure_aria2
+  if [[ -n "$ARIA2C" ]]; then
+    if dl_aria2 "$url" "$dest"; then
+      return 0
+    fi
+    note "    aria2 下载失败，改用 curl 断点续传" >&2
+  fi
+  dl_resume "$url" "$dest" "$@"
+}
+
 # Verify dest against SHA256SUMS for $asset. dest may be renamed (we always
 # save as nft-agent / nft-server); compare hashes by the published asset name.
 # Echoes the file sha256 hex. Returns 1 (instead of dying) on a checksum
@@ -601,9 +681,9 @@ fetch_and_verify() {
   for try in 1 2; do
     if [[ "$try" -eq 2 ]]; then
       echo "    校验未过，删除 $asset 后全量重下一次" >&2
-      rm -f "$dest"
+      dl_clean "$dest"
     fi
-    dl_resume "$base/$asset" "$dest" \
+    dl_best "$base/$asset" "$dest" \
       || die "下载失败: $base/$asset"
     if verify_asset "$base" "$asset" "$dest" "$strictness"; then
       return 0
@@ -614,6 +694,17 @@ fetch_and_verify() {
 
 # Agent install: pull nft-agent from the panel itself. Nodes that can reach
 # the panel never need GitHub (or gh-proxy). Echoes the file sha256 hex.
+#
+# v0.25.22: ask the panel for the gzip variant (?gz=1). The panel then
+# answers with X-SHA256 = hash of the GZIPPED bytes (what actually
+# crosses the wire) and X-Raw-SHA256 = hash of the raw binary. The gz is
+# pulled with dl_best (aria2 multi-connection when available, curl
+# resume otherwise — resume offsets track the gz stream), verified
+# against the gz hash, gunzipped, and the raw binary verified against
+# the raw hash before its sha is echoed for the identity files. Panels
+# too old for the variant ignore the parameter and serve the raw binary
+# with no X-Raw-SHA256; the HEAD probe below detects that from the
+# headers and the legacy raw path handles it unchanged.
 download_agent_from_panel() {
   local dest="$1" panel="$2"
   local hdr size want actual ver
@@ -625,20 +716,78 @@ download_agent_from_panel() {
     *) panel="http://$panel" ;;
   esac
   panel="${panel%/}"
-  note "    从面板下载 $panel/v1/binary?arch=$HOST_GOARCH" >&2
-  # Resumable download (see dl_resume). The panel declares the binary's
-  # hash in the X-SHA256 response header; if the check fails after a
-  # resumed download, the resume may have spliced onto stale bytes —
-  # delete and re-download from scratch ONCE, and never install a file
-  # that failed verification.
+  local raw_url="$panel/v1/binary?arch=$HOST_GOARCH"
+  local gz_url="$raw_url&gz=1"
+
+  # Probe the variant's headers first (HEAD — no body bytes): whether
+  # this panel speaks gz is known before the big download starts.
+  local gz_want="" raw_want=""
+  if curl -fsSI --http1.1 --connect-timeout 20 -o /dev/null "$gz_url" -D "$hdr" 2>/dev/null; then
+    gz_want="$(awk 'BEGIN{IGNORECASE=1} /^X-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+    raw_want="$(awk 'BEGIN{IGNORECASE=1} /^X-Raw-SHA256:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+    ver="$(awk 'BEGIN{IGNORECASE=1} /^X-Agent-Version:/{print $2}' "$hdr" | tr -d '\r' | tail -1)"
+  fi
+
+  if [[ -n "$raw_want" && -n "$gz_want" ]] && command -v gzip >/dev/null 2>&1; then
+    note "    从面板下载 $gz_url" >&2
+    local gzdest="$dest.gz" gz_actual
+    local try
+    for try in 1 2; do
+      if [[ "$try" -eq 2 ]]; then
+        echo "    校验未过，删除后全量重下一次" >&2
+        dl_clean "$gzdest"
+        rm -f "$dest"
+      fi
+      dl_best "$gz_url" "$gzdest" \
+        || die "从面板下载 nft-agent 失败（请确认本机能访问面板，且面板已升级到 v0.1.4+）"
+      gz_actual="$(sha256sum "$gzdest" | awk '{print $1}')"
+      if [[ "$gz_actual" != "$gz_want" ]]; then
+        if [[ "$try" -eq 2 ]]; then
+          die "gz sha256 校验失败: 面板声明 ${gz_want:0:12}…，实际 ${gz_actual:0:12}…"
+        fi
+        echo "    gz sha256 校验失败: 面板声明 ${gz_want:0:12}…，实际 ${gz_actual:0:12}…" >&2
+        continue
+      fi
+      gzip -dc "$gzdest" > "$dest" \
+        || die "解压面板返回的 gz 失败"
+      size="$(wc -c < "$dest" | tr -d ' ')"
+      if [[ -z "$size" || "$size" -lt 1048576 ]]; then
+        die "面板返回的不是 agent 二进制（${size:-0} bytes）。请先升级面板后再装节点"
+      fi
+      actual="$(sha256sum "$dest" | awk '{print $1}')"
+      if [[ "$actual" == "$raw_want" ]]; then
+        rm -f "$gzdest"
+        break
+      fi
+      if [[ "$try" -eq 2 ]]; then
+        die "sha256 校验失败: 面板声明 ${raw_want:0:12}…，实际 ${actual:0:12}…"
+      fi
+      echo "    sha256 校验失败: 面板声明 ${raw_want:0:12}…，实际 ${actual:0:12}…" >&2
+    done
+    if [[ -n "$ver" ]]; then
+      release_tag="$ver"
+    fi
+    echo "$actual"
+    return 0
+  fi
+
+  # Legacy path (panel without the gz variant, or no local gzip):
+  # raw binary, headers captured during the download itself. A failed
+  # check after a resumed download may mean the resume spliced onto
+  # stale bytes — delete and re-download from scratch ONCE, and never
+  # install a file that failed verification.
+  note "    从面板下载 $raw_url" >&2
   local try
   for try in 1 2; do
     if [[ "$try" -eq 2 ]]; then
       echo "    校验未过，删除后全量重下一次" >&2
-      rm -f "$dest"
+      dl_clean "$dest"
     fi
-    dl_resume "$panel/v1/binary?arch=$HOST_GOARCH" "$dest" -D "$hdr" \
+    dl_best "$raw_url" "$dest" -D "$hdr" \
       || die "从面板下载 nft-agent 失败（请确认本机能访问面板，且面板已升级到 v0.1.4+）"
+    # aria2 ignores curl's -D; if the HEAD probe also failed there may
+    # be no header file at all — the checks below tolerate empty values.
+    [[ -f "$hdr" ]] || : > "$hdr"
     size="$(wc -c < "$dest" | tr -d ' ')"
     if [[ -z "$size" || "$size" -lt 1048576 ]]; then
       die "面板返回的不是 agent 二进制（${size:-0} bytes）。请先升级面板后再装节点"
@@ -671,8 +820,8 @@ download_role_binary() {
     # before giving up on this candidate — and never install a file
     # that failed verification.
     for try in 1 2; do
-      rm -f "$dest"
-      if ! dl_resume "$base/$name" "$dest"; then
+      dl_clean "$dest"
+      if ! dl_best "$base/$name" "$dest"; then
         break
       fi
       size="$(wc -c < "$dest" | tr -d ' ')"

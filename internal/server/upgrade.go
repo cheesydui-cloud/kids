@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -41,6 +42,41 @@ type agentArtifact struct {
 	Version string
 	SHA     string
 	Data    []byte
+
+	// gzData/gzSHA are the gzip-compressed form served by /v1/binary?gz=1,
+	// computed once on first use: the binary crosses slow cross-border
+	// links to domestic nodes, and ~60% fewer bytes is the cheapest
+	// speedup available. gzSHA hashes the compressed bytes (what actually
+	// crosses the wire); SHA always hashes the raw binary.
+	gzOnce sync.Once
+	gzData []byte
+	gzSHA  string
+	gzErr  error
+}
+
+// gzipped returns the cached gzip form of the raw binary and the sha256
+// of the compressed bytes.
+func (a *agentArtifact) gzipped() ([]byte, string, error) {
+	a.gzOnce.Do(func() {
+		var buf bytes.Buffer
+		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+		if err != nil {
+			a.gzErr = err
+			return
+		}
+		if _, err := zw.Write(a.Data); err != nil {
+			a.gzErr = err
+			return
+		}
+		if err := zw.Close(); err != nil {
+			a.gzErr = err
+			return
+		}
+		a.gzData = buf.Bytes()
+		sum := sha256.Sum256(a.gzData)
+		a.gzSHA = hex.EncodeToString(sum[:])
+	})
+	return a.gzData, a.gzSHA, a.gzErr
 }
 
 var (
@@ -281,6 +317,27 @@ func (s *Server) serveBinary(w http.ResponseWriter, r *http.Request) {
 	art, err := s.loadAgentArtifactFor(arch)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	// Compressed variant (?gz=1): X-SHA256 hashes the gzipped bytes being
+	// served (so Range-resume clients verify the stream they resumed),
+	// X-Raw-SHA256 carries the raw binary's hash for the post-gunzip
+	// check. Clients that never ask for gz — every agent before
+	// v0.25.22 — get the raw binary and the original header set,
+	// unchanged.
+	if r.URL.Query().Get("gz") == "1" {
+		gzData, gzSHA, err := art.gzipped()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("X-SHA256", gzSHA)
+		w.Header().Set("X-Raw-SHA256", art.SHA)
+		w.Header().Set("X-Agent-Version", art.Version)
+		w.Header().Set("X-Agent-Arch", normalizeAgentArch(arch))
+		w.Header().Set("Accept-Ranges", "bytes")
+		http.ServeContent(w, r, "nft-agent.gz", time.Time{}, bytes.NewReader(gzData))
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
