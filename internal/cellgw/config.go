@@ -349,6 +349,20 @@ func (p *ProfileConfig) withDefaults() {
 // trailing spaces; before v0.25.3 a single leading space in the
 // gateway domain made the whole save fail validation. The server
 // calls this on every save, the child inherits clean values.
+// ApplyDefaults fills defaults and applies the self-heals
+// (including the v0.25.9 loopback takeover rewrite) on every profile
+// in place. Exported for the agent's write path: until v0.25.10 the
+// agent wrote the panel's document to disk verbatim and only the
+// child's own in-memory copies were healed, so the config.json on
+// the node permanently showed the broken loopback takeover address
+// — misleading anyone (or any future consumer that forgets to heal)
+// reading the file that actually drives the child.
+func (c *NodeConfig) ApplyDefaults() {
+	for i := range c.Profiles {
+		c.Profiles[i].withDefaults()
+	}
+}
+
 func (p *ProfileConfig) Normalize() {
 	p.Name = strings.TrimSpace(p.Name)
 	p.Domain = strings.TrimSpace(p.Domain)

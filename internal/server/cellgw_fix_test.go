@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,20 @@ import (
 	"nft/internal/cellgw"
 	"nft/internal/db"
 )
+
+// stubCellgwLookupAtNode points the DNS seam at the node's own IP:
+// since v0.25.10 the enable gate hard-blocks a PROVEN domain→other-IP
+// mismatch, so tests whose premise is "everything in order" must say
+// the domain resolves to this node (real DNS for the fixture domain
+// is environment-dependent and must not decide the outcome).
+func stubCellgwLookupAtNode(t *testing.T, ip string) {
+	t.Helper()
+	old := cellgwLookupIP
+	cellgwLookupIP = func(string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP(ip)}, nil
+	}
+	t.Cleanup(func() { cellgwLookupIP = old })
+}
 
 // Regression tests for the v0.25.0 audit items M4 (restore API) and
 // L5/③ (agent version gate), fixed in v0.25.1.
@@ -68,6 +83,7 @@ func postCellgw(t *testing.T, s *Server, admin *http.Cookie, nodeID int64, enabl
 // (it used to be a silent no-op: old agents ignore the frame and no
 // status ever comes back). Saving a DISABLED config stays allowed.
 func TestCellgwSaveVersionGate(t *testing.T) {
+	stubCellgwLookupAtNode(t, "203.0.113.7")
 	d := openDB(t)
 	s := newServer(t, d)
 	admin := loginAsAdmin(t, d)

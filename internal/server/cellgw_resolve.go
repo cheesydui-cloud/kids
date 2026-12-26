@@ -88,11 +88,26 @@ func resolveCellgwGatewayIP(node *db.Node, manual string) (string, string, strin
 func fillCellgwGatewayIPs(node *db.Node, cfg *cellgw.NodeConfig) {
 	for i := range cfg.Profiles {
 		p := &cfg.Profiles[i]
-		if strings.TrimSpace(p.GatewayIP) != "" {
-			if p.GatewayIPSource == "" {
-				p.GatewayIPSource = cellgwIPSourceManual
+		if v := strings.TrimSpace(p.GatewayIP); v != "" {
+			if ip := net.ParseIP(v); ip != nil && ip.To4() != nil {
+				p.GatewayIP = ip.To4().String()
+				if p.GatewayIPSource == "" {
+					p.GatewayIPSource = cellgwIPSourceManual
+				}
+				continue
 			}
-			continue
+			// A non-empty value that is NOT a bare IPv4 is legacy
+			// residue — the pre-v0.25.3 save path itself once copied
+			// the relay DOMAIN into this field. Keeping it verbatim
+			// (the old behaviour) pushes a hostname into the child's
+			// nft rules (apply fails) and its DNS engine (ParseIP →
+			// nil → every foreign answer SERVFAILs). A re-save would
+			// be rejected by validation, but a bare re-push never
+			// re-validates — so discard the residue here and fall
+			// through to auto-resolution (v0.25.10).
+			p.GatewayIP = ""
+			p.GatewayIPSource = ""
+			p.GatewayIPSourceHost = ""
 		}
 		if ip, source, host := resolveCellgwGatewayIP(node, ""); ip != "" {
 			p.GatewayIP = ip

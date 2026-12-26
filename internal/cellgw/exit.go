@@ -76,6 +76,18 @@ type SingBoxExit struct {
 	sup        *Supervisor
 }
 
+// Liveness reports the supervisor's current view of the sing-box
+// process (v0.25.10). Before this accessor existed the supervisor's
+// Running/Restarts/LastExit had NO callers: the status report's
+// sing-box state was the value buildExit guessed at startup, so a
+// crash-looping sing-box displayed as "running" indefinitely.
+func (x *SingBoxExit) Liveness() (running bool, restarts int, lastExit string) {
+	if x == nil || x.sup == nil {
+		return false, 0, ""
+	}
+	return x.sup.Running(), x.sup.Restarts(), x.sup.LastExit()
+}
+
 // SingBoxConfigJSON renders the sing-box config for a share link.
 // Supported links: ss:// (SIP002), vmess://, vless:// (incl.
 // REALITY), trojan://, hysteria2:// / hy2://, tuic://, socks5://,

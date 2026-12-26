@@ -80,10 +80,10 @@ type cellgwCertDelivery struct {
 // Node-side「启用前检查」result (merged into the status JSON under
 // "precheck"). All strings are operator-facing Chinese.
 type cellgwPrecheckResult struct {
-	At      int64                `json:"at"`
-	Ports   cellgwPrecheckSect   `json:"ports"`
-	Cert    cellgwPrecheckCert   `json:"cert"`
-	Exit    cellgwPrecheckSect   `json:"exit"`
+	At      int64                 `json:"at"`
+	Ports   cellgwPrecheckSect    `json:"ports"`
+	Cert    cellgwPrecheckCert    `json:"cert"`
+	Exit    cellgwPrecheckSect    `json:"exit"`
 	Gateway cellgwPrecheckGateway `json:"gateway"`
 }
 
@@ -306,6 +306,11 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 			cfg.SingBoxPath = path
 		}
 	}
+	// Heal the document itself before it lands on disk (v0.25.10):
+	// defaults + the loopback takeover rewrite, so config.json shows
+	// the values the child will actually run with — not the panel's
+	// pre-heal originals.
+	cfg.ApplyDefaults()
 	// GatewayIP defaults to the node's declared relay host when the
 	// panel left it blank — filled by the caller through cfg already;
 	// here we only normalize and compare.

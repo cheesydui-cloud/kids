@@ -28,14 +28,36 @@ type RuleSets struct {
 // Counters are the display-only statistics the panel shows (design §7:
 // never billed, never per-domain).
 type Counters struct {
-	Queries        atomic.Uint64
-	DirectAnswers  atomic.Uint64
+	Queries       atomic.Uint64
+	DirectAnswers atomic.Uint64
+	// DirectFallback counts direct answers that only exist because
+	// the domestic DoH path failed and the foreign resolver's answer
+	// was handed to the phone (audit L3 fallback, split out in
+	// v0.25.10 so the panel can see a domestic-DNS outage).
+	DirectFallback atomic.Uint64
 	GatewayAnswers atomic.Uint64
 	AdsBlocked     atomic.Uint64
 	Refused        atomic.Uint64 // non-whitelisted sources
 	RateLimited    atomic.Uint64 // sources over the per-source query rate
 	TakeoverConns  atomic.Uint64
 	TakeoverBytes  atomic.Uint64
+	// Takeover gate observability (v0.25.10): TakeoverConns only ever
+	// counted connections whose upstream dial SUCCEEDED, so the panel
+	// number the operator read as "takeover connections" was really
+	// "takeover successes" — a connection that arrived and died at
+	// the whitelist re-check, the caps, target recovery or the dial
+	// left no trace anywhere but the child's log. Each gate now has
+	// its own counter plus the most recent refusal reason, so
+	// "arrived" and "where it died" are both panel-visible.
+	TakeoverArrived       atomic.Uint64 // every connection handle() saw
+	TakeoverRefusedSource atomic.Uint64 // whitelist re-check (audit M5)
+	TakeoverRefusedLimit  atomic.Uint64 // global cap + per-source cap
+	TakeoverNoTarget      atomic.Uint64 // dst recovery / sniff / no target / target resolution
+	TakeoverDialFails     atomic.Uint64 // upstream dial failed on every candidate IP
+	takeoverLastSourceErr atomic.Value  // string
+	takeoverLastLimitErr  atomic.Value  // string
+	takeoverLastTargetErr atomic.Value  // string
+	takeoverLastDialErr   atomic.Value  // string
 	// DoT listener observability (v0.25.7): until these existed, a
 	// client dying inside the TLS handshake was indistinguishable
 	// from a client that never connected — the panel just showed
@@ -63,33 +85,88 @@ func (c *Counters) lastDoTHandshakeError() string {
 	return ""
 }
 
+// noteTakeover* record one takeover gate refusal: bump the gate's
+// counter and keep the reason (target / source / exit kind / raw
+// error, truncated) for the panel.
+func (c *Counters) noteTakeoverRefusedSource(reason string) {
+	c.TakeoverRefusedSource.Add(1)
+	c.takeoverLastSourceErr.Store(truncateReason(reason))
+}
+
+func (c *Counters) noteTakeoverRefusedLimit(reason string) {
+	c.TakeoverRefusedLimit.Add(1)
+	c.takeoverLastLimitErr.Store(truncateReason(reason))
+}
+
+func (c *Counters) noteTakeoverNoTarget(reason string) {
+	c.TakeoverNoTarget.Add(1)
+	c.takeoverLastTargetErr.Store(truncateReason(reason))
+}
+
+func (c *Counters) noteTakeoverDialFail(reason string) {
+	c.TakeoverDialFails.Add(1)
+	c.takeoverLastDialErr.Store(truncateReason(reason))
+}
+
+func loadReason(v *atomic.Value) string {
+	if s := v.Load(); s != nil {
+		if str, ok := s.(string); ok {
+			return str
+		}
+	}
+	return ""
+}
+
 type CountersSnapshot struct {
-	Queries               uint64 `json:"queries"`
-	DirectAnswers         uint64 `json:"direct_answers"`
-	GatewayAnswers        uint64 `json:"gateway_answers"`
-	AdsBlocked            uint64 `json:"ads_blocked"`
-	Refused               uint64 `json:"refused"`
-	RateLimited           uint64 `json:"rate_limited"`
-	TakeoverConns         uint64 `json:"takeover_conns"`
-	TakeoverBytes         uint64 `json:"takeover_bytes"`
-	DoTConns              uint64 `json:"dot_conns"`
-	DoTHandshakeFails     uint64 `json:"dot_handshake_failures"`
-	DoTHandshakeLastError string `json:"dot_handshake_last_error,omitempty"`
+	Queries        uint64 `json:"queries"`
+	DirectAnswers  uint64 `json:"direct_answers"`
+	DirectFallback uint64 `json:"direct_fallback"`
+	GatewayAnswers uint64 `json:"gateway_answers"`
+	AdsBlocked     uint64 `json:"ads_blocked"`
+	Refused        uint64 `json:"refused"`
+	RateLimited    uint64 `json:"rate_limited"`
+	TakeoverConns  uint64 `json:"takeover_conns"`
+	TakeoverBytes  uint64 `json:"takeover_bytes"`
+	// v0.25.10 takeover gates. TakeoverConns keeps its historic JSON
+	// name but is now labelled 接管成功 on the card: it only ever
+	// counted post-dial successes.
+	TakeoverArrived         uint64 `json:"takeover_arrived"`
+	TakeoverRefusedSource   uint64 `json:"takeover_refused_source"`
+	TakeoverRefusedLimit    uint64 `json:"takeover_refused_limit"`
+	TakeoverNoTarget        uint64 `json:"takeover_no_target"`
+	TakeoverDialFails       uint64 `json:"takeover_dial_failures"`
+	TakeoverLastSourceError string `json:"takeover_last_source_error,omitempty"`
+	TakeoverLastLimitError  string `json:"takeover_last_limit_error,omitempty"`
+	TakeoverLastNoTargetErr string `json:"takeover_last_no_target_error,omitempty"`
+	TakeoverLastDialError   string `json:"takeover_last_dial_error,omitempty"`
+	DoTConns                uint64 `json:"dot_conns"`
+	DoTHandshakeFails       uint64 `json:"dot_handshake_failures"`
+	DoTHandshakeLastError   string `json:"dot_handshake_last_error,omitempty"`
 }
 
 func (c *Counters) Snapshot() CountersSnapshot {
 	return CountersSnapshot{
-		Queries:               c.Queries.Load(),
-		DirectAnswers:         c.DirectAnswers.Load(),
-		GatewayAnswers:        c.GatewayAnswers.Load(),
-		AdsBlocked:            c.AdsBlocked.Load(),
-		Refused:               c.Refused.Load(),
-		RateLimited:           c.RateLimited.Load(),
-		TakeoverConns:         c.TakeoverConns.Load(),
-		TakeoverBytes:         c.TakeoverBytes.Load(),
-		DoTConns:              c.DoTConns.Load(),
-		DoTHandshakeFails:     c.DoTHandshakeFails.Load(),
-		DoTHandshakeLastError: c.lastDoTHandshakeError(),
+		Queries:                 c.Queries.Load(),
+		DirectAnswers:           c.DirectAnswers.Load(),
+		DirectFallback:          c.DirectFallback.Load(),
+		GatewayAnswers:          c.GatewayAnswers.Load(),
+		AdsBlocked:              c.AdsBlocked.Load(),
+		Refused:                 c.Refused.Load(),
+		RateLimited:             c.RateLimited.Load(),
+		TakeoverConns:           c.TakeoverConns.Load(),
+		TakeoverBytes:           c.TakeoverBytes.Load(),
+		TakeoverArrived:         c.TakeoverArrived.Load(),
+		TakeoverRefusedSource:   c.TakeoverRefusedSource.Load(),
+		TakeoverRefusedLimit:    c.TakeoverRefusedLimit.Load(),
+		TakeoverNoTarget:        c.TakeoverNoTarget.Load(),
+		TakeoverDialFails:       c.TakeoverDialFails.Load(),
+		TakeoverLastSourceError: loadReason(&c.takeoverLastSourceErr),
+		TakeoverLastLimitError:  loadReason(&c.takeoverLastLimitErr),
+		TakeoverLastNoTargetErr: loadReason(&c.takeoverLastTargetErr),
+		TakeoverLastDialError:   loadReason(&c.takeoverLastDialErr),
+		DoTConns:                c.DoTConns.Load(),
+		DoTHandshakeFails:       c.DoTHandshakeFails.Load(),
+		DoTHandshakeLastError:   c.lastDoTHandshakeError(),
 	}
 }
 
@@ -111,6 +188,11 @@ type Engine struct {
 	qps      *sourceRateLimiter
 
 	Counters Counters
+
+	// events is the recent-events ring (v0.25.10) shared by the DNS
+	// side, the takeover proxy and — via Service wiring — the exit
+	// prober: one timeline for the whole child, shipped in Status.
+	events *EventLog
 
 	obsMu     sync.Mutex
 	observed  map[string]struct{} // client /24s seen (whitelist assistant)
@@ -147,6 +229,7 @@ func NewEngine(cfg ProfileConfig, sets RuleSets, cn, foreign Resolver) *Engine {
 		assoc:     newAssocCache(cfg.assocWindow(), 4096),
 		qps:       newSourceRateLimiter(cfg.QueryRatePerSec, cfg.QueryBurst, 8192),
 		observed:  map[string]struct{}{},
+		events:    NewEventLog(),
 	}
 	if cfg.GatewayIP != "" {
 		e.gatewayIP = net.ParseIP(cfg.GatewayIP).To4()
@@ -156,6 +239,11 @@ func NewEngine(cfg ProfileConfig, sets RuleSets, cn, foreign Resolver) *Engine {
 
 // Assoc exposes the association cache (the takeover proxy consults it).
 func (e *Engine) Assoc() *assocCache { return e.assoc }
+
+// Events returns the child's recent-events ring (v0.25.10). The exit
+// prober is wired to the same ring by the Service so probe fallbacks
+// land on the same timeline as DNS/takeover events.
+func (e *Engine) Events() *EventLog { return e.events }
 
 // ObservedSegments returns the client /24 networks seen so far, for the
 // whitelist assistant (design §6).
@@ -226,14 +314,34 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 	qtype := question.Qtype
 
 	// AAAA / HTTPS / SVCB: always NODATA — blocks IPv6 bypass and most
-	// ECH config discovery (design §2).
+	// ECH config discovery (design §2). The empty answer carries an
+	// SOA with a short negative TTL (v0.25.10): without one, RFC 2308
+	// gives the client no cacheable negative lifetime, and iOS
+	// re-asks AAAA+HTTPS on essentially every connection attempt —
+	// inflating the query count (a large share of the real node's
+	// 344 queries), the radio wakeups and the per-source rate-limit
+	// pressure, for answers that never change.
 	if qtype == dns.TypeAAAA || qtype == dns.TypeHTTPS || qtype == dns.TypeSVCB {
+		resp.Ns = append(resp.Ns, negativeSOA(question.Name))
 		return resp
 	}
-	// Anything that is not A passes through the foreign resolver as-is;
-	// the takeover only rewrites A answers.
+	// Anything that is not A passes through as-is; the takeover only
+	// rewrites A answers. The upstream is chosen by the name's
+	// affiliation (v0.25.10): domestic names' MX/TXT/SRV used to be
+	// sent to the foreign resolver too, where they are slower and
+	// more pollution-prone on a domestic network — the panel showed
+	// nothing, the apps just spun. Lists and an existing A-verdict
+	// decide; unknown names keep the historic foreign path. This
+	// branch only READS the verdict cache: a non-A query never mints
+	// an A decision.
 	if qtype != dns.TypeA {
-		up, err := e.foreign.Exchange(ctx, q, nil)
+		var up *dns.Msg
+		var err error
+		if e.customDir.Contains(name) || e.sets.GeositeCN.Contains(name) || e.verdictIsCN(name) {
+			up, err = e.cn.Exchange(ctx, q, clientSubnetOf(srcIP))
+		} else {
+			up, err = e.foreign.Exchange(ctx, q, nil)
+		}
 		if err != nil || up == nil {
 			resp.Rcode = dns.RcodeServerFailure
 			return resp
@@ -313,14 +421,28 @@ func (e *Engine) Decide(ctx context.Context, q *dns.Msg, srcIP net.IP) *dns.Msg 
 // The fallback answer is still a real address for the name — the phone
 // connects directly either way; only CDN localization is degraded.
 func (e *Engine) directAnswer(ctx context.Context, q *dns.Msg, resp *dns.Msg, srcIP net.IP) *dns.Msg {
-	e.Counters.DirectAnswers.Add(1)
 	up, err := e.cn.Exchange(ctx, q, clientSubnetOf(srcIP))
+	fallback := false
 	if err != nil || up == nil {
 		up, err = e.foreign.Exchange(ctx, q, nil)
 		if err != nil || up == nil {
+			// Count NOTHING (v0.25.10): the counter used to be bumped
+			// before the upstream call, so a SERVFAIL was displayed as
+			// a delivered direct answer — "counted but never answered"
+			// is exactly the dishonesty this release removes.
 			resp.Rcode = dns.RcodeServerFailure
 			return resp
 		}
+		fallback = true
+	}
+	// The L3 fallback (domestic DoH down → foreign answer handed to
+	// the phone) gets its own counter (v0.25.10): it used to be
+	// indistinguishable from a normal direct answer on the panel,
+	// while on the phone it presents as intermittent direct-connect
+	// failures during a domestic-DNS outage.
+	e.Counters.DirectAnswers.Add(1)
+	if fallback {
+		e.Counters.DirectFallback.Add(1)
 	}
 	up.Id = q.Id
 	return up
@@ -329,18 +451,46 @@ func (e *Engine) directAnswer(ctx context.Context, q *dns.Msg, resp *dns.Msg, sr
 // gatewayAnswer builds the "come to me" A answer (gateway IP, TTL 60)
 // and records the source→domain association for SNI-less takeover.
 func (e *Engine) gatewayAnswer(q *dns.Msg, resp *dns.Msg, srcIP net.IP, name string) *dns.Msg {
-	e.Counters.GatewayAnswers.Add(1)
-	e.assoc.Record(srcIP, name)
 	if e.gatewayIP == nil {
+		// Was counted + associated BEFORE this check (v0.25.10 fix):
+		// the panel's 网关答 rose while the phone got a SERVFAIL.
 		resp.Rcode = dns.RcodeServerFailure
 		return resp
 	}
+	e.Counters.GatewayAnswers.Add(1)
+	e.assoc.Record(srcIP, name)
 	rr := &dns.A{
 		Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
 		A:   e.gatewayIP,
 	}
 	resp.Answer = append(resp.Answer, rr)
 	return resp
+}
+
+// verdictIsCN reports a previously cached A-decision for the name.
+// Read-only helper for the non-A passthrough's upstream choice.
+func (e *Engine) verdictIsCN(name string) bool {
+	isCN, ok := e.verdicts.get(name)
+	return ok && isCN
+}
+
+// negativeSOA builds the authority record that gives a synthesized
+// NODATA answer a cacheable negative lifetime (RFC 2308): the SOA
+// owner is the queried name itself (the filtering-resolver
+// convention), TTL and MINIMUM both 60s — aligned with the gateway
+// answer TTL so clients re-check on the same cadence the gateway
+// expects, instead of on every connection attempt.
+func negativeSOA(qname string) *dns.SOA {
+	return &dns.SOA{
+		Hdr:     dns.RR_Header{Name: qname, Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60},
+		Ns:      "ns." + qname,
+		Mbox:    "hostmaster." + qname,
+		Serial:  1,
+		Refresh: 60,
+		Retry:   60,
+		Expire:  60,
+		Minttl:  60,
+	}
 }
 
 // ResolveReal returns the real A addresses of a foreign name, for the
@@ -424,6 +574,7 @@ type dotListener struct {
 	net.Listener
 	tlsCfg *tls.Config
 	stats  *Counters
+	events *EventLog // v0.25.10: handshake failures join the child's event ring
 }
 
 // Backoff bounds for retrying a transient Accept error inside
@@ -483,6 +634,7 @@ func (l *dotListener) Accept() (net.Conn, error) {
 		_ = conn.SetReadDeadline(time.Now().Add(dotHandshakeTimeout))
 		if err := conn.Handshake(); err != nil {
 			l.stats.noteDoTHandshakeFailure(err)
+			l.events.Add("DoT 握手失败（来源 %v）：%v", raw.RemoteAddr(), err)
 			_ = conn.Close()
 			continue
 		}
@@ -526,7 +678,7 @@ func (e *Engine) StartServers(tlsCfg *tls.Config) (*Servers, error) {
 	// counted (see dotListener). The bind itself is unchanged and
 	// still synchronous: a taken port is an error return above,
 	// before any of this runs.
-	dot.Listener = &dotListener{Listener: tcpLn, tlsCfg: tlsCfg, stats: &e.Counters}
+	dot.Listener = &dotListener{Listener: tcpLn, tlsCfg: tlsCfg, stats: &e.Counters, events: e.events}
 	s.dot = dot
 	go func() { _ = dot.ActivateAndServe() }()
 

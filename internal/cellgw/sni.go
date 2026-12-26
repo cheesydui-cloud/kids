@@ -55,7 +55,9 @@ type SniffResult struct {
 
 // SniffConnection reads the first flight of a connection and classifies
 // it. The returned SniffResult.Conn must be used for the session (it
-// carries the buffered bytes).
+// carries the buffered bytes). On error the result is still returned
+// (never nil): its Conn replays the recorded prefix, so a caller that
+// can name the target another way may still relay the stream.
 func SniffConnection(conn net.Conn) (*SniffResult, error) {
 	_ = conn.SetReadDeadline(time.Now().Add(helloTimeout))
 	defer conn.SetReadDeadline(time.Time{})
@@ -66,20 +68,25 @@ func SniffConnection(conn net.Conn) (*SniffResult, error) {
 		res.Conn = &PeekedConn{Conn: conn, r: io.MultiReader(bytes.NewReader(recorded.Bytes()), conn)}
 	}()
 
+	// Error returns carry the partial result too (v0.25.10): res.Conn
+	// replays whatever prefix was recorded, so the caller can still
+	// relay the connection when it can name a target another way
+	// (the association cache) — e.g. server-speaks-first protocols
+	// whose only "error" is that the client never speaks first.
 	first, err := br.Peek(1)
 	if err != nil {
-		return nil, fmt.Errorf("sniff: read first byte: %w", err)
+		return res, fmt.Errorf("sniff: read first byte: %w", err)
 	}
 	// TLS records start with content type 22 (handshake).
 	if first[0] == 22 {
 		res.IsTLS = true
 		hello, err := readClientHello(br)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		sni, err := parseClientHelloSNI(hello)
 		if err != nil {
-			return nil, err
+			return res, err
 		}
 		res.SNI = sni
 		return res, nil
@@ -87,7 +94,7 @@ func SniffConnection(conn net.Conn) (*SniffResult, error) {
 	// Plain HTTP: read until end of headers, extract Host.
 	host, err := readHTTPHost(br)
 	if err != nil {
-		return nil, err
+		return res, err
 	}
 	res.Host = host
 	return res, nil
@@ -211,20 +218,31 @@ func parseServerNameList(body []byte) (string, error) {
 
 // readHTTPHost reads an HTTP request head and returns the Host value
 // (without port). It consumes only through the header terminator.
+// The size cap is enforced WHILE reading (v0.25.10): the old
+// ReadString version only checked after a full line had been
+// accumulated, so a newline-less flood could grow memory without
+// bound until the sniff deadline — on a 512MB node that is a real
+// hazard from a single connection. ReadSlice fragments keep every
+// step under the cap.
 func readHTTPHost(br *bufio.Reader) (string, error) {
-	var buf bytes.Buffer
+	var head, lineBuf bytes.Buffer
 	for {
-		line, err := br.ReadString('\n')
-		buf.WriteString(line)
-		if buf.Len() > 32*1024 {
+		frag, err := br.ReadSlice('\n')
+		head.Write(frag)
+		lineBuf.Write(frag)
+		if head.Len() > 32*1024 {
 			return "", errors.New("sniff: http head exceeds size cap")
 		}
-		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "" {
-			break // end of headers
+		if err == bufio.ErrBufferFull {
+			continue // same line continues in the next fragment
 		}
 		if err != nil {
 			return "", fmt.Errorf("sniff: read http head: %w", err)
+		}
+		trimmed := strings.TrimRight(lineBuf.String(), "\r\n")
+		lineBuf.Reset()
+		if trimmed == "" {
+			break // end of headers
 		}
 		if strings.HasPrefix(strings.ToLower(trimmed), "host:") {
 			host := strings.TrimSpace(trimmed[len("host:"):])

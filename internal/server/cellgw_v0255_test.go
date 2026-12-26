@@ -142,6 +142,7 @@ func TestCellgwEnableACMEWithoutCertBlocked(t *testing.T) {
 }
 
 func TestCellgwEnableACMEWithStoredCertPasses(t *testing.T) {
+	stubCellgwLookupAtNode(t, "203.0.113.7")
 	d := openDB(t)
 	s := newServer(t, d)
 	admin := loginAsAdmin(t, d)
@@ -546,6 +547,7 @@ func TestACMEIssuanceEndToEnd(t *testing.T) {
 // CF + directory, save triggers issuance, state lands on the profile,
 // the GET view reconciles, and enabling then passes.
 func TestACMEIssueViaPanel(t *testing.T) {
+	stubCellgwLookupAtNode(t, "203.0.113.7")
 	d := openDB(t)
 	s := newServer(t, d)
 	admin := loginAsAdmin(t, d)

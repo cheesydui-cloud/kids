@@ -307,6 +307,36 @@ func (s *Server) apiSaveCellgwNode(w http.ResponseWriter, r *http.Request) {
 						enableFailures = append(enableFailures, f)
 					}
 				}
+				// Gateway domain A record (v0.25.10): the precheck
+				// could SEE a domain pointing at another machine but
+				// only as a soft item the operator could click past,
+				// and this gate never checked at all — an inconsistent
+				// config (node IP moved, CF record not re-synced)
+				// enabled legally and the phone then DoT'd to the
+				// wrong host. Block ONLY on a proven mismatch: both
+				// the node's IP and the domain's A records known and
+				// disjoint. An unresolvable domain or unknown node
+				// IP stays the precheck's soft warning, not a block
+				// (a server-side DNS hiccup must not brick enables).
+				if pp.Domain != "" {
+					nodeIP := pp.GatewayIP
+					if nodeIP == "" {
+						nodeIP, _, _ = resolveCellgwGatewayIP(node, "")
+					}
+					if nodeIP != "" {
+						if addrs, lerr := cellgwLookupIP(pp.Domain); lerr == nil {
+							var v4s []string
+							for _, a := range addrs {
+								if v4 := a.To4(); v4 != nil {
+									v4s = append(v4s, v4.String())
+								}
+							}
+							if len(v4s) > 0 && !containsStr(v4s, nodeIP) {
+								enableFailures = append(enableFailures, fmt.Sprintf("网关域名 %s 现在指向 %s，不是本节点（%s）：手机会连到别的机器，请先用「从 Cloudflare 选择」把 A 记录同步到本节点再启用", pp.Domain, strings.Join(v4s, "、"), nodeIP))
+							}
+						}
+					}
+				}
 			}
 		}
 	}

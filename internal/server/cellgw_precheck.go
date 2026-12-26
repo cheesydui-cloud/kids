@@ -313,6 +313,27 @@ func (s *Server) apiCellgwPrecheck(w http.ResponseWriter, r *http.Request) {
 	}
 	items = append(items, gwItem)
 
+	// 3c) Save validation (v0.25.10): the precheck used to skip
+	// ValidateForSave entirely, so a document could precheck all
+	// green and then be REFUSED at save time (bad CIDR, bad upstream
+	// URL, unfilled exit) — precheck looked complete but wasn't the
+	// same gate. Run it here on the resolved document; the whitelist
+	// rule is left to item 5 (Enabled=false skips only that rule).
+	if haveProf {
+		vp := prof
+		vp.Enabled = false
+		cvItem := precheckItem{Key: "config_valid", Label: "配置校验"}
+		if err := vp.ValidateForSave(); err != nil {
+			cvItem.OK = boolPtr(false)
+			cvItem.Detail = err.Error()
+			cvItem.Fix = "按上面原因改好后再保存"
+		} else {
+			cvItem.OK = boolPtr(true)
+			cvItem.Detail = "配置能通过保存校验（域名 / 白名单格式 / 上游地址 / 出口都合法）"
+		}
+		items = append(items, cvItem)
+	}
+
 	// 4) Port conflicts (agent-side).
 	portItem := precheckItem{Key: "ports", Label: "端口冲突（853 / 443 / 80 / 接管口）"}
 	if apcFresh {

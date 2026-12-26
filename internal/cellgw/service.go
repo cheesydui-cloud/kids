@@ -25,8 +25,12 @@ type Status struct {
 	Cert           CertStatus       `json:"cert"`
 	Probe          ProbeState       `json:"probe"`
 	Counters       CountersSnapshot `json:"counters"`
-	Observed       []string         `json:"observed_segments,omitempty"`
-	SingBox        string           `json:"singbox,omitempty"` // "running" / "native" / "not-installed" / "disabled"
+	// Events is the child's recent-events ring (v0.25.10): the last
+	// 10 refusals / dial failures / probe fallbacks with timestamps,
+	// so the panel shows WHERE connections died instead of a bare 0.
+	Events   []Event  `json:"events,omitempty"`
+	Observed []string `json:"observed_segments,omitempty"`
+	SingBox  string   `json:"singbox,omitempty"` // "running" / "native" / "not-installed" / "disabled"
 	// SingBoxVersion is the version of the sing-box binary actually
 	// in use (probed from the binary, never just the wanted version).
 	SingBoxVersion string `json:"singbox_version,omitempty"`
@@ -36,7 +40,16 @@ type Status struct {
 	ExitMode string `json:"exit_mode,omitempty"`
 	// ExitProtocol is the share-link scheme of the configured exit.
 	ExitProtocol string `json:"exit_protocol,omitempty"`
-	LastError    string `json:"last_error,omitempty"`
+	// Sing-box liveness (v0.25.10): until these existed, the SingBox
+	// state above was written once at startup and never re-checked —
+	// a sing-box that crashed on its config showed "running" forever
+	// while its SOCKS port had no listener, and the panel could only
+	// show the probe's fallback, never the cause. These are sampled
+	// from the supervisor on every status write.
+	SingBoxRunning  bool   `json:"singbox_running,omitempty"`
+	SingBoxRestarts int    `json:"singbox_restarts,omitempty"`
+	SingBoxError    string `json:"singbox_error,omitempty"`
+	LastError       string `json:"last_error,omitempty"`
 }
 
 // Service is one cellgw child process: DNS servers + takeover proxy +
@@ -149,14 +162,29 @@ func (s *Service) buildExit(ctx context.Context) (ExitDialer, exitRuntime, error
 		if err := os.WriteFile(cfgPath, cfgJSON, 0o600); err != nil {
 			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme}, err
 		}
+		// Validate the generated config with sing-box ITSELF before
+		// supervising it (v0.25.10): a config the binary rejects used
+		// to surface only as an invisible crash loop behind a status
+		// that said "running". Failing here makes buildExit return
+		// the binary's own complaint, which the panel shows as the
+		// child's start error — the reason, not just the symptom.
+		if out, err := exec.Command(bin, "check", "-c", cfgPath).CombinedOutput(); err != nil {
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme},
+				fmt.Errorf("cellgw: sing-box rejected the generated config: %v: %s", err, strings.TrimSpace(string(out)))
+		}
 		sup := &Supervisor{
 			Name: "sing-box",
 			Args: []string{bin, "run", "-c", cfgPath},
 		}
 		s.singbox = &SingBoxExit{BinaryPath: bin, ConfigPath: cfgPath, SocksAddr: socksAddr, sup: sup}
 		go sup.Run(ctx)
-		// Give sing-box a moment to open its SOCKS inbound.
-		time.Sleep(300 * time.Millisecond)
+		// Wait until the SOCKS inbound actually accepts (v0.25.10:
+		// was a blind 300ms sleep — on a slow node the first takeover
+		// connections and probes ate ECONNREFUSED for no reason).
+		// Giving up waiting is not fatal: the prober judges the exit
+		// and the supervisor state in the status shows the crash loop
+		// if there is one.
+		s.waitSingBoxReady(socksAddr, 5*time.Second)
 		d, err := NewSocksDialer(ExitSingBox, socksAddr)
 		rt := exitRuntime{SingBoxState: "running", Mode: "singbox", Protocol: scheme, Version: ProbeSingBoxVersion(bin)}
 		return d, rt, err
@@ -173,6 +201,7 @@ func (s *Service) Run(ctx context.Context) error {
 	s.exitRT = rt
 	s.exits = NewExitManager(exit)
 	s.exits.SetProbeURL(s.profile.ProbeURL)
+	s.exits.SetEventLog(s.engine.Events())
 	s.proxy = NewProxy(s.profile, s.engine, s.exits.Active)
 	s.startedAt = time.Now()
 
@@ -199,15 +228,62 @@ func (s *Service) Run(ctx context.Context) error {
 	return nil
 }
 
+// waitSingBoxReady polls the sing-box SOCKS inbound until it
+// accepts a connection or the budget runs out. A bare connect+close
+// is harmless to a SOCKS server (it just sees an aborted handshake).
+// It also stops early when the supervisor reports the child already
+// exited — waiting out the budget for a dead process helps no one.
+func (s *Service) waitSingBoxReady(socksAddr string, budget time.Duration) {
+	deadline := time.Now().Add(budget)
+	for {
+		conn, err := net.DialTimeout("tcp", socksAddr, 200*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		if s.singbox != nil && s.singbox.sup != nil && !s.singbox.sup.Running() && s.singbox.sup.LastExit() != "" {
+			return // child already exited once; the crash loop is the status's story to tell
+		}
+		if time.Now().After(deadline) {
+			log.Printf("cellgw: sing-box SOCKS %s not accepting after %v (supervisor state will show why)", socksAddr, budget)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // statusLoop refreshes the in-memory status and, when a status file
 // path is configured via WorkDir, writes it atomically every 10s.
 func (s *Service) statusLoop(ctx context.Context) {
+	prevSingBoxRestarts := 0
 	write := func() {
+		// Sing-box liveness first (v0.25.10): the restart event must
+		// enter the ring BEFORE Status() snapshots it, or the event
+		// lags a full status cycle behind the counters it explains.
+		var sbRunning bool
+		var sbRestarts int
+		var sbError string
+		if s.singbox != nil {
+			running, restarts, lastExit := s.singbox.Liveness()
+			sbRunning, sbRestarts = running, restarts
+			if restarts > 0 || !running {
+				sbError = lastExit
+			}
+			if restarts > prevSingBoxRestarts {
+				s.engine.Events().Add("sing-box 子进程退出后重启（累计 %d 次）：%s", restarts, lastExit)
+			}
+			prevSingBoxRestarts = restarts
+		}
 		st := s.Status()
 		st.SingBox = s.exitRT.SingBoxState
 		st.SingBoxVersion = s.exitRT.Version
 		st.ExitMode = s.exitRT.Mode
 		st.ExitProtocol = s.exitRT.Protocol
+		if s.singbox != nil {
+			st.SingBoxRunning = sbRunning
+			st.SingBoxRestarts = sbRestarts
+			st.SingBoxError = sbError
+		}
 		s.mu.Lock()
 		s.status = st
 		s.mu.Unlock()
@@ -245,6 +321,7 @@ func (s *Service) Status() Status {
 		Cert:           s.certs.Status(),
 		Counters:       s.engine.Counters.Snapshot(),
 		Observed:       s.engine.ObservedSegments(),
+		Events:         s.engine.Events().Snapshot(),
 	}
 	if !s.startedAt.IsZero() {
 		st.StartedAt = s.startedAt.Unix()

@@ -17,6 +17,19 @@ const soOriginalDst = 80
 
 // originalDstPort recovers the destination port a REDIRECTed connection
 // was originally addressed to, via SO_ORIGINAL_DST.
+//
+// The sockopt level is SOL_IP (IPPROTO_IP), NOT SOL_SOCKET: the
+// conntrack original-dst option is registered under the IP level, and
+// asking at SOL_SOCKET gets ENOPROTOOPT ("protocol not available") on
+// EVERY connection — redirected or not. That was the v0.25.10 audit's
+// third-layer find: until this fix the call could never succeed on a
+// real node, so every taken-over connection died at this gate even
+// after the listener bind (v0.25.9) let it reach the proxy. Every
+// drill substituted originalPort with a stub, so the real syscall
+// path was never exercised. Verified by experiment: SOL_SOCKET →
+// errno 92 (option unknown); SOL_IP → errno 2 ENOENT on a non-NAT
+// connection (option known, just no conntrack entry), and the
+// original destination on a REDIRECTed one.
 func originalDstPort(conn net.Conn) (int, error) {
 	tc, ok := conn.(*net.TCPConn)
 	if !ok {
@@ -32,7 +45,7 @@ func originalDstPort(conn net.Conn) (int, error) {
 		var sa unix.RawSockaddrInet4
 		l := uint32(unsafe.Sizeof(sa))
 		_, _, errno := syscall.Syscall6(syscall.SYS_GETSOCKOPT,
-			fd, syscall.SOL_SOCKET, soOriginalDst,
+			fd, syscall.IPPROTO_IP, soOriginalDst,
 			uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&l)), 0)
 		if errno != 0 {
 			opErr = errno

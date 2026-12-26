@@ -13,10 +13,14 @@ type fakeResolver struct {
 	answers map[string][]net.IP // name -> A ips
 	lastECS net.IP
 	calls   int
+	err     error // when set, every exchange fails with it
 }
 
 func (f *fakeResolver) Exchange(ctx context.Context, q *dns.Msg, clientSubnet net.IP) (*dns.Msg, error) {
 	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
 	f.lastECS = clientSubnet
 	m := new(dns.Msg)
 	m.SetReply(q)

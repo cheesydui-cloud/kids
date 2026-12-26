@@ -97,12 +97,46 @@ func (p *Proxy) releaseSource(ip net.IP) {
 	}
 }
 
+// takeoverListener gives the takeover Accept loop the same
+// transient-error armour the DoT listener got in v0.25.8. Before
+// v0.25.10, ANY Accept error — including ECONNABORTED from a queued
+// connection the phone reset while switching networks — propagated
+// out of ListenAndServe, and Service.Run treats that as fatal: the
+// whole child (DoT included) died and restarted, counters zeroed.
+// Transient errors are swallowed here with the shared capped
+// backoff; only genuinely fatal ones (listener closed, bad fd)
+// reach the caller.
+type takeoverListener struct {
+	net.Listener
+	backoff time.Duration
+}
+
+func (l *takeoverListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err == nil {
+			l.backoff = 0
+			return conn, nil
+		}
+		if !isTransientAcceptError(err) {
+			return nil, err
+		}
+		if l.backoff == 0 {
+			l.backoff = dotAcceptBackoffMin
+		} else if l.backoff *= 2; l.backoff > dotAcceptBackoffMax {
+			l.backoff = dotAcceptBackoffMax
+		}
+		time.Sleep(l.backoff)
+	}
+}
+
 // ListenAndServe binds the takeover address and serves until ctx ends.
 func (p *Proxy) ListenAndServe(ctx context.Context) error {
-	ln, err := net.Listen("tcp", p.cfg.TakeoverAddr)
+	rawLn, err := net.Listen("tcp", p.cfg.TakeoverAddr)
 	if err != nil {
 		return fmt.Errorf("takeover listen %s: %w", p.cfg.TakeoverAddr, err)
 	}
+	ln := &takeoverListener{Listener: rawLn}
 	p.ln = ln
 	go func() {
 		<-ctx.Done()
@@ -123,6 +157,10 @@ func (p *Proxy) ListenAndServe(ctx context.Context) error {
 			case p.sem <- struct{}{}:
 			default:
 				log.Printf("cellgw: takeover connection limit (%d) reached, refusing %v", cap(p.sem), conn.RemoteAddr())
+				p.engine.Counters.TakeoverArrived.Add(1)
+				reason := fmt.Sprintf("接管连接总数已达上限 %d，拒绝来源 %v", cap(p.sem), conn.RemoteAddr())
+				p.engine.Counters.noteTakeoverRefusedLimit(reason)
+				p.engine.Events().Add("%s", reason)
 				_ = conn.Close()
 				continue
 			}
@@ -138,6 +176,12 @@ func (p *Proxy) ListenAndServe(ctx context.Context) error {
 
 func (p *Proxy) handle(client net.Conn) {
 	defer client.Close()
+	// v0.25.10: every connection that reaches handle() is counted as
+	// ARRIVED first; each refusal below then bumps exactly one gate
+	// counter with its reason, so arrived = successes + gate deaths
+	// and the panel can name the gate. Before this, only the success
+	// at the bottom was counted and every death was a log line.
+	p.engine.Counters.TakeoverArrived.Add(1)
 	srcIP := remoteIP(client.RemoteAddr())
 	// Source whitelist re-check inside the proxy (audit M5). nftables
 	// is supposed to keep strangers from ever reaching this listener,
@@ -147,10 +191,16 @@ func (p *Proxy) handle(client net.Conn) {
 	// side enforces.
 	if !p.engine.AllowedSource(srcIP) {
 		log.Printf("cellgw: takeover from %v refused: source not whitelisted", srcIP)
+		reason := fmt.Sprintf("来源 %v 不在白名单内", srcIP)
+		p.engine.Counters.noteTakeoverRefusedSource(reason)
+		p.engine.Events().Add("接管拒绝（白名单）：%s", reason)
 		return
 	}
 	if !p.acquireSource(srcIP) {
 		log.Printf("cellgw: takeover from %v refused: per-source connection limit (%d)", srcIP, p.maxPer)
+		reason := fmt.Sprintf("来源 %v 超过单源接管连接上限 %d", srcIP, p.maxPer)
+		p.engine.Counters.noteTakeoverRefusedLimit(reason)
+		p.engine.Events().Add("接管拒绝（连接上限）：%s", reason)
 		return
 	}
 	defer p.releaseSource(srcIP)
@@ -161,29 +211,56 @@ func (p *Proxy) handle(client net.Conn) {
 	dstPort, err := portFn(client)
 	if err != nil {
 		log.Printf("cellgw: takeover from %v: original dst: %v", srcIP, err)
+		reason := fmt.Sprintf("来源 %v：取原始目标端口失败：%v", srcIP, err)
+		p.engine.Counters.noteTakeoverNoTarget(reason)
+		p.engine.Events().Add("接管拒绝（无目标）：%s", reason)
 		return
 	}
-	sniffed, err := SniffConnection(client)
-	if err != nil {
-		log.Printf("cellgw: takeover from %v: %v", srcIP, err)
-		return
-	}
-	conn := sniffed.Conn
-
-	target := sniffed.SNI
-	if target == "" {
-		target = sniffed.Host
-	}
-	if target == "" {
-		// No SNI/Host: fall back to the association cache. Only a
-		// unique fresh hit is trustworthy (design §3).
-		if dom, unique := p.engine.Assoc().Lookup(srcIP); unique {
-			target = dom
+	sniffed, sniffErr := SniffConnection(client)
+	var conn net.Conn
+	target := ""
+	if sniffErr == nil {
+		conn = sniffed.Conn
+		target = sniffed.SNI
+		if target == "" {
+			target = sniffed.Host
 		}
 	}
 	if target == "" {
+		// No SNI/Host — or no sniff at all. The association cache is
+		// the fallback for both (design §3; only a unique fresh hit is
+		// trustworthy). The sniff-ERROR case matters as much as the
+		// empty case (v0.25.10): server-speaks-first protocols (IMAP
+		// 993, POP3 995, SMTP submission) never send the first byte,
+		// so sniffing can only block until its timeout — before this
+		// fix those connections died after 10s even when the cache
+		// knew exactly where they belonged, contradicting the
+		// takeover's "non-443 ports work unchanged" contract. Any
+		// bytes the sniffer did consume replay through sniffed.Conn,
+		// so rescuing mid-stream loses nothing.
+		if dom, unique := p.engine.Assoc().Lookup(srcIP); unique {
+			target = dom
+			if sniffed != nil {
+				conn = sniffed.Conn
+			}
+		}
+	}
+	if target == "" {
+		if sniffErr != nil {
+			log.Printf("cellgw: takeover from %v: %v", srcIP, sniffErr)
+			reason := fmt.Sprintf("来源 %v 端口 %d：嗅探连接失败：%v", srcIP, dstPort, sniffErr)
+			p.engine.Counters.noteTakeoverNoTarget(reason)
+			p.engine.Events().Add("接管拒绝（无目标）：%s", reason)
+			return
+		}
 		log.Printf("cellgw: takeover from %v port %d: no recoverable target, refusing", srcIP, dstPort)
+		reason := fmt.Sprintf("来源 %v 端口 %d：无 SNI/Host，且近期查询记录无唯一命中，猜不出目标", srcIP, dstPort)
+		p.engine.Counters.noteTakeoverNoTarget(reason)
+		p.engine.Events().Add("接管拒绝（无目标）：%s", reason)
 		return
+	}
+	if conn == nil {
+		conn = client
 	}
 	_ = p.profileOf(ConnInfo{SrcIP: srcIP, DstPort: dstPort, Target: target})
 
@@ -200,6 +277,9 @@ func (p *Proxy) handle(client net.Conn) {
 	ips, err := ResolveDialTarget(ctx, p.engine, target)
 	if err != nil {
 		log.Printf("cellgw: takeover to %q refused: %v", target, err)
+		reason := fmt.Sprintf("目标 %s（来源 %v）：%v", target, srcIP, err)
+		p.engine.Counters.noteTakeoverNoTarget(reason)
+		p.engine.Events().Add("接管拒绝（目标解析）：%s", reason)
 		return
 	}
 	var upstream net.Conn
@@ -213,6 +293,9 @@ func (p *Proxy) handle(client net.Conn) {
 	}
 	if upstream == nil {
 		log.Printf("cellgw: takeover dial %s (%v) via %s: %v", target, ips, p.exits().Kind(), dialErr)
+		reason := fmt.Sprintf("目标 %s → %v 经 %s 出口拨号失败：%v", target, ips, p.exits().Kind(), dialErr)
+		p.engine.Counters.noteTakeoverDialFail(reason)
+		p.engine.Events().Add("接管拨号失败：%s", reason)
 		return
 	}
 	defer upstream.Close()
@@ -261,8 +344,19 @@ func ValidateTarget(ctx context.Context, e *Engine, target string) error {
 	return err
 }
 
-// relayCounted copies both directions until either side ends, adding
-// the byte total to counter.
+// relayDrainGrace bounds how long relayCounted waits for the second
+// direction after the first one ends. A peer that half-closes
+// (CloseWrite after its request, then reads the response — HTTP/1.0
+// style clients, several SDKs) needs the surviving direction to
+// drain; a peer that simply vanishes must not pin the slot forever.
+const relayDrainGrace = 30 * time.Second
+
+// relayCounted copies both directions and adds the byte total to
+// counter. It returns when BOTH directions are done — before
+// v0.25.10 it returned on the FIRST direction's end, and handle's
+// deferred closes then truncated whatever the other direction still
+// had in flight: a half-closing client lost the tail of its own
+// response, deterministically, regardless of network quality.
 func relayCounted(a, b net.Conn, counter *atomic.Uint64) {
 	done := make(chan struct{}, 2)
 	cp := func(dst, src net.Conn) {
@@ -276,4 +370,8 @@ func relayCounted(a, b net.Conn, counter *atomic.Uint64) {
 	go cp(a, b)
 	go cp(b, a)
 	<-done
+	select {
+	case <-done:
+	case <-time.After(relayDrainGrace):
+	}
 }

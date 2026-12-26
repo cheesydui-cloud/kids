@@ -27,6 +27,19 @@ type ExitManager struct {
 	failStreak int
 	lastProbe  time.Time
 	lastErr    string
+	// events is the child's recent-events ring (v0.25.10), wired by
+	// the Service to the same ring the DNS/proxy side writes: the
+	// fallback transition used to be a silent state flip the panel
+	// could only show as "已回退", with the reason nowhere.
+	events *EventLog
+}
+
+// SetEventLog wires the shared recent-events ring. Optional: without
+// it the state machine behaves exactly as before, just silently.
+func (m *ExitManager) SetEventLog(l *EventLog) {
+	m.mu.Lock()
+	m.events = l
+	m.mu.Unlock()
 }
 
 func NewExitManager(configured ExitDialer) *ExitManager {
@@ -57,12 +70,27 @@ func (m *ExitManager) Active() ExitDialer {
 // Restore manually switches back to the configured exit (panel action).
 func (m *ExitManager) Restore() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	wasFellBack := m.fellBack
 	m.active = m.configured
 	m.fellBack = false
 	m.failStreak = 0
 	m.lastErr = ""
+	events := m.events
+	m.mu.Unlock()
+	if wasFellBack {
+		events.Add("出口已手动恢复为所选出口（%s）", m.configured.Kind())
+	}
 }
+
+// probeURLFallback is the second, independent probe target
+// (Cloudflare's connectivity-check endpoint, 204). A failure only
+// counts when BOTH targets fail (v0.25.10): the primary target is a
+// single third-party host (default gstatic), and a landing exit
+// that blocks, hijacks or mis-resolves exactly that host used to
+// latch a fallback while real traffic through the same exit flowed
+// fine — a false 回退 the panel could not distinguish from a dead
+// exit. A var so tests can point it at a local server.
+var probeURLFallback = "https://cp.cloudflare.com/generate_204"
 
 // ProbeOnce performs a single probe through the configured exit and
 // updates the state machine. Returns the probe error (nil = healthy).
@@ -71,6 +99,19 @@ func (m *ExitManager) ProbeOnce(ctx context.Context) error {
 	url := m.probeURL
 	m.mu.RUnlock()
 	err := probeThrough(ctx, m.configured, url)
+	if err != nil && probeURLFallback != "" && probeURLFallback != url {
+		if err2 := probeThrough(ctx, m.configured, probeURLFallback); err2 == nil {
+			// The exit carried the fallback target end-to-end: the
+			// exit works, only the primary target is unreachable
+			// through it. Not a failure — but say so in lastErr's
+			// place via the event ring is overkill; the streak reset
+			// below is the whole behaviour, and State stays honest
+			// (no fallback latched, no error claimed).
+			err = nil
+		} else {
+			err = fmt.Errorf("%v（备用探活目标 %s 亦失败：%v）", err, probeURLFallback, err2)
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.lastProbe = time.Now()
@@ -87,14 +128,21 @@ func (m *ExitManager) ProbeOnce(ctx context.Context) error {
 // noteFailure applies the fallback threshold after a failed ProbeOnce.
 func (m *ExitManager) noteFailure(threshold int) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if threshold <= 0 {
 		threshold = 3
 	}
+	transitioned := false
 	if m.failStreak >= threshold && !m.fellBack {
 		m.active = m.direct
 		m.fellBack = true
 		m.fellBackAt = time.Now()
+		transitioned = true
+	}
+	streak, lastErr, url, kind := m.failStreak, m.lastErr, m.probeURL, m.configured.Kind()
+	events := m.events
+	m.mu.Unlock()
+	if transitioned {
+		events.Add("出口探活连续失败 %d 次，已回退直出（出口 %s，目标 %s）：%s", streak, kind, url, lastErr)
 	}
 }
 
@@ -103,6 +151,20 @@ func (m *ExitManager) Run(ctx context.Context, cfg ProfileConfig) {
 	if cfg.ExitKind == ExitDirect {
 		return // nothing to fall back from
 	}
+	// Probe IMMEDIATELY at start (v0.25.10): the ticker-only loop
+	// left a startup blind window of interval×threshold (≈3 minutes
+	// at defaults) during which a from-boot-dead exit stayed "active"
+	// and every taken-over connection dialled into the void — the
+	// phone fully offline while the panel still showed the selected
+	// exit in use. One cycle up front shrinks the worst case to a
+	// single probe timeout.
+	cycle := func() {
+		pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		_ = m.ProbeOnce(pctx)
+		cancel()
+		m.noteFailure(cfg.ProbeFailures)
+	}
+	cycle()
 	interval := cfg.ProbeIntervalDur()
 	t := time.NewTicker(interval)
 	defer t.Stop()
@@ -111,10 +173,7 @@ func (m *ExitManager) Run(ctx context.Context, cfg ProfileConfig) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			_ = m.ProbeOnce(pctx)
-			cancel()
-			m.noteFailure(cfg.ProbeFailures)
+			cycle()
 		}
 	}
 }
@@ -127,7 +186,12 @@ type ProbeState struct {
 	FellBackAt     int64  `json:"fell_back_at,omitempty"` // unix seconds
 	FailStreak     int    `json:"fail_streak"`
 	LastProbeAt    int64  `json:"last_probe_at,omitempty"`
-	LastError      string `json:"last_error,omitempty"`
+	// LastError has been in this struct since the prober existed, but
+	// the card never rendered it (v0.25.10 renders it): a fallback
+	// showed only "已回退", never WHY. ProbeURL names the target the
+	// error belongs to.
+	LastError string `json:"last_error,omitempty"`
+	ProbeURL  string `json:"probe_url,omitempty"`
 }
 
 func (m *ExitManager) State() ProbeState {
@@ -139,6 +203,7 @@ func (m *ExitManager) State() ProbeState {
 		FellBack:       m.fellBack,
 		FailStreak:     m.failStreak,
 		LastError:      m.lastErr,
+		ProbeURL:       m.probeURL,
 	}
 	if !m.fellBackAt.IsZero() {
 		st.FellBackAt = m.fellBackAt.Unix()

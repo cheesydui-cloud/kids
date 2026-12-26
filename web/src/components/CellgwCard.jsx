@@ -494,6 +494,9 @@ export default function CellgwCard({ nodeId }) {
             {probe.configured_kind
               ? <>配置 {probe.configured_kind} · 实际 {probe.active_kind}{probe.fell_back ? ` · ${fmtTime(probe.fell_back_at)} 回退` : ''}</>
               : '—'}
+            {probe.last_error && (
+              <><br /><span className="text-rose-700 dark:text-rose-300">最近探活失败{probe.probe_url ? `（目标 ${probe.probe_url}）` : ''}：{probe.last_error}</span></>
+            )}
           </div>
           <div><span className="text-ink-mut">出口路径</span><br />
             {child.exit_mode === 'singbox'
@@ -508,9 +511,27 @@ export default function CellgwCard({ nodeId }) {
                   {sbDist.installed_version ? ` · 已装 v${sbDist.installed_version}` : ''}
                   {sbDist.want_version && sbDist.want_version !== sbDist.installed_version ? ` · 目标 v${sbDist.want_version}` : ''}</>
               : '—'}
+            {child.singbox === 'running' && (
+              <><br />{child.singbox_running
+                ? <span className="text-emerald-700 dark:text-emerald-300">进程存活</span>
+                : <span className="text-rose-700 dark:text-rose-300">进程不在（已退出）</span>}
+                {(child.singbox_restarts || 0) > 0 ? ` · 已重启 ${child.singbox_restarts} 次` : ''}</>
+            )}
           </div>
           <div className="col-span-2"><span className="text-ink-mut">计数（子进程本次运行累计）</span><br />
-            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管连接 {counters.takeover_conns ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)} · DoT 连接 {counters.dot_conns ?? 0} · TLS 握手失败 {counters.dot_handshake_failures ?? 0}
+            查询 {counters.queries ?? 0} · 直连答 {counters.direct_answers ?? 0} · 兜底直答 {counters.direct_fallback ?? 0} · 网关答 {counters.gateway_answers ?? 0} · 广告拦截 {counters.ads_blocked ?? 0} · 拒绝 {counters.refused ?? 0} · 限速 {counters.rate_limited ?? 0} · 接管到达 {counters.takeover_arrived ?? 0} · 接管成功 {counters.takeover_conns ?? 0} · 白名单拒绝 {counters.takeover_refused_source ?? 0} · 无目标拒绝 {counters.takeover_no_target ?? 0} · 拨号失败 {counters.takeover_dial_failures ?? 0} · 上限拒绝 {counters.takeover_refused_limit ?? 0} · 接管流量 {fmtBytes(counters.takeover_bytes || 0)} · DoT 连接 {counters.dot_conns ?? 0} · TLS 握手失败 {counters.dot_handshake_failures ?? 0}
+            {counters.takeover_last_source_error && (
+              <><br /><span className="text-rose-700 dark:text-rose-300">最近接管失败（白名单）：{counters.takeover_last_source_error}</span></>
+            )}
+            {counters.takeover_last_no_target_error && (
+              <><br /><span className="text-rose-700 dark:text-rose-300">最近接管失败（无目标）：{counters.takeover_last_no_target_error}</span></>
+            )}
+            {counters.takeover_last_dial_error && (
+              <><br /><span className="text-rose-700 dark:text-rose-300">最近接管失败（拨号）：{counters.takeover_last_dial_error}</span></>
+            )}
+            {counters.takeover_last_limit_error && (
+              <><br /><span className="text-rose-700 dark:text-rose-300">最近接管失败（连接上限）：{counters.takeover_last_limit_error}</span></>
+            )}
             {counters.dot_handshake_last_error && (
               <><br /><span className="text-rose-700 dark:text-rose-300">最近一次 TLS 握手失败：{counters.dot_handshake_last_error}</span></>
             )}
@@ -520,6 +541,19 @@ export default function CellgwCard({ nodeId }) {
           )}
         </div>
       )}
+      {Array.isArray(child.events) && child.events.length > 0 && (
+        <details className="mb-4 border border-line rounded-xl px-4 py-2.5">
+          <summary className="cursor-pointer text-[12.5px] text-ink-mut select-none">最近事件（子进程保留最近 {child.events.length} 条：拒绝 / 拨号失败 / 探活回退）</summary>
+          <ul className="mt-2 mb-1 pl-0 list-none space-y-1">
+            {[...child.events].reverse().map((ev, i) => (
+              <li key={i} className="text-[12.5px] leading-relaxed break-all">
+                <span className="text-ink-mut font-mono">{fmtTime(ev.ts)}</span>{' '}
+                <span className="text-rose-700 dark:text-rose-300">{ev.text}</span>
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       {localAddrs && gwIP && !localAddrs.includes(gwIP) && (
         <div className="mb-3 px-3 py-2 border-[1.5px] border-amber-500/45 rounded-xl text-[12.5px] text-amber-800 dark:text-amber-300">
           本机为 NAT 形态（公网 IP 不在网卡上），接管按本地地址匹配——这是 1:1 NAT 节点的正常形态，国外流量照常接管，不用处理。
@@ -528,6 +562,11 @@ export default function CellgwCard({ nodeId }) {
       {sbDist?.error && (
         <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
           sing-box 分发未成功：{sbDist.error}（已装版本照常运行，不会冒充新版本）
+        </div>
+      )}
+      {child.singbox_error && (child.singbox_restarts || 0) > 0 && (
+        <div className="mb-3 px-3 py-2 border-[1.5px] border-rose-500/40 rounded-xl text-[12.5px] text-rose-700 dark:text-rose-300 break-all">
+          sing-box 最近一次退出：{child.singbox_error}（已自动重启 {child.singbox_restarts} 次；出口探活若持续失败回退，多半就是它没活稳）
         </div>
       )}
       {nft.error && (
