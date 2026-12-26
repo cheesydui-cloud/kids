@@ -379,13 +379,32 @@ func (m *CellgwManager) Apply(push wsproto.CellgwConfig) {
 	m.startLocked()
 }
 
+// childSwapTimeout bounds how long a generation swap waits for the
+// outgoing supervisor to actually exit before the new child starts
+// (v0.25.13). Cancelling alone was not enough: the old child could
+// still be shutting down (or its supervisor mid-restart) while the
+// new one started, and the two generations fought over the gateway's
+// ports. The child itself dies by SIGKILL on cancel, so in practice
+// Done closes immediately; the bound only guards a wedged child.
+const childSwapTimeout = 5 * time.Second
+
+// waitChildDone joins a cancelled supervisor, bounded.
+func waitChildDone(sup *cellgw.Supervisor, timeout time.Duration) {
+	if sup == nil {
+		return
+	}
+	select {
+	case <-sup.Done():
+	case <-time.After(timeout):
+		log.Printf("cellgw: previous child supervisor did not exit within %v; starting the new generation anyway", timeout)
+	}
+}
+
 // startLocked (re)starts the supervised child. Callers hold no lock;
 // the function takes m.mu for the swap.
 func (m *CellgwManager) startLocked() {
 	m.mu.Lock()
-	if m.cancel != nil {
-		m.cancel()
-	}
+	oldSup, oldCancel := m.sup, m.cancel
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	memMB := 256
@@ -402,20 +421,33 @@ func (m *CellgwManager) startLocked() {
 	}
 	m.sup = sup
 	m.mu.Unlock()
+	// Retire the previous generation BEFORE the new child starts
+	// (v0.25.13): cancel and join it, so generations never overlap.
+	// The outgoing child's own sing-box is a grandchild this cannot
+	// reach — the new child reaps that orphan itself when it claims
+	// the sing-box SOCKS port in buildExit.
+	if oldCancel != nil {
+		oldCancel()
+	}
+	waitChildDone(oldSup, childSwapTimeout)
 	go sup.Run(ctx)
 	log.Printf("cellgw: child started (supervisor, mem cap %dMB)", memMB)
 }
 
 // stopChild terminates the supervised child (if any) without touching
-// the nftables table or the recorded config.
+// the nftables table or the recorded config. It joins the supervisor
+// (bounded) so the child is really gone when Stop/Apply proceeds —
+// e.g. before the nftables table is removed under it.
 func (m *CellgwManager) stopChild() {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.cancel != nil {
-		m.cancel()
-		m.cancel = nil
-	}
+	sup, cancel := m.sup, m.cancel
 	m.sup = nil
+	m.cancel = nil
+	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	waitChildDone(sup, childSwapTimeout)
 }
 
 // RestoreExit forwards the panel's "restore configured exit" command

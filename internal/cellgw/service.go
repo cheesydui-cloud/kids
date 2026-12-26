@@ -186,6 +186,20 @@ func (s *Service) buildExit(ctx context.Context) (ExitDialer, exitRuntime, error
 			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme},
 				fmt.Errorf("cellgw: sing-box rejected the generated config: %v: %s", err, strings.TrimSpace(string(out)))
 		}
+		// Take over the SOCKS port before supervising a new sing-box
+		// (v0.25.13): a previous generation's sing-box survives its
+		// parent's SIGKILL as an orphan and keeps holding 16080, and
+		// every new sing-box then FATALs on the bind and crash-loops
+		// (the pilot node's version-switch lockup). buildExit is the
+		// one path every child start flows through — first start,
+		// config save, version switch, panel re-enable — so claiming
+		// here makes the takeover automatic, no operator action on
+		// the node. A port held by a NON-sing-box process fails the
+		// start with the reason, rather than killing a stranger.
+		if err := claimSingBoxSocks(bin, cfgPath, socksAddr, singBoxClaimTimeout); err != nil {
+			return nil, exitRuntime{SingBoxState: "disabled", Protocol: scheme},
+				fmt.Errorf("cellgw: sing-box 的 SOCKS 端口接管失败: %w", err)
+		}
 		sup := &Supervisor{
 			Name: "sing-box",
 			Args: []string{bin, "run", "-c", cfgPath},
