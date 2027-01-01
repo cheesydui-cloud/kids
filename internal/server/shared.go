@@ -276,8 +276,7 @@ func parseExit(raw string) (string, int, error) {
 	return host, port, nil
 }
 
-// exitLookupIP is the save-time exit resolver seam (same pattern as
-// cellgwLookupIP) so tests can stub DNS.
+// exitLookupIP is the save-time exit resolver seam so tests can stub DNS.
 var exitLookupIP = net.LookupIP
 
 // validateExitTarget enforces the shared netguard destination policy on

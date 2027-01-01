@@ -17,7 +17,7 @@ import (
 // A migration archive contains the whole database snapshot plus the
 // subscription-token key file — with the settings-secret encryption of
 // B2 keyed by that same file, one archive still unlocks EVERYTHING
-// (CF token, ACME keys, cellgw exit links, node credentials). Before
+// (CF token, node credentials, …). Before
 // v0.25.16 it was a plain gzip tar: anyone who obtained the file owned
 // the panel. The web export therefore requires a passphrase; the
 // archive is sealed with AES-256-GCM under a key derived from the

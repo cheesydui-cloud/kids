@@ -273,10 +273,6 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 // Redispatch runs off-goroutine, so it schedules the apply without blocking the
 // hello path; the apply_ack is handled once readerLoop starts.
 func (h *Hub) reconcileOnConnect(nodeID int64, lastAppliedRev string) {
-	// The cellular-gateway config is idempotent state, not a ruleset
-	// revision: re-push it on every connect so a restarted agent (or a
-	// config saved while it was offline) converges immediately.
-	go h.pushCellgwConfig(nodeID)
 	if h.Redispatch == nil {
 		return
 	}
@@ -419,8 +415,6 @@ func (h *Hub) readerLoop(parent context.Context, ac *agentConn) {
 			// in. A failure keeps the batch in the retry slot; the
 			// counter worker retries it (audit E2).
 			_ = h.flushPendingCounters(ac)
-		case wsproto.TypeCellgwStatus:
-			h.handleCellgwStatus(ac, env)
 		case wsproto.TypeRuleCreate:
 			h.handleRuleCreate(ac, env)
 		case wsproto.TypeRuleUpdate:

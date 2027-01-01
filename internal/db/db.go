@@ -68,7 +68,7 @@ func Open(path string) (*sql.DB, error) {
 			_ = os.Chmod(p, 0o600)
 		}
 	}
-	// Settings secrets (CF token, ACME keys, cellgw configs, …) are
+	// Settings secrets (CF token, API tokens, …) are
 	// encrypted at rest with the subscription key (audit B2); convert
 	// any leftover plaintext rows now that the key is bound.
 	if err := EncryptPlainSettings(d); err != nil {

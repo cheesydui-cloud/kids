@@ -171,10 +171,3 @@ func TestWSRuleExitValidation(t *testing.T) {
 	}
 }
 
-// Audit B6: the request log path redacts the cellgw profile token.
-func TestRequestLogPathRedactsCellgwToken(t *testing.T) {
-	got := requestLogPath("/api/cellgw/profile/0123456789abcdef")
-	if strings.Contains(got, "0123456789abcdef") {
-		t.Fatalf("profile token leaked into log path: %s", got)
-	}
-}

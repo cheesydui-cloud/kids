@@ -11,7 +11,6 @@ import (
 	"os"
 	"strings"
 
-	"nft/internal/cellgw"
 	"nft/internal/daemon"
 	"nft/internal/daemonclient"
 	"nft/internal/nft"
@@ -50,26 +49,7 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "status" {
 		os.Exit(runStatus())
 	}
-	if len(os.Args) > 1 && os.Args[1] == "cellgw" {
-		os.Exit(runCellgw(os.Args[2:]))
-	}
 	os.Exit(runTUI())
-}
-
-// runCellgw is the cellular-gateway child mode: the daemon supervises
-// this process (same binary, so agent upgrades carry the gateway) and
-// it must never grow panel/TUI dependencies.
-func runCellgw(args []string) int {
-	fs := flag.NewFlagSet("cellgw", flag.ContinueOnError)
-	configPath := fs.String("config", "", "cellgw config JSON path")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	if *configPath == "" {
-		fmt.Fprintln(os.Stderr, "nft-agent cellgw: --config is required")
-		return 2
-	}
-	return cellgw.RunChild(*configPath)
 }
 
 func runDaemon(args []string) int {
@@ -114,6 +94,12 @@ func runDaemon(args []string) int {
 		}
 		fmt.Fprintf(os.Stderr, "警告: 忽略了部分未识别的命令行参数\n")
 	}
+
+	// v0.25.24: the cellular gateway is retired. Reap any child /
+	// sing-box processes, nftables table and state dir a previous
+	// version left running on this node. Runs first and never fails
+	// startup, so leftovers are collected even if a later step does.
+	daemon.CleanupLegacyCellgw(statePath)
 
 	if err := sysdeps.Ensure("nftables"); err != nil {
 		fmt.Fprintln(os.Stderr, "依赖检查失败:", err)

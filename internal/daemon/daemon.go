@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -15,12 +14,10 @@ import (
 	"syscall"
 	"time"
 
-	"nft/internal/cellgw"
 	"nft/internal/forward"
 	"nft/internal/nft"
 	"nft/internal/resolver"
 	"nft/internal/tc"
-	"nft/internal/wsproto"
 )
 
 const (
@@ -564,71 +561,6 @@ func (d *Daemon) newPanelDialer() *Dialer {
 			if dp, ok := d.dp.(*forward.Dataplane); ok {
 				dp.SetPoolSize(poolSize)
 			}
-		},
-		OnCellgwConfig: func(push wsproto.CellgwConfig) {
-			// Fill GatewayIP from the node's declared/probed relay host
-			// when the panel left it blank: foreign DNS answers must
-			// point at the address phones can actually reach.
-			if push.Enabled && len(push.Config) > 0 {
-				var cfg cellgw.NodeConfig
-				if err := json.Unmarshal(push.Config, &cfg); err == nil {
-					changed := false
-					for i := range cfg.Profiles {
-						// The declared relay host may be a DOMAIN
-						// (--relay-host accepts 地址/域名): resolve
-						// it to an IPv4, never copy it raw into
-						// GatewayIP (v0.25.3 — the raw copy made
-						// the child reject its own config). When
-						// resolution fails the field stays empty
-						// and the child's error names the real
-						// problem instead of a phantom bad IP.
-						if cfg.Profiles[i].GatewayIP == "" && d.declaredRelayHost != "" {
-							if ip := cellgw.ParseGatewayIP(d.declaredRelayHost); ip != "" {
-								cfg.Profiles[i].GatewayIP = ip
-								changed = true
-							}
-						}
-					}
-					if changed {
-						if b, err := json.Marshal(cfg); err == nil {
-							push.Config = b
-						}
-					}
-				}
-			}
-			d.cellgwManager().Apply(push)
-		},
-		OnCellgwRestore: func() {
-			d.cellgwManager().RestoreExit()
-		},
-		OnCellgwPrecheck: func(rawCfg json.RawMessage) {
-			// Same GatewayIP fill as the config path: the checked
-			// document may leave it blank, and "IP unknown" would
-			// otherwise be reported as a conflict the operator cannot
-			// act on.
-			if len(rawCfg) > 0 && d.declaredRelayHost != "" {
-				var cfg cellgw.NodeConfig
-				if err := json.Unmarshal(rawCfg, &cfg); err == nil {
-					changed := false
-					for i := range cfg.Profiles {
-						if cfg.Profiles[i].GatewayIP == "" {
-							if ip := cellgw.ParseGatewayIP(d.declaredRelayHost); ip != "" {
-								cfg.Profiles[i].GatewayIP = ip
-								changed = true
-							}
-						}
-					}
-					if changed {
-						if b, err := json.Marshal(cfg); err == nil {
-							rawCfg = b
-						}
-					}
-				}
-			}
-			d.cellgwManager().Precheck(rawCfg)
-		},
-		CellgwStatusFn: func() *wsproto.CellgwStatus {
-			return d.cellgwManager().Status()
 		},
 	})
 }

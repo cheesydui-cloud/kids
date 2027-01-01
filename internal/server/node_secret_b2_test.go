@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -138,4 +140,27 @@ func TestCreateNodeReturnsOneTimeSecret(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), `"secret_hashed":true`) {
 		t.Fatalf("node detail should report secret_hashed=true: %s", rec.Body.String())
 	}
+}
+
+// doJSON issues an authenticated JSON request against the test server.
+// (Shared helper; it lived in a cellgw test file until the gateway was
+// retired in v0.25.24 — kept because audit tests use it.)
+func doJSON(t *testing.T, s *Server, admin *http.Cookie, method, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	var rdr *bytes.Reader
+	if body != nil {
+		buf, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rdr = bytes.NewReader(buf)
+	} else {
+		rdr = bytes.NewReader(nil)
+	}
+	req := newTestRequest(method, path, rdr)
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(admin)
+	rec := httptest.NewRecorder()
+	s.Router().ServeHTTP(rec, req)
+	return rec
 }

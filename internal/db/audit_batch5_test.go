@@ -1,51 +1,9 @@
 package db
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
-
-// Audit C3: cellgw config + enabled are one atomic document now;
-// legacy two-key rows still read correctly.
-func TestCellgwConfigSingleDoc(t *testing.T) {
-	d := openTestDB(t)
-	if err := SetCellgwConfig(d, 7, true, `{"profiles":[]}`); err != nil {
-		t.Fatal(err)
-	}
-	en, raw, err := GetCellgwConfig(d, 7)
-	if err != nil || !en || raw != `{"profiles":[]}` {
-		t.Fatalf("roundtrip: en=%v raw=%q err=%v", en, raw, err)
-	}
-	// The stored value is the wrapper document, not the bare config.
-	stored, err := GetSettingSecret(d, cellgwConfigKey(7))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(stored, `"enabled":true`) || !strings.Contains(stored, `"config":`) {
-		t.Fatalf("stored value is not the single wrapper doc: %s", stored)
-	}
-	// Legacy shape: bare config + separate enabled key.
-	if err := SetSettingSecret(d, cellgwConfigKey(8), `{"profiles":[1]}`); err != nil {
-		t.Fatal(err)
-	}
-	if err := SetSetting(d, cellgwEnabledKey(8), "1"); err != nil {
-		t.Fatal(err)
-	}
-	en, raw, err = GetCellgwConfig(d, 8)
-	if err != nil || !en || raw != `{"profiles":[1]}` {
-		t.Fatalf("legacy read: en=%v raw=%q err=%v", en, raw, err)
-	}
-	// An explicitly disabled wrapper (enabled:false, empty config)
-	// must not fall through to the legacy path.
-	if err := SetCellgwConfig(d, 9, false, ""); err != nil {
-		t.Fatal(err)
-	}
-	en, raw, err = GetCellgwConfig(d, 9)
-	if err != nil || en || raw != "" {
-		t.Fatalf("disabled wrapper: en=%v raw=%q err=%v", en, raw, err)
-	}
-}
 
 // Audit C2: duplicate open requests are closed by the conversion
 // pass and the partial unique index then keeps it that way.
