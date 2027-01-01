@@ -725,3 +725,94 @@ func TestDrillRestartWarmupFreeze(t *testing.T) {
 		t.Fatalf("no switch after warm-up confirm cycles, vias = %v", r.ViaNodeIDs)
 	}
 }
+
+// Drill 8 (v0.26.1 decoupling): with the master switch OFF, a cycle still
+// samples the deployed segments of every enabled rule — including a plain
+// rule in no line group — so seg_quality fills and the topology payload
+// reports real latencies; but the same cycles must never decide or
+// switch anything, not even when a transit node dies mid-round.
+func TestDrillObserveOnlySamplingWhenDisabled(t *testing.T) {
+	rig := buildDrillRig(t, false, 0)
+	plain := rig.createRule(t, "plain-rule", rig.a.ID, 0)
+	cfg := rig.s.autoswitchCfg()
+	if cfg.Enabled {
+		t.Fatal("precondition: autoswitch must be disabled in this drill")
+	}
+	exit := "9.9.9.9:8443"
+	now := time.Now().Unix()
+	rig.s.aswCycle(cfg, now)
+	rig.s.aswCycle(cfg, now+30)
+
+	// The plain rule's two deployed segments were sampled for real.
+	for _, seg := range [][3]any{
+		{rig.e.ID, rig.a.ID, ""}, {rig.a.ID, int64(0), exit},
+	} {
+		q, err := db.GetSegQuality(rig.d, seg[0].(int64), seg[1].(int64), seg[2].(string))
+		if err != nil || q == nil || q.Samples == 0 {
+			t.Fatalf("plain rule segment %v not sampled while disabled: %v %v", seg, q, err)
+		}
+		if q.LastOKAt == 0 || q.EwmaMs <= 0 {
+			t.Fatalf("plain rule segment %v has no successful sample: %+v", seg, q)
+		}
+	}
+
+	// The topology payload agrees with seg_quality: the plain chain has a
+	// latency and every segment is measured.
+	req := newTestRequest("GET", "/api/topology", nil)
+	req.AddCookie(rig.admin)
+	rec := httptest.NewRecorder()
+	rig.s.Router().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/topology: %d %s", rec.Code, rec.Body.String())
+	}
+	var topo struct {
+		Chains []topoChainView `json:"chains"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &topo); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, c := range topo.Chains {
+		if c.RuleID != plain.ID {
+			continue
+		}
+		found = true
+		if c.LatencyMs == nil || *c.LatencyMs <= 0 {
+			t.Fatalf("plain chain latency = %v, want a real value", c.LatencyMs)
+		}
+		if len(c.Segments) != 2 {
+			t.Fatalf("plain chain segments = %d, want 2", len(c.Segments))
+		}
+		for _, sg := range c.Segments {
+			if !sg.Measured || sg.EwmaMs <= 0 {
+				t.Fatalf("plain chain segment %+v not measured", sg)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("plain rule missing from topology payload")
+	}
+
+	// Nothing switched: both rules keep their chains, the log stays empty.
+	if r := rig.reloadRule(t); !db.ViasEqual(r.ViaNodeIDs, []int64{rig.a.ID}) {
+		t.Fatalf("group rule switched while disabled, vias = %v", r.ViaNodeIDs)
+	}
+	if pr, err := db.GetRule(rig.d, plain.ID); err != nil || !db.ViasEqual(pr.ViaNodeIDs, []int64{rig.a.ID}) {
+		t.Fatalf("plain rule chain changed while disabled: %v %v", pr, err)
+	}
+	if n, err := db.CountSwitchesSince(rig.d, 0); err != nil || n != 0 {
+		t.Fatalf("switches while disabled = %d, %v", n, err)
+	}
+
+	// Even a dead transit must not trigger the hard track while disabled.
+	rig.faA.close()
+	waitOffline(t, rig.s, rig.a.ID)
+	backdateLastSeen(t, rig.d, rig.a.ID)
+	rig.s.aswCycle(cfg, time.Now().Unix())
+	if r := rig.reloadRule(t); !db.ViasEqual(r.ViaNodeIDs, []int64{rig.a.ID}) {
+		t.Fatalf("hard switch fired while disabled, vias = %v", r.ViaNodeIDs)
+	}
+	if n, err := db.CountSwitchesSince(rig.d, 0); err != nil || n != 0 {
+		t.Fatalf("switches after kill while disabled = %d, %v", n, err)
+	}
+}

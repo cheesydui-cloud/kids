@@ -715,7 +715,7 @@ export default function Settings() {
                     onClick={() => set('asw_enabled', !form.asw_enabled)}>
                     <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.asw_enabled ? 'translate-x-6' : 'translate-x-1'}`} />
                   </button>
-                  <span className="text-[13px] text-ink-mut">全局总开关，默认关。关着时不产生探测流量、不做任何自动决策；线路组仍可手动切换。</span>
+                  <span className="text-[13px] text-ink-mut">全局总开关，默认关。关着时仍持续采样观察（拓扑延迟、段分数照常更新），但不做任何自动切换；线路组仍可手动切换。</span>
                 </div>
                 {[
                   ['asw_probe_interval_s', '探测周期', '秒（15-120）。每周期对已部署段与出口腿采样一次'],

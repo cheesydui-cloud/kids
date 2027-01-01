@@ -139,14 +139,14 @@ export default function TopologyView({ admin }) {
     <div>
       {!data.autoswitch_enabled && (
         <div className="border-[1.5px] border-amber-500/60 rounded-xl px-4 py-2.5 mb-4 text-[13px] text-ink-soft">
-          全局自动切换未开启：线路组仍可手动切换与采样观察，自动决策不生效。在「系统设置 · 线路切换」里开启总开关后生效。
+          全局自动切换未开启：系统持续采样观察，拓扑延迟与段分数照常更新，但不会自动切链；线路组仍可手动切换。在「系统设置 · 线路切换」里开启总开关后，自动切换生效。
         </div>
       )}
 
       <section className="card mb-[18px]">
         <div className="flex items-center gap-3 flex-wrap px-[22px] pt-4 pb-3">
           <div className="text-[17px] font-bold text-ink">网络拓扑</div>
-          <div className="text-[13px] text-ink-mut">线色 = 链 · 线宽 = 今日流量 · 红虚线 = 不通 · 点服务器或链看详情</div>
+          <div className="text-[13px] text-ink-mut">线色 = 链 · 线宽 = 今日流量 · 红虚线 = 不通 · 线上数字 = 段延迟（采样趋势，非整链实测） · 点服务器或链看详情</div>
           <span className="flex-1" />
           {admin && owners.length > 0 && (
             <select className="input-field !w-auto text-[13px]" value={userFilter} onChange={e => setUserFilter(e.target.value)}>
@@ -415,11 +415,18 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
           const seg = (c.segments || [])[i]
           if (!p || !seg) return null
           const meta = gradeMeta(seg.grade)
+          // Chip caliber: a segment with real samples shows its sampled
+          // latency (segment-level trend value, not a whole-chain live
+          // measurement); a segment known only from liveness shows its
+          // grade word; anything else stays 未测.
+          const GRADE_HEX = { smooth: '#34d399', normal: '#60a5fa', congested: '#fbbf24', down: '#f97066' }
+          const hex = GRADE_HEX[seg.grade]
+          const measured = seg.measured && seg.ewma_ms > 0
           return (
             <span key={`chip-${c.rule_id}-${i}`}
               className="absolute pointer-events-none px-2 py-[2px] rounded-full border-[1.5px] bg-surface text-[11px] font-bold text-ink-soft"
-              style={{ left: p.mx, top: p.my, transform: 'translate(-50%,-50%)', borderColor: seg.grade === 'down' ? '#c0453e' : undefined }}>
-              {seg.known ? `${meta.label}${seg.score !== null && seg.score !== undefined ? ` ${seg.score}` : ''}` : '未测'}
+              style={{ left: p.mx, top: p.my, transform: 'translate(-50%,-50%)', borderColor: seg.grade === 'down' ? '#c0453e' : hex, color: measured ? hex : undefined }}>
+              {measured ? `${Math.round(seg.ewma_ms)} ms` : seg.known ? meta.label : '未测'}
             </span>
           )
         })

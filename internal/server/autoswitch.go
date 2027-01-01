@@ -18,8 +18,12 @@ import (
 // ---------------------------------------------------------------------------
 // Multi-line auto-switching (线路组). Panel-side only: sampling reuses the
 // existing probe frame, switching reuses the rule-edit regeneration path.
-// The whole engine is gated by the autoswitch_enabled setting (default off):
-// when off it produces zero probe traffic and makes zero decisions.
+// Sampling and decisions are decoupled (v0.26.1): the sampler always runs
+// and covers the deployed segments + exit legs of every enabled rule
+// (grouped or not), so the topology page's segment latencies stay live.
+// Only decisions are gated by the autoswitch_enabled setting (default
+// off): when off the engine samples, scores and displays, but never
+// executes a switch.
 // ---------------------------------------------------------------------------
 
 type autoswitchConfig struct {
@@ -692,11 +696,12 @@ func (s *Server) autoswitchLoop() {
 			return
 		case <-ticker.C:
 			cfg := s.autoswitchCfg()
-			if !cfg.Enabled {
-				continue
-			}
 			now := time.Now().Unix()
-			s.aswFastOfflineCheck(cfg, now)
+			// The fast offline check feeds the hard-track decision, so it
+			// stays gated: with the switch off nothing may decide.
+			if cfg.Enabled {
+				s.aswFastOfflineCheck(cfg, now)
+			}
 			rt := s.asw()
 			rt.mu.Lock()
 			last := rt.lastCycle
@@ -753,16 +758,26 @@ func (s *Server) aswFastOfflineCheck(cfg autoswitchConfig, now int64) {
 	}
 }
 
-// aswCycle is one full sampling + evaluation + decision round.
+// aswCycle is one full sampling round, plus — only when the master
+// switch is on — the per-group evaluation + decision round. Sampling is
+// deliberately not gated by cfg.Enabled (v0.26.1 decoupling): with the
+// switch off this function must still sample, and must never reach a
+// decision or a switch.
 func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 	groups, err := db.ListLineGroups(s.DB)
-	if err != nil || len(groups) == 0 {
-		return
+	if err != nil {
+		log.Printf("autoswitch: list line groups: %v", err)
+		groups = nil
 	}
 	nodes, err := db.ListNodes(s.DB)
 	if err != nil {
 		log.Printf("autoswitch: list nodes: %v", err)
 		return
+	}
+	allRules, err := db.ListAllRules(s.DB)
+	if err != nil {
+		log.Printf("autoswitch: list rules: %v", err)
+		allRules = nil
 	}
 	s.reconcileNodeOnline(nodes)
 	nodeByID := buildMap(nodes, func(n *db.Node) int64 { return n.ID })
@@ -788,9 +803,14 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 		}
 	}
 
-	// 2) Segment sampling for everything not covered above (candidate-only
-	// segments), deduplicated, rotated, concurrency 4, with a hard deadline
-	// of half the cycle so a slow round never starves the next one.
+	// 2) Segment sampling for everything not covered above, deduplicated,
+	// rotated, concurrency 4, with a hard deadline of half the cycle so a
+	// slow round never starves the next one. The set holds the group
+	// candidates' segments plus — since v0.26.1 — the deployed segments of
+	// every enabled rule, grouped or not, so the topology page shows live
+	// segment latencies for plain rules too. Everything goes through the
+	// same deduped sampler, so widening the scope does not widen the
+	// per-round probe budget machinery.
 	segSet := map[segRef]bool{}
 	for _, g := range groups {
 		r := rules[g.ID]
@@ -809,6 +829,22 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 			for _, key := range chainSegments(r, hops) {
 				segSet[key] = true
 			}
+		}
+	}
+	for _, r := range allRules {
+		if r.Disabled || r.Proto == "udp" {
+			continue
+		}
+		hops, err := db.ListRuleHops(s.DB, r.ID)
+		if err != nil || len(hops) == 0 {
+			continue
+		}
+		hopInputs := make([]db.HopInput, 0, len(hops))
+		for _, h := range hops {
+			hopInputs = append(hopInputs, db.HopInput{NodeID: h.NodeID, ViaNodeID: h.ViaNodeID})
+		}
+		for _, key := range chainSegments(r, hopInputs) {
+			segSet[key] = true
 		}
 	}
 	keys := make([]segRef, 0, len(segSet))
@@ -856,8 +892,12 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 	}
 	s.flushSegHist()
 
-	// 3) Fresh segment cache, then per-group evaluation + decision under the
-	// group lock.
+	// 3) Decisions are the only gated part: with the master switch off the
+	// round ends here — samples and scores are fresh, nothing is decided
+	// and no chain is ever switched.
+	if !cfg.Enabled {
+		return
+	}
 	segRows, err := db.ListSegQuality(s.DB)
 	if err != nil {
 		log.Printf("autoswitch: list seg quality: %v", err)
