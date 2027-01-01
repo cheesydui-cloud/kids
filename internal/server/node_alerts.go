@@ -221,6 +221,12 @@ func (ev nodeAlert) text() string {
 			detail = "同步失败"
 		}
 		return fmt.Sprintf("节点 %s%s 同步失败：%s", name, relay, detail)
+	case "line_group_no_candidate":
+		return fmt.Sprintf("线路组 %s 硬故障且无可行候选：%s", name, ev.Detail)
+	case "line_group_exit_down":
+		return fmt.Sprintf("线路组 %s 出口故障：%s", name, ev.Detail)
+	case "line_group_fused":
+		return fmt.Sprintf("线路组 %s 质量切换熔断：%s", name, ev.Detail)
 	default:
 		return fmt.Sprintf("节点 %s%s %s", name, relay, ev.Event)
 	}

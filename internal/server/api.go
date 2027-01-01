@@ -2130,6 +2130,7 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		"alert_telegram_chat_id":    tgChat,
 		"po0_fw_configured":         len(po0Entries) > 0,
 		"po0_fw_entries":            po0Entries,
+		"autoswitch":                s.autoswitchSettingsView(),
 	})
 }
 
@@ -2157,6 +2158,8 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		Po0FWItems []po0FWItem `json:"po0_fw_items"`
 		Po0FWSet   bool        `json:"po0_fw_set"`
 		Po0ClearFW bool        `json:"po0_clear_fw"`
+		// Multi-line auto-switch parameters. Absent means leave unchanged.
+		Autoswitch *autoswitchSettingsIn `json:"autoswitch"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -2245,6 +2248,13 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		db.WriteAudit(s.DB, u.ID, "settings.panel_skin", skin, "")
+	}
+	if body.Autoswitch != nil {
+		if err := s.saveAutoswitchSettings(body.Autoswitch); err != nil {
+			jsonErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		db.WriteAudit(s.DB, u.ID, "settings.autoswitch", "updated", "")
 	}
 	if body.PoolSize != nil || body.PanelLeaseHours != nil {
 		s.Hub.BroadcastConfigUpdate(poolSizeFromDB(s.DB), panelLeaseHoursFromDB(s.DB)*3600)
@@ -2510,6 +2520,7 @@ func (s *Server) apiListRules(w http.ResponseWriter, r *http.Request) {
 		views = append(views, item)
 	}
 	s.fillRuleChains(views, nodeByID)
+	s.fillLineGroupBadges(views)
 	jsonOK(w, map[string]any{"rules": views, "nodes": nodes, "users": userList})
 }
 
@@ -2716,6 +2727,11 @@ func (s *Server) apiGetRule(w http.ResponseWriter, r *http.Request) {
 		item.RateMultiplier = 1
 	}
 	item.BillingRate = billingRate
+	{
+		views := []ruleListItem{item}
+		s.fillLineGroupBadges(views)
+		item = views[0]
+	}
 	jsonOK(w, map[string]any{
 		"rule": item, "hops": hops, "nodes": nodes, "node_by_id": nodeByID, "users": s.listUsersBrief(),
 	})
@@ -3968,6 +3984,7 @@ func (s *Server) apiMyListRules(w http.ResponseWriter, r *http.Request) {
 		views = append(views, item)
 	}
 	s.fillRuleChains(views, allByID)
+	s.fillLineGroupBadges(views)
 	grantedIDs := make([]int64, 0, len(grantedNodes))
 	for _, n := range grantedNodes {
 		grantedIDs = append(grantedIDs, n.ID)
@@ -4039,6 +4056,7 @@ func (s *Server) apiMyGetRule(w http.ResponseWriter, r *http.Request) {
 	}
 	views := []ruleListItem{item}
 	s.fillRuleChains(views, allByID)
+	s.fillLineGroupBadges(views)
 	item = views[0]
 	showRate, err := db.GetSetting(s.DB, "show_rate_to_user")
 	if err != nil {

@@ -40,6 +40,7 @@ const TABS = [
   { id: 'po0', label: 'Po0' },
   { id: 'update', label: '更新' },
   { id: 'forward', label: '转发' },
+  { id: 'autoswitch', label: '线路切换' },
   { id: 'cloudflare', label: 'Cloudflare' },
   { id: 'migrate', label: '迁移' },
 ]
@@ -94,6 +95,16 @@ export default function Settings() {
     po0_rows: [],
     po0_fw_configured: false,
     po0_clear_fw: false,
+    asw_enabled: false,
+    asw_probe_interval_s: 30,
+    asw_margin: 15,
+    asw_confirm_cycles: 3,
+    asw_min_dwell_s: 600,
+    asw_cooldown_s: 600,
+    asw_hard_cooldown_s: 120,
+    asw_max_chains: 5,
+    asw_rate_per_min: 5,
+    asw_rate_per_hour: 30,
   })
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -141,6 +152,18 @@ export default function Settings() {
         po0_rows: po0RowsFromEntries(data.po0_fw_entries),
         po0_fw_configured: !!data.po0_fw_configured,
         po0_clear_fw: false,
+        ...(data.autoswitch ? {
+          asw_enabled: !!data.autoswitch.enabled,
+          asw_probe_interval_s: data.autoswitch.probe_interval_s ?? 30,
+          asw_margin: data.autoswitch.margin ?? 15,
+          asw_confirm_cycles: data.autoswitch.confirm_cycles ?? 3,
+          asw_min_dwell_s: data.autoswitch.min_dwell_s ?? 600,
+          asw_cooldown_s: data.autoswitch.cooldown_s ?? 600,
+          asw_hard_cooldown_s: data.autoswitch.hard_cooldown_s ?? 120,
+          asw_max_chains: data.autoswitch.max_chains ?? 5,
+          asw_rate_per_min: data.autoswitch.rate_per_min ?? 5,
+          asw_rate_per_hour: data.autoswitch.rate_per_hour ?? 30,
+        } : {}),
       }))
     }).catch(e => setError(e.message)).finally(() => setLoading(false))
   }, [])
@@ -176,6 +199,28 @@ export default function Settings() {
       setError('CF TTL 至少为 1（1 = Auto）')
       return
     }
+    const aswNums = {}
+    if (tab === 'autoswitch') {
+      const fields = [
+        ['asw_probe_interval_s', '探测周期', 15, 120],
+        ['asw_margin', '切换裕度', 1, 100],
+        ['asw_confirm_cycles', '确认周期', 1, 20],
+        ['asw_min_dwell_s', '最小驻留', 0, 86400],
+        ['asw_cooldown_s', '质量切换冷却', 0, 86400],
+        ['asw_hard_cooldown_s', '硬切换冷却', 0, 3600],
+        ['asw_max_chains', '每组候选上限', 2, 20],
+        ['asw_rate_per_min', '每分钟全局切换上限', 1, 600],
+        ['asw_rate_per_hour', '每小时全局切换上限', 1, 10000],
+      ]
+      for (const [key, label, lo, hi] of fields) {
+        const v = parseInt(form[key], 10)
+        if (isNaN(v) || v < lo || v > hi) {
+          setError(`${label}必须在 ${lo}-${hi} 之间`)
+          return
+        }
+        aswNums[key] = v
+      }
+    }
     setSaving(true)
     try {
       const body = {
@@ -193,6 +238,20 @@ export default function Settings() {
         cf_zone_name: form.cf_zone_name,
         cf_ttl: ttl,
         cf_clear_token: !!form.cf_clear_token,
+        ...(tab === 'autoswitch' ? {
+          autoswitch: {
+            enabled: !!form.asw_enabled,
+            probe_interval_s: aswNums.asw_probe_interval_s,
+            margin: aswNums.asw_margin,
+            confirm_cycles: aswNums.asw_confirm_cycles,
+            min_dwell_s: aswNums.asw_min_dwell_s,
+            cooldown_s: aswNums.asw_cooldown_s,
+            hard_cooldown_s: aswNums.asw_hard_cooldown_s,
+            max_chains: aswNums.asw_max_chains,
+            rate_per_min: aswNums.asw_rate_per_min,
+            rate_per_hour: aswNums.asw_rate_per_hour,
+          },
+        } : {}),
         po0_clear_fw: tab === 'po0' && !!form.po0_clear_fw,
         po0_fw_set: tab === 'po0' && !form.po0_clear_fw,
         po0_fw_items: tab !== 'po0' || form.po0_clear_fw ? [] : form.po0_rows
@@ -643,6 +702,40 @@ export default function Settings() {
                   <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">离线租约</label>
                   <input className="input-field w-[100px]" type="number" min="1" max="168" value={form.panel_lease_hours} onChange={e => set('panel_lease_hours', e.target.value)} />
                   <span className="text-[13px] text-ink-mut">小时。面板连不上超过此时长，转发节点自动关入口（默认 24，最长 7 天）</span>
+                </div>
+              </>
+            )}
+
+            {tab === 'autoswitch' && (
+              <>
+                <div className="flex items-center gap-6 mb-[22px]">
+                  <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">自动切换</label>
+                  <button type="button" role="switch" aria-checked={!!form.asw_enabled}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${form.asw_enabled ? 'bg-[color:var(--brand-from)]' : 'bg-gray-600'}`}
+                    onClick={() => set('asw_enabled', !form.asw_enabled)}>
+                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.asw_enabled ? 'translate-x-6' : 'translate-x-1'}`} />
+                  </button>
+                  <span className="text-[13px] text-ink-mut">全局总开关，默认关。关着时不产生探测流量、不做任何自动决策；线路组仍可手动切换。</span>
+                </div>
+                {[
+                  ['asw_probe_interval_s', '探测周期', '秒（15-120）。每周期对已部署段与出口腿采样一次'],
+                  ['asw_margin', '切换裕度', '分（1-100）。候选分数至少高出当前链这么多才做质量切换'],
+                  ['asw_confirm_cycles', '确认周期', '个（1-20）。当前链连续拥挤这么多周期才确认劣化'],
+                  ['asw_min_dwell_s', '最小驻留', '秒。一次切换后至少驻留这么久才允许质量切换'],
+                  ['asw_cooldown_s', '质量冷却', '秒。质量切换后的冷却时间'],
+                  ['asw_hard_cooldown_s', '硬切冷却', '秒。硬故障切换后的冷却时间，防连环跳'],
+                  ['asw_max_chains', '候选上限', '条（2-20）。每个线路组最多几条候选链'],
+                  ['asw_rate_per_min', '每分钟上限', '次。全系统每分钟最多执行几次切换'],
+                  ['asw_rate_per_hour', '每小时上限', '次。全系统每小时最多执行几次切换'],
+                ].map(([key, label, hint]) => (
+                  <div key={key} className="flex items-center gap-6 mb-[22px]">
+                    <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">{label}</label>
+                    <input className="input-field w-[100px]" type="number" value={form[key]} onChange={e => set(key, e.target.value)} />
+                    <span className="text-[13px] text-ink-mut">{hint}</span>
+                  </div>
+                ))}
+                <div className="text-[13px] text-ink-mut leading-relaxed">
+                  质量切换另有熔断保护：单组 24 小时内质量切换达 4 次会自动锁定并报警。参数改动下一周期生效，不需要重启面板。
                 </div>
               </>
             )}

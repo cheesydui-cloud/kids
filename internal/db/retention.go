@@ -14,6 +14,11 @@ type RetentionPolicy struct {
 	AuditDays         int
 	HourlyTrafficDays int
 	DailyTrafficDays  int
+	// SegQualityHistDays bounds the 5-minute segment-quality history used by
+	// auto-switch scoring trends (design cap: never above 7 days).
+	SegQualityHistDays int
+	// SwitchLogDays bounds the line-group switch audit log.
+	SwitchLogDays int
 }
 
 // CleanupHistory deletes rows older than the configured calendar cutoffs.
@@ -32,6 +37,22 @@ func CleanupHistory(d *sql.DB, p RetentionPolicy, now time.Time) error {
 		cutoff := now.Unix() - int64(p.AuditDays)*86400
 		if _, err := tx.Exec(`DELETE FROM audit_logs WHERE at < ?`, cutoff); err != nil {
 			return fmt.Errorf("cleanup audit logs: %w", err)
+		}
+	}
+	if p.SegQualityHistDays > 0 {
+		days := p.SegQualityHistDays
+		if days > 7 {
+			days = 7 // hard cap from the auto-switch design; the history table is the one unbounded-growth risk
+		}
+		bucketCutoff := (now.Unix() - int64(days)*86400) / 300
+		if _, err := tx.Exec(`DELETE FROM seg_quality_hist WHERE bucket < ?`, bucketCutoff); err != nil {
+			return fmt.Errorf("cleanup seg quality history: %w", err)
+		}
+	}
+	if p.SwitchLogDays > 0 {
+		cutoff := now.Unix() - int64(p.SwitchLogDays)*86400
+		if _, err := tx.Exec(`DELETE FROM chain_switch_log WHERE at < ?`, cutoff); err != nil {
+			return fmt.Errorf("cleanup switch log: %w", err)
 		}
 	}
 	if p.HourlyTrafficDays > 0 {
@@ -53,7 +74,8 @@ func CleanupHistory(d *sql.DB, p RetentionPolicy, now time.Time) error {
 // StartHistoryCleanup runs one cleanup immediately and then once per day.
 // The returned function is safe for the server shutdown path.
 func StartHistoryCleanup(d *sql.DB, p RetentionPolicy) func() {
-	if p.AuditDays <= 0 && p.HourlyTrafficDays <= 0 && p.DailyTrafficDays <= 0 {
+	if p.AuditDays <= 0 && p.HourlyTrafficDays <= 0 && p.DailyTrafficDays <= 0 &&
+		p.SegQualityHistDays <= 0 && p.SwitchLogDays <= 0 {
 		return func() {}
 	}
 	stop := make(chan struct{})

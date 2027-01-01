@@ -39,6 +39,11 @@ type Server struct {
 	stopLandingSync   chan struct{}
 	stopLandingExpiry chan struct{}
 	stopAlerts        chan struct{}
+	stopAutoswitch    chan struct{}
+	// aswRuntime is the auto-switch engine's in-memory state (sample
+	// windows, alert latches); created lazily by s.asw().
+	aswMu        sync.Mutex
+	aswRuntime   *autoswitchRuntime
 	enforcerWg   sync.WaitGroup
 	stopAll      chan struct{}
 	stopOnce     sync.Once
@@ -79,9 +84,10 @@ func NewWithDocsDir(d *sql.DB, docsDir string) (*Server, error) {
 		loginLimiter: newLoginLimiter(),
 		stopExpiry:   make(chan struct{}), stopCycle: make(chan struct{}),
 		stopLandingSync: make(chan struct{}), stopLandingExpiry: make(chan struct{}),
-		stopAlerts:  make(chan struct{}),
-		stopAll:     make(chan struct{}),
-		subLatCache: map[int64]subLatSnap{},
+		stopAlerts:     make(chan struct{}),
+		stopAutoswitch: make(chan struct{}),
+		stopAll:        make(chan struct{}),
+		subLatCache:    map[int64]subLatSnap{},
 	}
 	hub.OnTrafficUpdate = func(userID int64, nodeID int64) {
 		s.enforcePerNodeQuota(userID, nodeID)
@@ -89,12 +95,13 @@ func NewWithDocsDir(d *sql.DB, docsDir string) (*Server, error) {
 		s.enforceExitQuota(userID)
 	}
 	hub.Redispatch = s.redispatchNodes
-	s.enforcerWg.Add(5)
+	s.enforcerWg.Add(6)
 	safeGo(func() { defer s.enforcerWg.Done(); s.expiryEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.cycleResetEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.landingSyncEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.landingExpiryEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.nodeAlertLoop() })
+	safeGo(func() { defer s.enforcerWg.Done(); s.autoswitchLoop() })
 	return s, nil
 }
 
@@ -288,6 +295,7 @@ func (s *Server) Stop() {
 		close(s.stopLandingSync)
 		close(s.stopLandingExpiry)
 		close(s.stopAlerts)
+		close(s.stopAutoswitch)
 		s.enforcerWg.Wait()
 		close(s.stopAll)
 		s.asyncWg.Wait()
@@ -747,6 +755,18 @@ func (s *Server) Router() http.Handler {
 			r.Delete("/settings/cf-records/{id}", s.apiDeleteCFRecord)
 			r.Post("/node-roles", s.apiSetNodeRoles)
 
+			r.Get("/topology", func(w http.ResponseWriter, req *http.Request) { s.apiTopology(w, req, true) })
+			r.Post("/line-groups", func(w http.ResponseWriter, req *http.Request) { s.apiCreateLineGroup(w, req, true) })
+			r.Get("/line-groups/{id}", func(w http.ResponseWriter, req *http.Request) { s.apiGetLineGroup(w, req, true) })
+			r.Post("/line-groups/{id}/update", func(w http.ResponseWriter, req *http.Request) { s.apiUpdateLineGroup(w, req, true) })
+			r.Post("/line-groups/{id}/chains", func(w http.ResponseWriter, req *http.Request) { s.apiAddLineGroupChain(w, req, true) })
+			r.Delete("/line-groups/{id}/chains/{chainID}", func(w http.ResponseWriter, req *http.Request) { s.apiDeleteLineGroupChain(w, req, true) })
+			r.Delete("/line-groups/{id}", func(w http.ResponseWriter, req *http.Request) { s.apiDeleteLineGroup(w, req, true) })
+			r.Post("/line-groups/{id}/switch", func(w http.ResponseWriter, req *http.Request) { s.apiSwitchLineGroup(w, req, true) })
+			r.Post("/line-groups/{id}/adopt", func(w http.ResponseWriter, req *http.Request) { s.apiAdoptLineGroup(w, req, true) })
+			r.Post("/line-groups/{id}/retest", func(w http.ResponseWriter, req *http.Request) { s.apiRetestLineGroup(w, req, true) })
+			r.Get("/line-groups/{id}/switch-log", func(w http.ResponseWriter, req *http.Request) { s.apiLineGroupSwitchLog(w, req, true) })
+
 			r.Get("/rules", s.apiListRules)
 			r.Post("/rules", s.apiCreateRule)
 			r.Get("/rules/{id}", s.apiGetRule)
@@ -855,6 +875,17 @@ func (s *Server) Router() http.Handler {
 			r.Get("/my/login-announcement", s.apiMyLoginAnnouncement)
 			r.Get("/my/docs", s.apiMyDocs)
 			r.Get("/my/docs/{id}", s.apiMyGetDoc)
+			r.Get("/my/topology", func(w http.ResponseWriter, req *http.Request) { s.apiTopology(w, req, false) })
+			r.Post("/my/line-groups", func(w http.ResponseWriter, req *http.Request) { s.apiCreateLineGroup(w, req, false) })
+			r.Get("/my/line-groups/{id}", func(w http.ResponseWriter, req *http.Request) { s.apiGetLineGroup(w, req, false) })
+			r.Post("/my/line-groups/{id}/update", func(w http.ResponseWriter, req *http.Request) { s.apiUpdateLineGroup(w, req, false) })
+			r.Post("/my/line-groups/{id}/chains", func(w http.ResponseWriter, req *http.Request) { s.apiAddLineGroupChain(w, req, false) })
+			r.Delete("/my/line-groups/{id}/chains/{chainID}", func(w http.ResponseWriter, req *http.Request) { s.apiDeleteLineGroupChain(w, req, false) })
+			r.Delete("/my/line-groups/{id}", func(w http.ResponseWriter, req *http.Request) { s.apiDeleteLineGroup(w, req, false) })
+			r.Post("/my/line-groups/{id}/switch", func(w http.ResponseWriter, req *http.Request) { s.apiSwitchLineGroup(w, req, false) })
+			r.Post("/my/line-groups/{id}/adopt", func(w http.ResponseWriter, req *http.Request) { s.apiAdoptLineGroup(w, req, false) })
+			r.Post("/my/line-groups/{id}/retest", func(w http.ResponseWriter, req *http.Request) { s.apiRetestLineGroup(w, req, false) })
+			r.Get("/my/line-groups/{id}/switch-log", func(w http.ResponseWriter, req *http.Request) { s.apiLineGroupSwitchLog(w, req, false) })
 			r.Get("/my/rules", s.apiMyListRules)
 			r.Get("/my/rules/{id}", s.apiMyGetRule)
 			r.Post("/my/rules", s.apiMyCreateRule)

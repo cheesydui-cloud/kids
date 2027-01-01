@@ -101,6 +101,7 @@ func runServer(args []string) int {
 	defer stopBackups()
 	stopRetention := db.StartHistoryCleanup(d, db.RetentionPolicy{
 		AuditDays: auditRetentionDays, HourlyTrafficDays: hourlyTrafficRetentionDays, DailyTrafficDays: dailyTrafficRetentionDays,
+		SegQualityHistDays: 2, SwitchLogDays: 180,
 	})
 	defer stopRetention()
 	if err := server.EnsureContainerUpgradeHelper(); err != nil {

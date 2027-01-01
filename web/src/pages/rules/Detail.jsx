@@ -8,6 +8,7 @@ import { TableBox, TopbarTitle } from '../../components/page'
 import { copyToClipboard } from '../../lib/clipboard'
 import { formatRelayCopyText } from '../../lib/relayCopy'
 import { RuleFormModal, ruleToForm, ruleFormToPayload } from '../../components/RuleFormModal'
+import { LineGroupDrawer, GroupCreateModal } from '../../components/LineGroupDrawer'
 
 export default function RulesDetail() {
   const { id } = useParams()
@@ -19,6 +20,8 @@ export default function RulesDetail() {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [showEdit, setShowEdit] = useState(false)
+  const [showGroupDrawer, setShowGroupDrawer] = useState(false)
+  const [showCreateGroup, setShowCreateGroup] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [bindings, setBindings] = useState([])
   const toast = useToast()
@@ -188,6 +191,32 @@ export default function RulesDetail() {
         ) : <Empty title="暂无跳数据" />}
       </div>
 
+      {/* Line group */}
+      <div className="card mb-5">
+        <div className="card-header">
+          <h3 className="text-sm font-bold">线路组（多线路自动切换）</h3>
+          {rule.line_group && (
+            <span className="text-xs text-ink-mut">
+              {rule.line_group.mode === 'auto' ? '自动' : '锁定'} · {rule.line_group.candidate_count} 条候选{rule.line_group.drift ? ' · 已暂停（链被手动修改）' : ''}
+            </span>
+          )}
+        </div>
+        <div className="p-5">
+          {rule.line_group ? (
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="text-sm text-ink-soft">当前生效链质量档位：{({ smooth: '顺畅', normal: '一般', congested: '拥挤', down: '不通', unknown: '未测' })[rule.line_group.active_grade] || '未测'}</span>
+              <button onClick={() => setShowGroupDrawer(true)} className="btn-primary text-xs">管理线路组</button>
+              <Link to={`/topology?group=${rule.line_group.id}`} className="link-accent text-[13px] hover:underline">在拓扑页查看</Link>
+            </div>
+          ) : (
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="text-sm text-ink-soft">这条规则还没有线路组。建组后可配置多条候选链，故障或拥挤时自动切换（全局开关在系统设置）。</span>
+              <button onClick={() => setShowCreateGroup(true)} className="btn-primary text-xs">创建线路组</button>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* Actions */}
       <div className="flex items-center gap-3 flex-wrap mt-5">
         <button onClick={() => setShowEdit(true)} className="btn-primary text-xs">编辑规则</button>
@@ -202,6 +231,13 @@ export default function RulesDetail() {
       <RuleFormModal
         open={showEdit} onClose={() => setShowEdit(false)} title="编辑规则" submitLabel="保存并重下发"
         nodes={nodes} bindings={bindings} initial={ruleToForm(rule)} onSubmit={saveEdit} users={data?.users || []} />
+
+      {showGroupDrawer && rule.line_group && (
+        <LineGroupDrawer groupId={rule.line_group.id} admin nodes={nodes}
+          onClose={() => setShowGroupDrawer(false)} onChanged={load} />
+      )}
+      <GroupCreateModal open={showCreateGroup} rule={rule} admin nodes={nodes}
+        onClose={() => setShowCreateGroup(false)} onCreated={() => { setShowCreateGroup(false); load() }} />
     </Layout>
   )
 }

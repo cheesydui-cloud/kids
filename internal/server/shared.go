@@ -122,6 +122,19 @@ type ruleListItem struct {
 	// deployed, not a composite's current definition. Empty until the rule's
 	// first regeneration.
 	Chain []chainNode `json:"chain,omitempty"`
+	// LineGroup is the multi-line auto-switch badge, present only when the
+	// rule belongs to a line group. Filled by fillLineGroupBadges.
+	LineGroup *ruleLineGroupBadge `json:"line_group,omitempty"`
+}
+
+// ruleLineGroupBadge is the compact line-group summary shown on rule list
+// rows: mode icon + active chain grade + candidate count.
+type ruleLineGroupBadge struct {
+	ID             int64  `json:"id"`
+	Mode           string `json:"mode"`
+	ActiveGrade    string `json:"active_grade"`
+	CandidateCount int    `json:"candidate_count"`
+	Drift          bool   `json:"drift"`
 }
 
 // chainNode is one physical hop in a rule's flattened chain, resolved to its

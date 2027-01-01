@@ -236,6 +236,7 @@ export function Layout({ children }) {
           <nav className={`flex-1 overflow-y-auto py-2 ${collapsed ? 'px-2' : 'px-4'}`}>
             <NavGroup label="监控">
               <SideLink to="/" icon={<IconDashboard />} end>运营概览</SideLink>
+              <SideLink to="/topology" icon={<IconTopology />}>网络拓扑</SideLink>
               {monitorUrl && (
                 <SideExtLink href={monitorUrl} icon={<IconMonitor />}>主机监控</SideExtLink>
               )}
@@ -424,6 +425,9 @@ function SideExtLink({ href, icon, children }) {
 /* ---------- Icons ---------- */
 function IconDashboard() {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>
+}
+function IconTopology() {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2.5" y="9" width="5" height="6" rx="1.2"/><rect x="9.5" y="3.5" width="5" height="6" rx="1.2"/><rect x="9.5" y="14.5" width="5" height="6" rx="1.2"/><rect x="16.5" y="9" width="5" height="6" rx="1.2"/><path d="M7.5 10.5 9.5 8M7.5 13.5l2 2.5M14.5 6.5l2 3.5M14.5 17l2-4"/></svg>
 }
 function IconMonitor() {
   return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>

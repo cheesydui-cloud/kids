@@ -1,0 +1,1338 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"math"
+	"net"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"nft/internal/db"
+)
+
+// ---------------------------------------------------------------------------
+// Multi-line auto-switching (线路组). Panel-side only: sampling reuses the
+// existing probe frame, switching reuses the rule-edit regeneration path.
+// The whole engine is gated by the autoswitch_enabled setting (default off):
+// when off it produces zero probe traffic and makes zero decisions.
+// ---------------------------------------------------------------------------
+
+type autoswitchConfig struct {
+	Enabled       bool
+	IntervalS     int
+	Margin        int
+	ConfirmCycles int
+	MinDwellS     int
+	CooldownS     int
+	HardCooldownS int
+	MaxChains     int
+	RatePerMin    int
+	RatePerHour   int
+}
+
+func (s *Server) autoswitchCfg() autoswitchConfig {
+	get := func(key, def string) string {
+		v, err := db.GetSetting(s.DB, key)
+		if err != nil || strings.TrimSpace(v) == "" {
+			return def
+		}
+		return strings.TrimSpace(v)
+	}
+	atoi := func(key string, def, lo, hi int) int {
+		n, err := strconv.Atoi(get(key, strconv.Itoa(def)))
+		if err != nil {
+			return def
+		}
+		if n < lo {
+			return lo
+		}
+		if n > hi {
+			return hi
+		}
+		return n
+	}
+	return autoswitchConfig{
+		Enabled:       get("autoswitch_enabled", "") == "1",
+		IntervalS:     atoi("autoswitch_probe_interval_s", 30, 15, 120),
+		Margin:        atoi("autoswitch_margin", 15, 1, 100),
+		ConfirmCycles: atoi("autoswitch_confirm_cycles", 3, 1, 20),
+		MinDwellS:     atoi("autoswitch_min_dwell_s", 600, 0, 86400),
+		CooldownS:     atoi("autoswitch_cooldown_s", 600, 0, 86400),
+		HardCooldownS: atoi("autoswitch_hard_cooldown_s", 120, 0, 3600),
+		MaxChains:     atoi("autoswitch_max_chains", 5, 2, 20),
+		RatePerMin:    atoi("autoswitch_rate_per_min", 5, 1, 600),
+		RatePerHour:   atoi("autoswitch_rate_per_hour", 30, 1, 10000),
+	}
+}
+
+// --- segment identity -------------------------------------------------------
+
+// segRef identifies one sampled segment: an ordered physical node pair, or
+// the exit leg when To == 0 (Target holds the exit host:port).
+type segRef struct {
+	From   int64
+	To     int64
+	Target string
+}
+
+func (k segRef) exitLeg() bool { return k.To == 0 }
+
+// chainSegments derives the physical segment list of a chain from its
+// expanded hops: hop i sits on hops[i].NodeID and dials the next hop (or the
+// exit for the last hop).
+func chainSegments(r *db.Rule, hops []db.HopInput) []segRef {
+	segs := make([]segRef, 0, len(hops))
+	for i, h := range hops {
+		if i+1 < len(hops) {
+			segs = append(segs, segRef{From: h.NodeID, To: hops[i+1].NodeID})
+		} else {
+			segs = append(segs, segRef{From: h.NodeID, To: 0, Target: net.JoinHostPort(r.ExitHost, strconv.Itoa(r.ExitPort))})
+		}
+	}
+	return segs
+}
+
+// --- scoring (pure) ---------------------------------------------------------
+
+// segScoreOf grades one segment from its quality cache row. known=false
+// means the segment has never been sampled (an "unknown" segment). hard
+// reports the design's hard-failure condition: the last probe failed with a
+// window fail rate >= 0.5, or either endpoint is offline/disabled.
+func segScoreOf(q *db.SegQuality, fromDown, toDown bool) (score int, known bool, hard bool) {
+	if fromDown || toDown {
+		return 0, true, true
+	}
+	if q == nil || q.Samples == 0 {
+		return 0, false, false
+	}
+	if q.LastProbeAt > q.LastOKAt && q.FailRate >= 0.5 {
+		return 0, true, true
+	}
+	pen := 0.0
+	if q.EwmaMs > 50 {
+		pen += math.Min((q.EwmaMs-50)*0.15, 30)
+	}
+	drift := 1.0
+	if q.BaselineMs > 0 {
+		drift = q.EwmaMs / q.BaselineMs
+	}
+	if drift > 1.5 {
+		pen += math.Min((drift-1.5)*20, 35)
+	}
+	pen += q.FailRate * 60
+	pen += math.Min(q.JitterMs*0.1, 10)
+	sc := int(math.Round(100 - pen))
+	if sc < 0 {
+		sc = 0
+	}
+	if sc > 100 {
+		sc = 100
+	}
+	return sc, true, false
+}
+
+func gradeOf(score int) string {
+	switch {
+	case score >= 80:
+		return "smooth"
+	case score >= 50:
+		return "normal"
+	default:
+		return "congested"
+	}
+}
+
+// --- in-memory engine state -------------------------------------------------
+
+type segObs struct {
+	ok  bool
+	lat int
+}
+
+type segWindow struct {
+	obs []segObs // chronological, capped at 20
+}
+
+func (w *segWindow) push(o segObs) {
+	w.obs = append(w.obs, o)
+	if len(w.obs) > 20 {
+		w.obs = append([]segObs{}, w.obs[len(w.obs)-20:]...)
+	}
+}
+
+func (w *segWindow) failRate() float64 {
+	if len(w.obs) == 0 {
+		return 0
+	}
+	f := 0
+	for _, o := range w.obs {
+		if !o.ok {
+			f++
+		}
+	}
+	return float64(f) / float64(len(w.obs))
+}
+
+// jitter is the mean absolute deviation of successful samples' latencies —
+// a statistical derivative of the probe's single latency field, not a
+// link-layer measurement.
+func (w *segWindow) jitter() float64 {
+	var lats []float64
+	for _, o := range w.obs {
+		if o.ok {
+			lats = append(lats, float64(o.lat))
+		}
+	}
+	if len(lats) < 2 {
+		return 0
+	}
+	mean := 0.0
+	for _, v := range lats {
+		mean += v
+	}
+	mean /= float64(len(lats))
+	dev := 0.0
+	for _, v := range lats {
+		dev += math.Abs(v - mean)
+	}
+	return dev / float64(len(lats))
+}
+
+type aswGroupState struct {
+	hardCycles    int
+	congestCycles int
+	lastSwitchAt  int64
+	lastReason    string
+	seeded        bool
+	exitDown      bool
+	suppress      string
+	suppressAt    int64
+}
+
+type histAcc struct {
+	sumMs   float64
+	fails   int
+	samples int
+}
+
+// autoswitchRuntime holds everything that must not survive a restart as
+// fact: sample windows (fail rate restarts with the process), suppression
+// reasons, alert latches and the sampling rotation cursor.
+type autoswitchRuntime struct {
+	mu        sync.Mutex
+	windows   map[segRef]*segWindow
+	groups    map[int64]*aswGroupState
+	locks     map[int64]*sync.Mutex
+	alerted   map[string]bool
+	retestAt  map[int64]int64
+	hist      map[segRef]*histAcc
+	histBuck  int64
+	lastCycle int64
+	cursor    int
+	startedAt int64
+}
+
+func newAutoswitchRuntime() *autoswitchRuntime {
+	return &autoswitchRuntime{
+		windows:  map[segRef]*segWindow{},
+		groups:   map[int64]*aswGroupState{},
+		locks:    map[int64]*sync.Mutex{},
+		alerted:  map[string]bool{},
+		retestAt: map[int64]int64{},
+		hist:     map[segRef]*histAcc{},
+	}
+}
+
+func (s *Server) asw() *autoswitchRuntime {
+	s.aswMu.Lock()
+	defer s.aswMu.Unlock()
+	if s.aswRuntime == nil {
+		s.aswRuntime = newAutoswitchRuntime()
+	}
+	return s.aswRuntime
+}
+
+func (rt *autoswitchRuntime) groupLock(id int64) *sync.Mutex {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	l, ok := rt.locks[id]
+	if !ok {
+		l = &sync.Mutex{}
+		rt.locks[id] = l
+	}
+	return l
+}
+
+func (rt *autoswitchRuntime) groupState(id int64) *aswGroupState {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	st, ok := rt.groups[id]
+	if !ok {
+		st = &aswGroupState{}
+		rt.groups[id] = st
+	}
+	return st
+}
+
+func (rt *autoswitchRuntime) setSuppress(id int64, reason string, at int64) {
+	st := rt.groupState(id)
+	rt.mu.Lock()
+	st.suppress = reason
+	st.suppressAt = at
+	rt.mu.Unlock()
+}
+
+func (rt *autoswitchRuntime) suppressOf(id int64) string {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if st, ok := rt.groups[id]; ok {
+		return st.suppress
+	}
+	return ""
+}
+
+// engineNodeDown reports the engine's offline verdict for a node: disabled,
+// or not connected and last_seen older than the alert loop's 60s grace (the
+// raw hub state alone flaps on reconnect blips). The panel's own self node
+// is always "up" from the panel's point of view.
+func (s *Server) engineNodeDown(n *db.Node, now int64) bool {
+	if n == nil {
+		return true
+	}
+	if n.Disabled {
+		return true
+	}
+	if n.NodeType == "self" {
+		return false
+	}
+	if s.Hub != nil && s.Hub.IsOnline(n.ID) {
+		return false
+	}
+	if n.LastSeen != nil && *n.LastSeen > 0 && now-*n.LastSeen < 60 {
+		return false
+	}
+	return true
+}
+
+// --- sampling ---------------------------------------------------------------
+
+// probeSegment performs one probe for a segment and reports whether a
+// sample was obtained at all (sampled=false means the segment has no
+// deployed port to dial — it stays "unknown" this round).
+func (s *Server) probeSegment(key segRef) (ok bool, latMs int, errStr string, sampled bool) {
+	from, err := db.GetNode(s.DB, key.From)
+	if err != nil || from == nil {
+		return false, 0, "起始节点不存在", false
+	}
+	var target string
+	if key.exitLeg() {
+		target = key.Target
+	} else {
+		to, err := db.GetNode(s.DB, key.To)
+		if err != nil || to == nil {
+			return false, 0, "下一跳节点不存在", false
+		}
+		ports, err := db.ListenPortsOnNodeFromPrev(s.DB, key.From, key.To)
+		if err != nil {
+			return false, 0, err.Error(), false
+		}
+		if len(ports) == 0 {
+			return false, 0, "", false
+		}
+		target, err = hopRelayTarget(to, ports[0])
+		if err != nil {
+			return false, 0, err.Error(), false
+		}
+	}
+	if from.NodeType == "self" {
+		start := time.Now()
+		conn, err := dialPublicTarget(target)
+		if err != nil {
+			return false, 0, err.Error(), true
+		}
+		conn.Close()
+		return true, int(time.Since(start).Milliseconds()), "", true
+	}
+	ack, err := s.Hub.SendProbe(key.From, target)
+	if err != nil {
+		return false, 0, err.Error(), true
+	}
+	if !ack.OK {
+		msg := ack.Error
+		if msg == "" {
+			msg = "不通"
+		}
+		return false, 0, msg, true
+	}
+	return true, ack.Latency, "", true
+}
+
+// applySegSample folds one sample into the window, the seg_quality row and
+// the pending 5-minute history bucket.
+func (s *Server) applySegSample(key segRef, ok bool, latMs int, at int64) {
+	rt := s.asw()
+	rt.mu.Lock()
+	w := rt.windows[key]
+	if w == nil {
+		w = &segWindow{}
+		rt.windows[key] = w
+	}
+	w.push(segObs{ok: ok, lat: latMs})
+	failRate := w.failRate()
+	jitter := w.jitter()
+	bucket := at / 300
+	if rt.histBuck != bucket {
+		rt.hist = map[segRef]*histAcc{}
+		rt.histBuck = bucket
+	}
+	acc := rt.hist[key]
+	if acc == nil {
+		acc = &histAcc{}
+		rt.hist[key] = acc
+	}
+	if ok {
+		acc.sumMs += float64(latMs)
+	}
+	if !ok {
+		acc.fails++
+	}
+	acc.samples++
+	rt.mu.Unlock()
+
+	q, _ := db.GetSegQuality(s.DB, key.From, key.To, key.Target)
+	if q == nil {
+		q = &db.SegQuality{FromNodeID: key.From, ToNodeID: key.To, Target: key.Target}
+	}
+	q.LastProbeAt = at
+	if ok {
+		lat := float64(latMs)
+		if q.Samples == 0 || q.EwmaMs == 0 {
+			q.EwmaMs = lat
+		} else {
+			q.EwmaMs = 0.3*lat + 0.7*q.EwmaMs
+		}
+		if q.BaselineMs == 0 {
+			q.BaselineMs = q.EwmaMs
+		} else {
+			q.BaselineMs = 0.02*lat + 0.98*q.BaselineMs
+		}
+		q.LastOKAt = at
+	}
+	q.FailRate = failRate
+	q.JitterMs = jitter
+	q.Samples++
+	if err := db.UpsertSegQuality(s.DB, q); err != nil {
+		log.Printf("autoswitch: upsert seg quality %v: %v", key, err)
+	}
+}
+
+// flushSegHist writes the accumulated in-memory bucket samples into
+// seg_quality_hist (weighted merge per bucket row).
+func (s *Server) flushSegHist() {
+	rt := s.asw()
+	rt.mu.Lock()
+	pending := rt.hist
+	bucket := rt.histBuck
+	rt.hist = map[segRef]*histAcc{}
+	rt.mu.Unlock()
+	if len(pending) == 0 {
+		return
+	}
+	for key, acc := range pending {
+		if acc.samples == 0 {
+			continue
+		}
+		avg := 0.0
+		if acc.samples-acc.fails > 0 {
+			avg = acc.sumMs / float64(acc.samples-acc.fails)
+		}
+		failPct := float64(acc.fails) / float64(acc.samples) * 100
+		if err := db.UpsertSegQualityHist(s.DB, bucket, key.From, key.To, key.Target, avg, failPct, acc.samples); err != nil {
+			log.Printf("autoswitch: upsert seg hist %v: %v", key, err)
+		}
+	}
+}
+
+// probeActiveChain runs the whole-chain probe for a rule's deployed hops
+// (same shape as probeChainEndpoint) and feeds every hop result into the
+// segment cache. Returns the segments it covered and whether every hop
+// answered OK.
+func (s *Server) probeActiveChain(r *db.Rule) (covered []segRef, allOK bool) {
+	hops, err := db.ListRuleHops(s.DB, r.ID)
+	if err != nil || len(hops) == 0 {
+		return nil, true
+	}
+	now := time.Now().Unix()
+	allOK = true
+	for i, h := range hops {
+		var key segRef
+		if i+1 < len(hops) {
+			key = segRef{From: h.NodeID, To: hops[i+1].NodeID}
+		} else {
+			key = segRef{From: h.NodeID, To: 0, Target: net.JoinHostPort(r.ExitHost, strconv.Itoa(r.ExitPort))}
+		}
+		target := net.JoinHostPort(h.TargetHost, strconv.Itoa(h.TargetPort))
+		var ok bool
+		var lat int
+		node, nerr := db.GetNode(s.DB, h.NodeID)
+		if nerr == nil && node != nil && node.NodeType == "self" {
+			start := time.Now()
+			conn, derr := dialPublicTarget(target)
+			if derr != nil {
+				ok = false
+			} else {
+				conn.Close()
+				ok = true
+				lat = int(time.Since(start).Milliseconds())
+			}
+		} else {
+			ack, perr := s.Hub.SendProbe(h.NodeID, target)
+			if perr != nil || !ack.OK {
+				ok = false
+			} else {
+				ok = true
+				lat = ack.Latency
+			}
+		}
+		if !ok {
+			allOK = false
+		}
+		s.applySegSample(key, ok, lat, now)
+		covered = append(covered, key)
+	}
+	return covered, allOK
+}
+
+// currentLogicalVias returns the rule's live logical chain. Rules created
+// through the current UI always carry via_node_ids; legacy hops-style
+// creations leave it empty while rule_hops hold the real path — derive the
+// logical sequence from the deployed hops' segment ids in that case.
+func (s *Server) currentLogicalVias(r *db.Rule) []int64 {
+	if len(r.ViaNodeIDs) > 0 {
+		return r.ViaNodeIDs
+	}
+	hops, err := db.ListRuleHops(s.DB, r.ID)
+	if err != nil {
+		return r.ViaNodeIDs
+	}
+	var out []int64
+	seen := map[int64]bool{}
+	for _, h := range hops {
+		v := h.ViaNodeID
+		if v == 0 || v == r.NodeID || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	return out
+}
+
+// --- chain evaluation -------------------------------------------------------
+
+type segEvalView struct {
+	From   int64  `json:"from_node_id"`
+	To     int64  `json:"to_node_id"`
+	Target string `json:"target,omitempty"`
+	Known  bool   `json:"known"`
+	// Measured is true only when real probe samples back the numbers.
+	// A segment can be Known without being Measured (endpoint offline:
+	// graded down from hub state, ewma_ms is meaningless and must not be
+	// rendered as a latency).
+	Measured bool    `json:"measured"`
+	Score    *int    `json:"score,omitempty"`
+	Grade    string  `json:"grade"`
+	EwmaMs   float64 `json:"ewma_ms"`
+	FailRate float64 `json:"fail_rate"`
+}
+
+type chainEval struct {
+	Chain       *db.LineGroupChain
+	Hops        []db.HopInput
+	Segs        []segEvalView
+	Score       *int
+	Grade       string // smooth|normal|congested|down|unknown
+	Coarse      bool
+	Feasible    bool
+	BlockReason string
+	NodesDown   bool // any logical node on the chain is down/disabled/missing
+	ExitLegDown bool
+}
+
+func (s *Server) evaluateChain(r *db.Rule, c *db.LineGroupChain, nodes map[int64]*db.Node, segCache map[segRef]*db.SegQuality, now int64) *chainEval {
+	ev := &chainEval{Chain: c, Grade: "unknown", Feasible: true}
+	udpOnly := r.Proto == "udp"
+
+	// Logical node sanity (entry + vias): existence + disabled.
+	logical := append([]int64{r.NodeID}, c.ViaNodeIDs...)
+	for _, nid := range logical {
+		n := nodes[nid]
+		if n == nil {
+			ev.Feasible = false
+			ev.BlockReason = fmt.Sprintf("节点 %d 不存在", nid)
+			ev.NodesDown = true
+			return ev
+		}
+		if n.Disabled {
+			ev.Feasible = false
+			ev.BlockReason = fmt.Sprintf("节点 %s 已禁用", n.Name)
+			ev.NodesDown = true
+			return ev
+		}
+	}
+
+	hops, _, err := s.hopsForChain(r.NodeID, c.ViaNodeIDs, "", "")
+	if err != nil {
+		ev.Feasible = false
+		ev.BlockReason = err.Error()
+		return ev
+	}
+	ev.Hops = hops
+
+	if udpOnly {
+		// No TCP probe can measure a UDP chain; only node liveness counts.
+		down := false
+		for _, nid := range logical {
+			if s.engineNodeDown(nodes[nid], now) {
+				down = true
+			}
+		}
+		ev.NodesDown = down
+		if down {
+			ev.Grade = "down"
+			ev.Feasible = false
+			ev.BlockReason = "链上节点离线"
+		}
+		return ev
+	}
+
+	segs := chainSegments(r, hops)
+	minScore := -1
+	anyKnown := false
+	anyUnknown := false
+	hard := false
+	for _, key := range segs {
+		from := nodes[key.From]
+		fromDown := s.engineNodeDown(from, now)
+		toDown := false
+		if !key.exitLeg() {
+			toDown = s.engineNodeDown(nodes[key.To], now)
+		}
+		q := segCache[key]
+		sc, known, isHard := segScoreOf(q, fromDown, toDown)
+		sv := segEvalView{From: key.From, To: key.To, Target: key.Target, Known: known}
+		if q != nil {
+			sv.EwmaMs = q.EwmaMs
+			sv.FailRate = q.FailRate
+			sv.Measured = q.Samples > 0 && q.LastOKAt > 0
+		}
+		if known {
+			sv.Score = &sc
+			sv.Grade = gradeOf(sc)
+			if isHard {
+				sv.Grade = "down"
+			}
+			anyKnown = true
+			if minScore < 0 || sc < minScore {
+				minScore = sc
+			}
+		} else {
+			sv.Grade = "unknown"
+			anyUnknown = true
+		}
+		if isHard {
+			hard = true
+			if key.exitLeg() {
+				ev.ExitLegDown = true
+			}
+		}
+		ev.Segs = append(ev.Segs, sv)
+	}
+	// Physical-node liveness feeds NodesDown for the hard track's node leg.
+	for _, h := range hops {
+		if s.engineNodeDown(nodes[h.NodeID], now) {
+			ev.NodesDown = true
+		}
+	}
+	ev.Coarse = anyUnknown
+	if hard {
+		ev.Grade = "down"
+		sc := 0
+		ev.Score = &sc
+		ev.Feasible = false
+		ev.BlockReason = "链路不通"
+		return ev
+	}
+	if anyKnown {
+		ev.Score = &minScore
+		ev.Grade = gradeOf(minScore)
+	}
+	return ev
+}
+
+// --- engine loop ------------------------------------------------------------
+
+func (s *Server) autoswitchLoop() {
+	if s.aswRuntime == nil {
+		s.asw()
+	}
+	s.asw().mu.Lock()
+	s.aswRuntime.startedAt = time.Now().Unix()
+	s.asw().mu.Unlock()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopAutoswitch:
+			return
+		case <-ticker.C:
+			cfg := s.autoswitchCfg()
+			if !cfg.Enabled {
+				continue
+			}
+			now := time.Now().Unix()
+			s.aswFastOfflineCheck(cfg, now)
+			rt := s.asw()
+			rt.mu.Lock()
+			last := rt.lastCycle
+			rt.mu.Unlock()
+			if now-last >= int64(cfg.IntervalS) {
+				rt.mu.Lock()
+				rt.lastCycle = now
+				rt.mu.Unlock()
+				s.aswCycle(cfg, now)
+			}
+		}
+	}
+}
+
+// aswFastOfflineCheck is the fast hard-track leg: a node on an active chain
+// going offline must not wait for the next full sampling cycle. It only
+// looks at liveness (already debounced by the 60s last_seen grace), never
+// at probe scores.
+func (s *Server) aswFastOfflineCheck(cfg autoswitchConfig, now int64) {
+	groups, err := db.ListLineGroups(s.DB)
+	if err != nil || len(groups) == 0 {
+		return
+	}
+	nodes, err := db.ListNodes(s.DB)
+	if err != nil {
+		return
+	}
+	nodeByID := buildMap(nodes, func(n *db.Node) int64 { return n.ID })
+	for _, g := range groups {
+		if g.Mode != "auto" || g.Drift {
+			continue
+		}
+		r, err := db.GetRule(s.DB, g.RuleID)
+		if err != nil || r == nil || r.Disabled {
+			continue
+		}
+		logical := append([]int64{r.NodeID}, s.currentLogicalVias(r)...)
+		down := false
+		for _, nid := range logical {
+			if s.engineNodeDown(nodeByID[nid], now) {
+				down = true
+				break
+			}
+		}
+		if !down {
+			continue
+		}
+		lock := s.asw().groupLock(g.ID)
+		if !lock.TryLock() {
+			continue
+		}
+		s.aswDecideGroup(cfg, g, now, nil)
+		lock.Unlock()
+	}
+}
+
+// aswCycle is one full sampling + evaluation + decision round.
+func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
+	groups, err := db.ListLineGroups(s.DB)
+	if err != nil || len(groups) == 0 {
+		return
+	}
+	nodes, err := db.ListNodes(s.DB)
+	if err != nil {
+		log.Printf("autoswitch: list nodes: %v", err)
+		return
+	}
+	s.reconcileNodeOnline(nodes)
+	nodeByID := buildMap(nodes, func(n *db.Node) int64 { return n.ID })
+
+	rules := map[int64]*db.Rule{}
+	for _, g := range groups {
+		if r, err := db.GetRule(s.DB, g.RuleID); err == nil && r != nil {
+			rules[g.ID] = r
+		}
+	}
+
+	// 1) Whole-chain probes for active chains feed the segment cache with
+	// fully-measured samples; the sampler below skips what they covered.
+	coveredSegs := map[segRef]bool{}
+	for _, g := range groups {
+		r := rules[g.ID]
+		if r == nil || r.Disabled || r.Proto == "udp" {
+			continue
+		}
+		covered, _ := s.probeActiveChain(r)
+		for _, k := range covered {
+			coveredSegs[k] = true
+		}
+	}
+
+	// 2) Segment sampling for everything not covered above (candidate-only
+	// segments), deduplicated, rotated, concurrency 4, with a hard deadline
+	// of half the cycle so a slow round never starves the next one.
+	segSet := map[segRef]bool{}
+	for _, g := range groups {
+		r := rules[g.ID]
+		if r == nil || r.Proto == "udp" {
+			continue
+		}
+		chains, err := db.ListLineGroupChains(s.DB, g.ID)
+		if err != nil {
+			continue
+		}
+		for _, c := range chains {
+			hops, _, err := s.hopsForChain(r.NodeID, c.ViaNodeIDs, "", "")
+			if err != nil {
+				continue
+			}
+			for _, key := range chainSegments(r, hops) {
+				segSet[key] = true
+			}
+		}
+	}
+	keys := make([]segRef, 0, len(segSet))
+	for k := range segSet {
+		if coveredSegs[k] {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].From != keys[j].From {
+			return keys[i].From < keys[j].From
+		}
+		if keys[i].To != keys[j].To {
+			return keys[i].To < keys[j].To
+		}
+		return keys[i].Target < keys[j].Target
+	})
+	if len(keys) > 0 {
+		rt := s.asw()
+		rt.mu.Lock()
+		start := rt.cursor % len(keys)
+		rt.cursor = start + 1
+		rt.mu.Unlock()
+		rotated := append(append([]segRef{}, keys[start:]...), keys[:start]...)
+		deadline := time.Now().Add(time.Duration(maxInt(10, cfg.IntervalS/2)) * time.Second)
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for _, key := range rotated {
+			if time.Now().After(deadline) {
+				break
+			}
+			wg.Add(1)
+			sem <- struct{}{}
+			go func(key segRef) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				ok, lat, _, wasSampled := s.probeSegment(key)
+				if wasSampled {
+					s.applySegSample(key, ok, lat, time.Now().Unix())
+				}
+			}(key)
+		}
+		wg.Wait()
+	}
+	s.flushSegHist()
+
+	// 3) Fresh segment cache, then per-group evaluation + decision under the
+	// group lock.
+	segRows, err := db.ListSegQuality(s.DB)
+	if err != nil {
+		log.Printf("autoswitch: list seg quality: %v", err)
+		return
+	}
+	segCache := map[segRef]*db.SegQuality{}
+	for _, q := range segRows {
+		segCache[segRef{From: q.FromNodeID, To: q.ToNodeID, Target: q.Target}] = q
+	}
+	for _, g := range groups {
+		lock := s.asw().groupLock(g.ID)
+		lock.Lock()
+		s.aswDecideGroup(cfg, g, now, segCache)
+		lock.Unlock()
+	}
+	_ = nodeByID
+}
+
+// aswDecideGroup evaluates one group and, for auto groups, runs the
+// dual-track decision. Caller must hold the group lock. segCache may be nil
+// (fast path), in which case it is loaded here.
+func (s *Server) aswDecideGroup(cfg autoswitchConfig, g *db.LineGroup, now int64, segCache map[segRef]*db.SegQuality) {
+	rt := s.asw()
+	r, err := db.GetRule(s.DB, g.RuleID)
+	if err != nil || r == nil {
+		return
+	}
+	// Re-read the group: mode/active may have changed since the cycle began.
+	if fresh, err := db.GetLineGroup(s.DB, g.ID); err == nil && fresh != nil {
+		g = fresh
+	}
+	chains, err := db.ListLineGroupChains(s.DB, g.ID)
+	if err != nil || len(chains) == 0 {
+		return
+	}
+	nodes, err := db.ListNodes(s.DB)
+	if err != nil {
+		return
+	}
+	nodeByID := buildMap(nodes, func(n *db.Node) int64 { return n.ID })
+	if segCache == nil {
+		segCache = map[segRef]*db.SegQuality{}
+		if rows, err := db.ListSegQuality(s.DB); err == nil {
+			for _, q := range rows {
+				segCache[segRef{From: q.FromNodeID, To: q.ToNodeID, Target: q.Target}] = q
+			}
+		}
+	}
+
+	// Drift: the rule's live via list no longer matches the active
+	// candidate — a human edited the chain. Pause automation for this
+	// group; never silently overwrite the manual edit.
+	var active *db.LineGroupChain
+	for _, c := range chains {
+		if c.ID == g.ActiveChain {
+			active = c
+		}
+	}
+	if active == nil {
+		// The active pointer dangles (its chain row is gone — only
+		// reachable if a delete raced a switch). Go visibly dormant
+		// instead of silently skipping every cycle: drift pauses
+		// automation and the operator can re-point the group by
+		// adopting the live chain or switching manually.
+		if !g.Drift {
+			_ = db.SetLineGroupDrift(s.DB, g.ID, true)
+		}
+		st := rt.groupState(g.ID)
+		st.suppress = "生效候选不存在，自动切换已暂停，请手动指定候选"
+		st.suppressAt = now
+		return
+	}
+	drift := !db.ViasEqual(s.currentLogicalVias(r), active.ViaNodeIDs)
+	if drift != g.Drift {
+		_ = db.SetLineGroupDrift(s.DB, g.ID, drift)
+		g.Drift = drift
+	}
+
+	evals := make(map[int64]*chainEval, len(chains))
+	for _, c := range chains {
+		ev := s.evaluateChain(r, c, nodeByID, segCache, now)
+		evals[c.ID] = ev
+		if err := db.UpdateChainScore(s.DB, c.ID, ev.Score, ev.Grade, ev.Coarse, now); err != nil {
+			log.Printf("autoswitch: update chain score %d: %v", c.ID, err)
+		}
+	}
+	activeEv := evals[g.ActiveChain]
+
+	st := rt.groupState(g.ID)
+	if !st.seeded {
+		st.seeded = true
+		st.lastSwitchAt = g.LastSwitchAt
+		if latest, err := db.LatestSwitchLog(s.DB, g.ID); err == nil && latest != nil {
+			st.lastReason = latest.Reason
+			if latest.At > st.lastSwitchAt {
+				st.lastSwitchAt = latest.At
+			}
+		}
+	}
+
+	if g.Mode != "auto" || g.Drift || r.Disabled {
+		switch {
+		case g.Drift:
+			rt.setSuppress(g.ID, "链已被手动修改，自动切换已暂停", now)
+		case r.Disabled:
+			rt.setSuppress(g.ID, "规则已停用", now)
+		default:
+			rt.setSuppress(g.ID, "线路组已锁定", now)
+		}
+		st.hardCycles = 0
+		st.congestCycles = 0
+		return
+	}
+
+	// Exit failure: the exit leg is down from every candidate's tail — the
+	// exit itself is dead, switching cannot help.
+	exitDown := activeEv.ExitLegDown
+	if exitDown {
+		for _, c := range chains {
+			if c.ID == g.ActiveChain {
+				continue
+			}
+			if !evals[c.ID].ExitLegDown {
+				exitDown = false
+				break
+			}
+		}
+	}
+	if exitDown {
+		if !st.exitDown {
+			st.exitDown = true
+			s.sendLineGroupAlert("line_group_exit_down", g, r, "全部候选链的出口腿均探测失败，判定出口故障，未执行切换")
+		}
+		rt.setSuppress(g.ID, "出口异常：全部候选出口腿不通", now)
+		return
+	}
+	st.exitDown = false
+
+	// --- hard track ---
+	probeDown := activeEv.Grade == "down"
+	if probeDown {
+		st.hardCycles++
+	} else {
+		st.hardCycles = 0
+	}
+	hardFire := activeEv.NodesDown || st.hardCycles >= 2
+	if hardFire {
+		target := bestHardTarget(evals, g.ActiveChain)
+		if target == nil {
+			if !rt.alertedLatch("nocand:" + strconv.FormatInt(g.ID, 10)) {
+				s.sendLineGroupAlert("line_group_no_candidate", g, r, "当前链硬故障，但全部候选均不可行，未执行切换")
+			}
+			rt.setSuppress(g.ID, "硬故障但无可行候选", now)
+			return
+		}
+		rt.clearAlerted("nocand:" + strconv.FormatInt(g.ID, 10))
+		if limited, why := s.aswRateLimited(cfg, now); limited {
+			rt.setSuppress(g.ID, why, now)
+			return
+		}
+		if st.lastReason == "hard_fail" && now-st.lastSwitchAt < int64(cfg.HardCooldownS) {
+			rt.setSuppress(g.ID, "硬切换冷却中", now)
+			return
+		}
+		res, err := s.execSwitchLocked(g.ID, target.Chain.ID, "hard_fail", "system")
+		if err != nil {
+			rt.setSuppress(g.ID, "切换执行失败："+err.Error(), now)
+			log.Printf("autoswitch: hard switch group %d -> chain %d: %v", g.ID, target.Chain.ID, err)
+			return
+		}
+		st.lastSwitchAt = now
+		st.lastReason = "hard_fail"
+		st.hardCycles = 0
+		st.congestCycles = 0
+		rt.setSuppress(g.ID, "", now)
+		_ = res
+		return
+	}
+
+	// --- quality track ---
+	congested := activeEv.Grade == "congested"
+	if congested {
+		st.congestCycles++
+	} else {
+		st.congestCycles = 0
+	}
+	if !congested {
+		rt.setSuppress(g.ID, "", now)
+		return
+	}
+	if st.congestCycles < cfg.ConfirmCycles {
+		rt.setSuppress(g.ID, fmt.Sprintf("质量劣化确认中（%d/%d 周期）", st.congestCycles, cfg.ConfirmCycles), now)
+		return
+	}
+	if now-g.LastSwitchAt < int64(cfg.MinDwellS) {
+		rt.setSuppress(g.ID, "最小驻留未到", now)
+		return
+	}
+	if st.lastReason == "quality" && now-st.lastSwitchAt < int64(cfg.CooldownS) {
+		rt.setSuppress(g.ID, "质量切换冷却中", now)
+		return
+	}
+	if n, err := db.CountGroupQualitySwitchesSince(s.DB, g.ID, now-86400); err == nil && n >= 4 {
+		// Circuit breaker: quality switching is flapping — pin the group
+		// and tell the operator instead of paying switch costs forever.
+		_ = db.UpdateLineGroupMode(s.DB, g.ID, "pinned")
+		if !rt.alertedLatch("fused:" + strconv.FormatInt(g.ID, 10)) {
+			s.sendLineGroupAlert("line_group_fused", g, r, "24 小时内质量切换已达 4 次，线路组已自动锁定当前链，请人工检查")
+		}
+		rt.setSuppress(g.ID, "质量切换熔断：已自动锁定", now)
+		return
+	}
+	target := bestQualityTarget(evals, g.ActiveChain)
+	if target == nil {
+		rt.setSuppress(g.ID, "无实测候选可切", now)
+		return
+	}
+	if activeEv.Score == nil || *target.Score < *activeEv.Score+cfg.Margin {
+		rt.setSuppress(g.ID, "分数裕度不足", now)
+		return
+	}
+	if limited, why := s.aswRateLimited(cfg, now); limited {
+		rt.setSuppress(g.ID, why, now)
+		return
+	}
+	if _, err := s.execSwitchLocked(g.ID, target.Chain.ID, "quality", "system"); err != nil {
+		rt.setSuppress(g.ID, "切换执行失败："+err.Error(), now)
+		log.Printf("autoswitch: quality switch group %d -> chain %d: %v", g.ID, target.Chain.ID, err)
+		return
+	}
+	st.lastSwitchAt = now
+	st.lastReason = "quality"
+	st.congestCycles = 0
+	rt.setSuppress(g.ID, "", now)
+}
+
+// bestHardTarget picks the highest-scored feasible candidate for a hard
+// switch; coarse (partly unknown) candidates are allowed, fully unknown
+// ones only when nothing scored exists.
+func bestHardTarget(evals map[int64]*chainEval, activeID int64) *chainEval {
+	var best, bestUnknown *chainEval
+	for id, ev := range evals {
+		if id == activeID || !ev.Feasible {
+			continue
+		}
+		if ev.Score == nil {
+			if bestUnknown == nil {
+				bestUnknown = ev
+			}
+			continue
+		}
+		if best == nil || *ev.Score > *best.Score {
+			best = ev
+		}
+	}
+	if best != nil {
+		return best
+	}
+	return bestUnknown
+}
+
+// bestQualityTarget picks the highest-scored fully-measured feasible
+// candidate; coarse or unscored candidates never qualify for quality
+// switches (never trade a measured chain for an unmeasured one).
+func bestQualityTarget(evals map[int64]*chainEval, activeID int64) *chainEval {
+	var best *chainEval
+	for id, ev := range evals {
+		if id == activeID || !ev.Feasible || ev.Coarse || ev.Score == nil {
+			continue
+		}
+		if best == nil || *ev.Score > *best.Score {
+			best = ev
+		}
+	}
+	return best
+}
+
+func (s *Server) aswRateLimited(cfg autoswitchConfig, now int64) (bool, string) {
+	if n, err := db.CountSwitchesSince(s.DB, now-60); err == nil && n >= cfg.RatePerMin {
+		return true, "全局切换限速（每分钟）"
+	}
+	if n, err := db.CountSwitchesSince(s.DB, now-3600); err == nil && n >= cfg.RatePerHour {
+		return true, "全局切换限速（每小时）"
+	}
+	return false, ""
+}
+
+func (rt *autoswitchRuntime) alertedLatch(key string) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.alerted[key] {
+		return true
+	}
+	rt.alerted[key] = true
+	return false
+}
+
+func (rt *autoswitchRuntime) clearAlerted(key string) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	delete(rt.alerted, key)
+}
+
+// sendLineGroupAlert posts one group event through the node-alert channels
+// (webhook / Telegram) with the same settings and guarded transport.
+func (s *Server) sendLineGroupAlert(event string, g *db.LineGroup, r *db.Rule, detail string) {
+	webhook, _ := db.GetSetting(s.DB, "alert_webhook_url")
+	token, _ := db.GetSettingSecret(s.DB, "alert_telegram_bot_token")
+	chat, _ := db.GetSetting(s.DB, "alert_telegram_chat_id")
+	webhook = strings.TrimSpace(webhook)
+	token = strings.TrimSpace(token)
+	chat = strings.TrimSpace(chat)
+	if webhook == "" && (token == "" || chat == "") {
+		return
+	}
+	name := g.Name
+	if name == "" {
+		name = r.Name
+	}
+	ev := nodeAlert{
+		Event:  event,
+		NodeID: r.NodeID,
+		Name:   name,
+		Detail: detail,
+		At:     time.Now().Unix(),
+	}
+	ev.Text = ev.text()
+	ctx, cancel := context.WithTimeout(context.Background(), nodeAlertHTTPTimeout*2)
+	defer cancel()
+	if err := postNodeAlerts(ctx, webhook, token, chat, []nodeAlert{ev}); err != nil {
+		log.Printf("autoswitch: alert %s group %d: %v", event, g.ID, err)
+	}
+}
+
+// aswRetestGroup samples one group's segments and its active chain right
+// now, then re-evaluates and persists scores. Used by the manual
+// "立即重测" action; rate limiting lives in the handler.
+func (s *Server) aswRetestGroup(g *db.LineGroup) error {
+	r, err := db.GetRule(s.DB, g.RuleID)
+	if err != nil || r == nil {
+		return fmt.Errorf("规则不存在")
+	}
+	if r.Proto != "udp" {
+		s.probeActiveChain(r)
+		chains, err := db.ListLineGroupChains(s.DB, g.ID)
+		if err != nil {
+			return err
+		}
+		seen := map[segRef]bool{}
+		for _, c := range chains {
+			hops, _, err := s.hopsForChain(r.NodeID, c.ViaNodeIDs, "", "")
+			if err != nil {
+				continue
+			}
+			for _, key := range chainSegments(r, hops) {
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				ok, lat, _, sampled := s.probeSegment(key)
+				if sampled {
+					s.applySegSample(key, ok, lat, time.Now().Unix())
+				}
+			}
+		}
+		s.flushSegHist()
+	}
+	lock := s.asw().groupLock(g.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	// Evaluation only: a retest refreshes samples and scores but never
+	// triggers a switch by itself — decisions stay with the engine cycle.
+	nodes, err := db.ListNodes(s.DB)
+	if err != nil {
+		return err
+	}
+	nodeByID := buildMap(nodes, func(n *db.Node) int64 { return n.ID })
+	segCache := map[segRef]*db.SegQuality{}
+	if rows, err := db.ListSegQuality(s.DB); err == nil {
+		for _, q := range rows {
+			segCache[segRef{From: q.FromNodeID, To: q.ToNodeID, Target: q.Target}] = q
+		}
+	}
+	chains, err := db.ListLineGroupChains(s.DB, g.ID)
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	for _, c := range chains {
+		ev := s.evaluateChain(r, c, nodeByID, segCache, now)
+		if err := db.UpdateChainScore(s.DB, c.ID, ev.Score, ev.Grade, ev.Coarse, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// --- settings surface ---------------------------------------------------------
+
+type autoswitchSettingsIn struct {
+	Enabled       *bool `json:"enabled"`
+	IntervalS     *int  `json:"probe_interval_s"`
+	Margin        *int  `json:"margin"`
+	ConfirmCycles *int  `json:"confirm_cycles"`
+	MinDwellS     *int  `json:"min_dwell_s"`
+	CooldownS     *int  `json:"cooldown_s"`
+	HardCooldownS *int  `json:"hard_cooldown_s"`
+	MaxChains     *int  `json:"max_chains"`
+	RatePerMin    *int  `json:"rate_per_min"`
+	RatePerHour   *int  `json:"rate_per_hour"`
+}
+
+func (s *Server) autoswitchSettingsView() map[string]any {
+	c := s.autoswitchCfg()
+	return map[string]any{
+		"enabled": c.Enabled, "probe_interval_s": c.IntervalS, "margin": c.Margin,
+		"confirm_cycles": c.ConfirmCycles, "min_dwell_s": c.MinDwellS,
+		"cooldown_s": c.CooldownS, "hard_cooldown_s": c.HardCooldownS,
+		"max_chains": c.MaxChains, "rate_per_min": c.RatePerMin, "rate_per_hour": c.RatePerHour,
+	}
+}
+
+func (s *Server) saveAutoswitchSettings(in *autoswitchSettingsIn) error {
+	set := func(key string, v int) error {
+		return db.SetSetting(s.DB, key, strconv.Itoa(v))
+	}
+	check := func(name string, v, lo, hi int) error {
+		if v < lo || v > hi {
+			return fmt.Errorf("%s 必须在 %d-%d 之间", name, lo, hi)
+		}
+		return nil
+	}
+	if in.Enabled != nil {
+		v := ""
+		if *in.Enabled {
+			v = "1"
+		}
+		if err := db.SetSetting(s.DB, "autoswitch_enabled", v); err != nil {
+			return err
+		}
+	}
+	fields := []struct {
+		name string
+		key  string
+		val  *int
+		lo   int
+		hi   int
+	}{
+		{"探测周期", "autoswitch_probe_interval_s", in.IntervalS, 15, 120},
+		{"切换裕度", "autoswitch_margin", in.Margin, 1, 100},
+		{"确认周期", "autoswitch_confirm_cycles", in.ConfirmCycles, 1, 20},
+		{"最小驻留秒数", "autoswitch_min_dwell_s", in.MinDwellS, 0, 86400},
+		{"质量切换冷却秒数", "autoswitch_cooldown_s", in.CooldownS, 0, 86400},
+		{"硬切换冷却秒数", "autoswitch_hard_cooldown_s", in.HardCooldownS, 0, 3600},
+		{"每组候选上限", "autoswitch_max_chains", in.MaxChains, 2, 20},
+		{"每分钟全局切换上限", "autoswitch_rate_per_min", in.RatePerMin, 1, 600},
+		{"每小时全局切换上限", "autoswitch_rate_per_hour", in.RatePerHour, 1, 10000},
+	}
+	for _, f := range fields {
+		if f.val == nil {
+			continue
+		}
+		if err := check(f.name, *f.val, f.lo, f.hi); err != nil {
+			return err
+		}
+		if err := set(f.key, *f.val); err != nil {
+			return err
+		}
+	}
+	return nil
+}

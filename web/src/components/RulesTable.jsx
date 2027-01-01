@@ -14,6 +14,24 @@ import { QRCodeButton } from './QRCodeModal'
 // Cap concurrent connectivity probes so "test all" doesn't fire one request per
 // rule at once (each fans out to every hop on the server side).
 const probeLimit = createLimiter(6)
+
+const LG_GRADE_LABEL = { smooth: '顺畅', normal: '一般', congested: '拥挤', down: '不通', unknown: '未测' }
+const LG_GRADE_COLOR = { smooth: 'green', normal: 'blue', congested: 'amber', down: 'red', unknown: 'gray' }
+
+// LineGroupBadge is the rule-row line-group marker (design §8.3): mode +
+// active grade + candidate count, deep-linking into the topology page.
+function LineGroupBadge({ lg, admin }) {
+  if (!lg) return null
+  return (
+    <Link to={`${admin ? '/topology' : '/my/topology'}?group=${lg.id}`}
+      onClick={e => e.stopPropagation()}
+      title="打开网络拓扑中的线路组">
+      <Badge color={LG_GRADE_COLOR[lg.active_grade] || 'gray'} className="whitespace-nowrap">
+        {lg.mode === 'auto' ? '自动' : '锁定'} · {LG_GRADE_LABEL[lg.active_grade] || '未测'} · {lg.candidate_count} 条{lg.drift ? ' · 已暂停' : ''}
+      </Badge>
+    </Link>
+  )
+}
 const VIRTUAL_THRESHOLD = 80
 const VIRTUAL_OVERSCAN = 12
 
@@ -201,6 +219,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
                 <span className="inline-flex items-center gap-1.5">
                   {r.name}
                   {r.disabled && <Badge color="amber">停用</Badge>}
+                  <LineGroupBadge lg={r.line_group} admin={isAdmin} />
                 </span>
               </td>
               <td>
@@ -328,7 +347,7 @@ export function RulesTable({ rules, nodeMap, blurred, variant = 'my', onDelete, 
           <div key={r.id} className={`mobile-card ${onRowClick ? 'cursor-pointer' : ''}`}
             {...(onRowClick ? activateProps(() => onRowClick(r)) : {})}>
             <div className="flex items-center justify-between mb-1">
-              <span className="font-semibold text-[14px] inline-flex items-center gap-1.5">{r.name}{r.disabled && <Badge color="amber">停用</Badge>}</span>
+              <span className="font-semibold text-[14px] inline-flex items-center gap-1.5">{r.name}{r.disabled && <Badge color="amber">停用</Badge>}<LineGroupBadge lg={r.line_group} admin={isAdmin} /></span>
               <div className="flex items-center gap-2" onClick={e => e.stopPropagation()}>
                 <ProbeIconButton ruleId={r.id} seed={probeSeeds[r.id]} />
                 {isAdmin && <QRCodeButton text={ruleQRText(r)} toast={toast} />}

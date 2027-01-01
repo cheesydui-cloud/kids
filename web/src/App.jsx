@@ -20,6 +20,8 @@ const Audit = lazy(() => import('./pages/Audit'))
 const NodeRepo = lazy(() => import('./pages/NodeRepo'))
 const Docs = lazy(() => import('./pages/Docs'))
 const MySubscribe = lazy(() => import('./pages/my/Subscribe'))
+const Topology = lazy(() => import('./pages/Topology'))
+const MyTopology = lazy(() => import('./pages/my/Topology'))
 
 // ErrorBoundary: catches render errors in any child component and shows a
 // friendly fallback instead of letting the whole page go white.
@@ -137,9 +139,11 @@ export default function App() {
           <Route path="/audit" element={<AdminRoute><Audit /></AdminRoute>} />
           <Route path="/docs" element={<AdminRoute><Docs /></AdminRoute>} />
           <Route path="/node-repo" element={<AdminRoute><NodeRepo /></AdminRoute>} />
+          <Route path="/topology" element={<AdminRoute><Topology /></AdminRoute>} />
 
           {/* Regular user: subscription only */}
           <Route path="/my" element={<UserRoute><MySubscribe /></UserRoute>} />
+          <Route path="/my/topology" element={<UserRoute><MyTopology /></UserRoute>} />
           <Route path="/my/rules" element={<UserRoute><Navigate to="/my" replace /></UserRoute>} />
           <Route path="/my/rules/:id" element={<UserRoute><Navigate to="/my" replace /></UserRoute>} />
           <Route path="/my/landing" element={<UserRoute><Navigate to="/my" replace /></UserRoute>} />
