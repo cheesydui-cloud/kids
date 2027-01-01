@@ -667,6 +667,123 @@ func (s *Server) fillLineGroupBadges(items []ruleListItem) {
 
 // --- topology ---------------------------------------------------------------
 
+// userOwnsSegment reports whether the segment is deployed by one of the
+// user's own rules (the same deployed-segment set the sampler covers).
+func (s *Server) userOwnsSegment(uid int64, key segRef) bool {
+	rules, err := db.ListRulesByUser(s.DB, uid)
+	if err != nil {
+		return false
+	}
+	for _, r := range rules {
+		if r.Disabled || r.Proto == "udp" {
+			continue
+		}
+		hops, err := db.ListRuleHops(s.DB, r.ID)
+		if err != nil || len(hops) == 0 {
+			continue
+		}
+		hopInputs := make([]db.HopInput, 0, len(hops))
+		for _, h := range hops {
+			hopInputs = append(hopInputs, db.HopInput{NodeID: h.NodeID, ViaNodeID: h.ViaNodeID})
+		}
+		for _, k := range chainSegments(r, hopInputs) {
+			if k == key {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// apiSegmentHistory serves one segment's 5-minute history buckets
+// (seg_quality_hist) for the topology trend view, plus sample-weighted
+// avg / max over buckets that saw at least one successful sample.
+// Permission mirrors apiTopology: admins may query any segment; users only
+// segments deployed by their own rules, and only while user topology is
+// enabled. The numbers are segment-level sampling trends, never whole-chain
+// live measurements — the UI labels them as such.
+func (s *Server) apiSegmentHistory(w http.ResponseWriter, r *http.Request, admin bool) {
+	if !admin && !s.userTopologyEnabled() {
+		jsonErr(w, http.StatusForbidden, "管理员已关闭用户网络拓扑")
+		return
+	}
+	q := r.URL.Query()
+	from, errFrom := strconv.ParseInt(q.Get("from"), 10, 64)
+	to, errTo := strconv.ParseInt(q.Get("to"), 10, 64)
+	target := q.Get("target")
+	if errFrom != nil || errTo != nil || from <= 0 || (to == 0 && target == "") || (to != 0 && target != "") {
+		jsonErr(w, http.StatusBadRequest, "段参数不正确")
+		return
+	}
+	hours := 48
+	if h, err := strconv.Atoi(q.Get("hours")); err == nil && (h == 6 || h == 48) {
+		hours = h
+	}
+	key := segRef{From: from, To: to, Target: target}
+	if !admin {
+		u := userFromCtx(r.Context())
+		if u == nil {
+			jsonErr(w, http.StatusUnauthorized, "未登录")
+			return
+		}
+		if !s.userOwnsSegment(u.ID, key) {
+			jsonErr(w, http.StatusForbidden, "无权查看该段")
+			return
+		}
+	}
+	now := time.Now().Unix()
+	rows, err := db.ListSegQualityHist(s.DB, from, to, target, (now-int64(hours)*3600)/300)
+	if err != nil {
+		jsonErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var sumW, wAvg, maxMs float64
+	var hasStats bool
+	for _, b := range rows {
+		if b.FailPct >= 100 || b.Samples == 0 {
+			continue
+		}
+		hasStats = true
+		wAvg += b.AvgMs * float64(b.Samples)
+		sumW += float64(b.Samples)
+		if b.AvgMs > maxMs {
+			maxMs = b.AvgMs
+		}
+	}
+	var avgOut, maxOut any
+	if hasStats && sumW > 0 {
+		avgOut = wAvg / sumW
+		maxOut = maxMs
+	}
+	var current any
+	if sq, _ := db.GetSegQuality(s.DB, from, to, target); sq != nil && sq.Samples > 0 {
+		fromNode, _ := db.GetNode(s.DB, from)
+		toDown := false
+		if to != 0 {
+			toNode, _ := db.GetNode(s.DB, to)
+			toDown = s.engineNodeDown(toNode, now)
+		}
+		sc, known, hard := segScoreOf(sq, s.engineNodeDown(fromNode, now), toDown)
+		grade := "unknown"
+		if known {
+			grade = gradeOf(sc)
+			if hard {
+				grade = "down"
+			}
+		}
+		current = map[string]any{
+			"ewma_ms": sq.EwmaMs, "baseline_ms": sq.BaselineMs,
+			"fail_rate": sq.FailRate, "samples": sq.Samples,
+			"last_ok_at": sq.LastOKAt, "grade": grade,
+		}
+	}
+	jsonOK(w, map[string]any{
+		"from_node_id": from, "to_node_id": to, "target": target,
+		"hours": hours, "buckets": rows, "avg_ms": avgOut, "max_ms": maxOut,
+		"current": current,
+	})
+}
+
 type topoChainView struct {
 	RuleID     int64         `json:"rule_id"`
 	RuleName   string        `json:"rule_name"`
@@ -692,6 +809,13 @@ type topoHop struct {
 }
 
 func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool) {
+	// Admin can hide the topology from users (user_topology_enabled=0); the
+	// gate lives here, not just in the UI, so direct API calls are refused
+	// too. The admin side is never gated.
+	if !admin && !s.userTopologyEnabled() {
+		jsonErr(w, http.StatusForbidden, "管理员已关闭用户网络拓扑")
+		return
+	}
 	var ownerFilter *int64
 	if admin {
 		if raw := r.URL.Query().Get("user_id"); raw != "" {

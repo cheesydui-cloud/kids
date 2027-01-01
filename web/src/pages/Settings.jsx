@@ -96,6 +96,10 @@ export default function Settings() {
     po0_fw_configured: false,
     po0_clear_fw: false,
     asw_enabled: false,
+    asw_user_topology_enabled: true,
+    asw_seg_alert_enabled: true,
+    asw_seg_alert_cycles: 3,
+    asw_seg_alert_cooldown_s: 3600,
     asw_probe_interval_s: 30,
     asw_margin: 15,
     asw_confirm_cycles: 3,
@@ -154,6 +158,10 @@ export default function Settings() {
         po0_clear_fw: false,
         ...(data.autoswitch ? {
           asw_enabled: !!data.autoswitch.enabled,
+          asw_user_topology_enabled: data.autoswitch.user_topology_enabled !== false,
+          asw_seg_alert_enabled: data.autoswitch.seg_alert_enabled !== false,
+          asw_seg_alert_cycles: data.autoswitch.seg_alert_cycles ?? 3,
+          asw_seg_alert_cooldown_s: data.autoswitch.seg_alert_cooldown_s ?? 3600,
           asw_probe_interval_s: data.autoswitch.probe_interval_s ?? 30,
           asw_margin: data.autoswitch.margin ?? 15,
           asw_confirm_cycles: data.autoswitch.confirm_cycles ?? 3,
@@ -211,6 +219,8 @@ export default function Settings() {
         ['asw_max_chains', '每组候选上限', 2, 20],
         ['asw_rate_per_min', '每分钟全局切换上限', 1, 600],
         ['asw_rate_per_hour', '每小时全局切换上限', 1, 10000],
+        ['asw_seg_alert_cycles', '段报警连续周期', 1, 20],
+        ['asw_seg_alert_cooldown_s', '段报警冷却', 60, 86400],
       ]
       for (const [key, label, lo, hi] of fields) {
         const v = parseInt(form[key], 10)
@@ -241,6 +251,10 @@ export default function Settings() {
         ...(tab === 'autoswitch' ? {
           autoswitch: {
             enabled: !!form.asw_enabled,
+            user_topology_enabled: !!form.asw_user_topology_enabled,
+            seg_alert_enabled: !!form.asw_seg_alert_enabled,
+            seg_alert_cycles: aswNums.asw_seg_alert_cycles,
+            seg_alert_cooldown_s: aswNums.asw_seg_alert_cooldown_s,
             probe_interval_s: aswNums.asw_probe_interval_s,
             margin: aswNums.asw_margin,
             confirm_cycles: aswNums.asw_confirm_cycles,
@@ -717,6 +731,24 @@ export default function Settings() {
                   </button>
                   <span className="text-[13px] text-ink-mut">全局总开关，默认关。关着时仍持续采样观察（拓扑延迟、段分数照常更新），但不做任何自动切换；线路组仍可手动切换。</span>
                 </div>
+                <div className="flex items-center gap-6 mb-[22px]">
+                  <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">用户拓扑</label>
+                  <button type="button" role="switch" aria-checked={!!form.asw_user_topology_enabled}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${form.asw_user_topology_enabled ? 'bg-[color:var(--brand-from)]' : 'bg-gray-600'}`}
+                    onClick={() => set('asw_user_topology_enabled', !form.asw_user_topology_enabled)}>
+                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.asw_user_topology_enabled ? 'translate-x-6' : 'translate-x-1'}`} />
+                  </button>
+                  <span className="text-[13px] text-ink-mut">默认开。关掉后，用户在自己的门户里看不到「网络拓扑」入口，拓扑页面和接口也打不开；管理员这边不受影响。保存后立即生效。</span>
+                </div>
+                <div className="flex items-center gap-6 mb-[22px]">
+                  <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">线路变差报警</label>
+                  <button type="button" role="switch" aria-checked={!!form.asw_seg_alert_enabled}
+                    className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${form.asw_seg_alert_enabled ? 'bg-[color:var(--brand-from)]' : 'bg-gray-600'}`}
+                    onClick={() => set('asw_seg_alert_enabled', !form.asw_seg_alert_enabled)}>
+                    <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.asw_seg_alert_enabled ? 'translate-x-6' : 'translate-x-1'}`} />
+                  </button>
+                  <span className="text-[13px] text-ink-mut">默认开。任意一段连续拥挤或不通达到下面周期数时，走节点报警的 webhook / Telegram 通道发一条；恢复正常再发一条。与自动切换总开关无关，关着切换也会报警。</span>
+                </div>
                 {[
                   ['asw_probe_interval_s', '探测周期', '秒（15-120）。每周期对已部署段与出口腿采样一次'],
                   ['asw_margin', '切换裕度', '分（1-100）。候选分数至少高出当前链这么多才做质量切换'],
@@ -727,6 +759,8 @@ export default function Settings() {
                   ['asw_max_chains', '候选上限', '条（2-20）。每个线路组最多几条候选链'],
                   ['asw_rate_per_min', '每分钟上限', '次。全系统每分钟最多执行几次切换'],
                   ['asw_rate_per_hour', '每小时上限', '次。全系统每小时最多执行几次切换'],
+                  ['asw_seg_alert_cycles', '报警周期', '个（1-20）。一段连续拥挤/不通这么多采样周期才触发线路变差报警'],
+                  ['asw_seg_alert_cooldown_s', '报警冷却', '秒（60-86400）。同段报警后这么久内不重复发，防轰炸'],
                 ].map(([key, label, hint]) => (
                   <div key={key} className="flex items-center gap-6 mb-[22px]">
                     <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft">{label}</label>

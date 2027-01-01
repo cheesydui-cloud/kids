@@ -290,6 +290,35 @@ func UpsertSegQualityHist(tx DBTX, bucket, from, to int64, target string, avgMs,
 	return err
 }
 
+// SegQualityHistRow is one exported 5-minute history bucket for a segment.
+type SegQualityHistRow struct {
+	Bucket  int64   `json:"bucket"`
+	AvgMs   float64 `json:"avg_ms"`
+	FailPct float64 `json:"fail_pct"`
+	Samples int     `json:"samples"`
+}
+
+// ListSegQualityHist returns a segment's history buckets at or after
+// sinceBucket, oldest first.
+func ListSegQualityHist(d DBTX, from, to int64, target string, sinceBucket int64) ([]SegQualityHistRow, error) {
+	rows, err := d.Query(`SELECT bucket, avg_ms, fail_pct, samples FROM seg_quality_hist
+		WHERE from_node_id=? AND to_node_id=? AND target=? AND bucket>=? ORDER BY bucket ASC`,
+		from, to, target, sinceBucket)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []SegQualityHistRow{}
+	for rows.Next() {
+		var r SegQualityHistRow
+		if err := rows.Scan(&r.Bucket, &r.AvgMs, &r.FailPct, &r.Samples); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 type segHistRow struct {
 	avgMs   float64
 	failPct float64

@@ -227,6 +227,10 @@ func (ev nodeAlert) text() string {
 		return fmt.Sprintf("线路组 %s 出口故障：%s", name, ev.Detail)
 	case "line_group_fused":
 		return fmt.Sprintf("线路组 %s 质量切换熔断：%s", name, ev.Detail)
+	case "seg_degraded":
+		return fmt.Sprintf("线路变差：%s", ev.Detail)
+	case "seg_recovered":
+		return fmt.Sprintf("线路恢复：%s", ev.Detail)
 	default:
 		return fmt.Sprintf("节点 %s%s %s", name, relay, ev.Event)
 	}

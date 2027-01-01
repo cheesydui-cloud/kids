@@ -5,6 +5,7 @@ import { fmtBytes } from '../lib/fmt'
 import { Badge, Empty, Loading } from './ui'
 import { useIsMobile } from '../lib/useIsMobile'
 import { LineGroupDrawer } from './LineGroupDrawer'
+import SegTrendModal from './SegTrendModal'
 import { ScoreChip, gradeMeta, fmtClock } from './lineGroupUi'
 
 // Network topology page (design §8.1 + approved mockup v2). Three columns
@@ -49,6 +50,32 @@ export default function TopologyView({ admin }) {
   const [expanded, setExpanded] = useState(null) // rule_id
   const [hlNode, setHlNode] = useState(null) // highlighted node key
   const [drawerGroup, setDrawerGroup] = useState(null)
+  const [trend, setTrend] = useState(null) // {segs, initial} for SegTrendModal
+
+  const nodeNameOf = useCallback((id) => {
+    const n = (data?.nodes || []).find(x => x.id === id)
+    return n ? n.name : `#${id}`
+  }, [data])
+  const segDescriptor = useCallback((sg) => ({
+    from: sg.from_node_id,
+    to: sg.to_node_id,
+    target: sg.target || '',
+    label: sg.to_node_id === 0
+      ? `${nodeNameOf(sg.from_node_id)} → 出口 ${sg.target}`
+      : `${nodeNameOf(sg.from_node_id)} → ${nodeNameOf(sg.to_node_id)}`,
+  }), [nodeNameOf])
+  const openSegTrend = useCallback((c, segIdx) => {
+    const segs = (c.segments || []).map(segDescriptor)
+    if (!segs.length) return
+    let initial = segIdx ?? 0
+    if (segIdx === undefined) {
+      let worst = -1
+      ;(c.segments || []).forEach((sg, i) => {
+        if (sg.measured && sg.ewma_ms > worst) { worst = sg.ewma_ms; initial = i }
+      })
+    }
+    setTrend({ segs, initial })
+  }, [segDescriptor])
   const [probe, setProbe] = useState({}) // rule_id -> payload | 'loading'
   const [extraNodes, setExtraNodes] = useState([])
 
@@ -146,7 +173,7 @@ export default function TopologyView({ admin }) {
       <section className="card mb-[18px]">
         <div className="flex items-center gap-3 flex-wrap px-[22px] pt-4 pb-3">
           <div className="text-[17px] font-bold text-ink">网络拓扑</div>
-          <div className="text-[13px] text-ink-mut">线色 = 链 · 线宽 = 今日流量 · 红虚线 = 不通 · 线上数字 = 段延迟（采样趋势，非整链实测） · 点服务器或链看详情</div>
+          <div className="text-[13px] text-ink-mut">线色 = 链 · 线宽 = 今日流量 · 红虚线 = 不通 · 线上数字 = 段延迟（采样趋势，非整链实测） · 直连链走中转列下方通道 · 点服务器或链看详情</div>
           <span className="flex-1" />
           {admin && owners.length > 0 && (
             <select className="input-field !w-auto text-[13px]" value={userFilter} onChange={e => setUserFilter(e.target.value)}>
@@ -187,7 +214,8 @@ export default function TopologyView({ admin }) {
 
         {!isMobile && graphOpen && (
           <TopoGraph chains={visibleChains} nodes={data.nodes || []} hlNode={hlNode} setHlNode={setHlNode}
-            onSelectChain={(rid) => setExpanded(expanded === rid ? null : rid)} />
+            onSelectChain={(rid) => setExpanded(expanded === rid ? null : rid)}
+            onSegTrend={openSegTrend} />
         )}
         {isMobile && (
           <div className="px-[22px] pb-3 text-xs text-ink-mut">手机版不绘制拓扑图，请在下方链路一览里查看与管理线路组。</div>
@@ -243,7 +271,11 @@ export default function TopologyView({ admin }) {
                       {c.segments && c.segments.length > 0 && (
                         <span className="text-ink-mut">
                           {' · '}段质量：{c.segments.map((sg, i) => (
-                            <span key={i} className="mr-2">{sg.measured ? `${gradeMeta(sg.grade).label} ${Math.round(sg.ewma_ms)}ms` : sg.known ? gradeMeta(sg.grade).label : '未测'}</span>
+                            <button key={i} type="button" title="看这一段的延迟趋势"
+                              onClick={(e) => { e.stopPropagation(); openSegTrend(c, i) }}
+                              className="mr-2 underline decoration-dotted underline-offset-2 hover:text-[color:var(--brand-from)]">
+                              {sg.measured ? `${gradeMeta(sg.grade).label} ${Math.round(sg.ewma_ms)}ms` : sg.known ? gradeMeta(sg.grade).label : '未测'}
+                            </button>
                           ))}
                         </span>
                       )}
@@ -267,6 +299,11 @@ export default function TopologyView({ admin }) {
                         onClick={() => runProbe(c.rule_id)}>
                         {probe[c.rule_id] === 'loading' ? '实测中…' : '逐跳即时实测'}
                       </button>
+                      {c.segments && c.segments.length > 0 && (
+                        <button className="btn-secondary text-xs ml-2" onClick={() => openSegTrend(c)}>
+                          段延迟趋势
+                        </button>
+                      )}
                       {probe[c.rule_id] && probe[c.rule_id] !== 'loading' && (
                         <div className="text-[13px] text-ink-soft mt-2">
                           {probe[c.rule_id].hops?.length > 0 ? (
@@ -292,7 +329,7 @@ export default function TopologyView({ admin }) {
             )
           })}
           <div className="text-xs text-ink-mut leading-relaxed pt-3">
-            点链看逐跳（即时实测）；候选链分数为段分趋势口径，与逐跳实测不是同一口径，不混排。
+            点链看逐跳（即时实测）；点线上的延迟数字或「段延迟趋势」看该段近 48 小时的采样趋势。候选链分数为段分趋势口径，与逐跳实测不是同一口径，不混排。
           </div>
         </div>
       </section>
@@ -300,6 +337,10 @@ export default function TopologyView({ admin }) {
       {drawerGroup && (
         <LineGroupDrawer groupId={drawerGroup} admin={admin} nodes={pickerNodes}
           onClose={() => setDrawerGroup(null)} onChanged={load} />
+      )}
+      {trend && (
+        <SegTrendModal admin={admin} segs={trend.segs} initial={trend.initial}
+          onClose={() => setTrend(null)} />
       )}
     </div>
   )
@@ -314,7 +355,7 @@ function chainKeys(c) {
 // TopoGraph renders the three-column SVG curve graph. Node boxes are real
 // DOM elements (measured after layout); curves are drawn between measured
 // anchor points so the graph stays correct at any width.
-function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
+function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend }) {
   const wrapRef = useRef(null)
   const boxRefs = useRef(new Map())
   const [geom, setGeom] = useState({ w: 0, h: 0, pts: {} })
@@ -367,6 +408,72 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
     return { d: `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`, mx: (x1 + x2) / 2, my: (y1 + y2) / 2 }
   }
 
+  // Direct chains (entry → exit with no transit hop) drawn straight would
+  // run underneath the transit column's cards and get visually cut. They
+  // instead dive into a bypass channel below the transit stack: one lane
+  // per chain (ordered by entry height, so lanes nest instead of crossing),
+  // horizontal run in the card-free band under the transit cards, chip on
+  // the run. When the band would fall outside the canvas, the wrap grows
+  // extra bottom padding to fit it (see padExtra below).
+  const transitExtent = useMemo(() => {
+    let top = Infinity, bottom = 0, left = Infinity, right = 0, any = false
+    for (const it of transits) {
+      const p = geom.pts[it.key]
+      if (!p) continue
+      any = true
+      top = Math.min(top, p.y); bottom = Math.max(bottom, p.y + p.h)
+      left = Math.min(left, p.x); right = Math.max(right, p.x + p.w)
+    }
+    return any ? { top, bottom, left, right } : null
+  }, [geom, transits])
+
+  const directLanes = useMemo(() => {
+    const m = new Map()
+    if (!transitExtent) return m
+    const directs = chains.filter(c => chainKeys(c).length === 2)
+    const sorted = [...directs].sort((c1, c2) => {
+      const p1 = geom.pts[chainKeys(c1)[0]], p2 = geom.pts[chainKeys(c2)[0]]
+      return (p1?.cy ?? 0) - (p2?.cy ?? 0)
+    })
+    sorted.forEach((c, i) => m.set(c.rule_id, transitExtent.bottom + 18 + i * 16))
+    return m
+  }, [geom, transitExtent, chains])
+
+  const [padExtra, setPadExtra] = useState(0)
+  useEffect(() => {
+    if (!transitExtent || directLanes.size === 0 || geom.h === 0) {
+      if (padExtra !== 0) setPadExtra(0)
+      return
+    }
+    const lastLane = Math.max(...directLanes.values())
+    const contentH = geom.h - padExtra // cards are top-aligned: padding never moves them
+    const want = Math.max(0, Math.ceil(lastLane + 14 - contentH))
+    if (want !== padExtra) setPadExtra(want)
+  }, [geom, transitExtent, directLanes, padExtra])
+
+  const directPath = (a, b, laneY, ext) => {
+    if (!a || !b || !ext || laneY === undefined) return null
+    const x1 = a.x + a.w, y1 = a.cy, x2 = b.x, y2 = b.cy
+    const gx1 = ext.left - 12, gx2 = ext.right + 12
+    const d1 = Math.max(24, (gx1 - x1) / 2)
+    const d2 = Math.max(24, (x2 - gx2) / 2)
+    // Lanes are 16px apart but chips are ~22px tall: stagger alternate
+    // lanes' chips horizontally so neighbours don't stack on each other.
+    const laneIdx = Math.max(0, Math.round((laneY - ext.bottom - 18) / 16))
+    const stagger = (laneIdx % 2 === 0 ? -1 : 1) * Math.min(64, (gx2 - gx1) / 4)
+    return {
+      d: `M ${x1} ${y1} C ${x1 + d1} ${y1}, ${gx1 - d1} ${laneY}, ${gx1} ${laneY} L ${gx2} ${laneY} C ${gx2 + d2} ${laneY}, ${x2 - d2} ${y2}, ${x2} ${y2}`,
+      mx: (gx1 + gx2) / 2 + stagger, my: laneY,
+    }
+  }
+
+  const segGeom = (c, keys, i) => {
+    if (keys.length === 2 && directLanes.has(c.rule_id)) {
+      return directPath(geom.pts[keys[0]], geom.pts[keys[1]], directLanes.get(c.rule_id), transitExtent)
+    }
+    return segPath(geom.pts[keys[i]], geom.pts[keys[i + 1]])
+  }
+
   const renderColumn = (items, label) => (
     <div className="flex flex-col gap-3 min-w-[150px] max-w-[220px] flex-1">
       <div className="text-[12px] font-bold text-ink-mut text-center tracking-wide">{label}</div>
@@ -377,7 +484,7 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
           <div key={it.key}
             ref={el => { if (el) boxRefs.current.set(it.key, el); else boxRefs.current.delete(it.key) }}
             onClick={() => setHlNode(active ? null : it.key)}
-            className={`relative cursor-pointer rounded-[14px] border-[1.5px] px-3 py-2.5 bg-surface ${off ? 'border-rose-500/70' : active ? 'border-[color:var(--brand-from)]' : 'border-line hover:border-[color:var(--brand-from)]'}`}>
+            className={`relative pointer-events-auto cursor-pointer rounded-[14px] border-[1.5px] px-3 py-2.5 bg-surface ${off ? 'border-rose-500/70' : active ? 'border-[color:var(--brand-from)]' : 'border-line hover:border-[color:var(--brand-from)]'}`}>
             <div className="text-[13.5px] font-semibold text-ink truncate" title={it.name}>{it.name}</div>
             <div className={`text-xs font-semibold ${off ? 'text-rose-500' : 'text-emerald-500'}`}>{it.sub || (off ? '离线' : '在线')}</div>
           </div>
@@ -387,13 +494,13 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
   )
 
   return (
-    <div ref={wrapRef} className="relative mx-[22px] mb-5 rounded-2xl border-[1.5px] border-line-soft bg-raised/50 px-5 py-4 overflow-hidden">
+    <div ref={wrapRef} style={{ paddingBottom: 16 + padExtra }} className="relative mx-[22px] mb-5 rounded-2xl border-[1.5px] border-line-soft bg-raised/50 px-5 pt-4 overflow-hidden">
       <svg className="absolute inset-0 pointer-events-none" width={geom.w} height={geom.h} viewBox={`0 0 ${geom.w} ${geom.h}`}>
         {chains.map(c => {
           const keys = chainKeys(c)
           const dim = hlNode && !keys.includes(hlNode)
           return keys.slice(0, -1).map((k, i) => {
-            const p = segPath(geom.pts[k], geom.pts[keys[i + 1]])
+            const p = segGeom(c, keys, i)
             if (!p) return null
             const seg = (c.segments || [])[i]
             const down = seg?.grade === 'down'
@@ -411,7 +518,7 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
       {chains.map(c => {
         const keys = chainKeys(c)
         return keys.slice(0, -1).map((k, i) => {
-          const p = segPath(geom.pts[k], geom.pts[keys[i + 1]])
+          const p = segGeom(c, keys, i)
           const seg = (c.segments || [])[i]
           if (!p || !seg) return null
           const meta = gradeMeta(seg.grade)
@@ -423,15 +530,19 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain }) {
           const hex = GRADE_HEX[seg.grade]
           const measured = seg.measured && seg.ewma_ms > 0
           return (
-            <span key={`chip-${c.rule_id}-${i}`}
-              className="absolute pointer-events-none px-2 py-[2px] rounded-full border-[1.5px] bg-surface text-[11px] font-bold text-ink-soft"
+            <button key={`chip-${c.rule_id}-${i}`} type="button" title="看这一段的延迟趋势"
+              onClick={(e) => { e.stopPropagation(); onSegTrend && onSegTrend(c, i) }}
+              className="absolute px-2 py-[2px] rounded-full border-[1.5px] bg-surface text-[11px] font-bold text-ink-soft cursor-pointer hover:brightness-110"
               style={{ left: p.mx, top: p.my, transform: 'translate(-50%,-50%)', borderColor: seg.grade === 'down' ? '#c0453e' : hex, color: measured ? hex : undefined }}>
               {measured ? `${Math.round(seg.ewma_ms)} ms` : seg.known ? meta.label : '未测'}
-            </span>
+            </button>
           )
         })
       })}
-      <div className="relative flex justify-between gap-6">
+      {/* pointer-events-none on the column layer: it spans the whole graph
+          (including the bypass band), and must not swallow clicks meant for
+          the segment chips underneath; the cards re-enable events. */}
+      <div className="relative flex justify-between gap-6 pointer-events-none">
         {renderColumn(entries, '入口')}
         {renderColumn(transits, '中转')}
         {renderColumn(exits, '出口')}

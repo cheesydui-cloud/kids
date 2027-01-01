@@ -756,6 +756,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/node-roles", s.apiSetNodeRoles)
 
 			r.Get("/topology", func(w http.ResponseWriter, req *http.Request) { s.apiTopology(w, req, true) })
+			r.Get("/topology/segment-history", func(w http.ResponseWriter, req *http.Request) { s.apiSegmentHistory(w, req, true) })
 			r.Post("/line-groups", func(w http.ResponseWriter, req *http.Request) { s.apiCreateLineGroup(w, req, true) })
 			r.Get("/line-groups/{id}", func(w http.ResponseWriter, req *http.Request) { s.apiGetLineGroup(w, req, true) })
 			r.Post("/line-groups/{id}/update", func(w http.ResponseWriter, req *http.Request) { s.apiUpdateLineGroup(w, req, true) })
@@ -876,6 +877,7 @@ func (s *Server) Router() http.Handler {
 			r.Get("/my/docs", s.apiMyDocs)
 			r.Get("/my/docs/{id}", s.apiMyGetDoc)
 			r.Get("/my/topology", func(w http.ResponseWriter, req *http.Request) { s.apiTopology(w, req, false) })
+			r.Get("/my/topology/segment-history", func(w http.ResponseWriter, req *http.Request) { s.apiSegmentHistory(w, req, false) })
 			r.Post("/my/line-groups", func(w http.ResponseWriter, req *http.Request) { s.apiCreateLineGroup(w, req, false) })
 			r.Get("/my/line-groups/{id}", func(w http.ResponseWriter, req *http.Request) { s.apiGetLineGroup(w, req, false) })
 			r.Post("/my/line-groups/{id}/update", func(w http.ResponseWriter, req *http.Request) { s.apiUpdateLineGroup(w, req, false) })

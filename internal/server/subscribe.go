@@ -605,15 +605,16 @@ func (s *Server) apiMySubscribe(w http.ResponseWriter, r *http.Request) {
 		reason = u.DisableReason.String
 	}
 	jsonOK(w, map[string]any{
-		"token":      token,
-		"uri_url":    uriURL,
-		"clash_url":  clashURL,
-		"mihomo_url": mihomoURL,
-		"items":      p.Items,
-		"skipped":    p.Skipped,
-		"rules":      s.userSubRules(u, p),
-		"daily":      daily,
-		"requests":   requests,
+		"token":                 token,
+		"user_topology_enabled": s.userTopologyEnabled(),
+		"uri_url":               uriURL,
+		"clash_url":             clashURL,
+		"mihomo_url":            mihomoURL,
+		"items":                 p.Items,
+		"skipped":               p.Skipped,
+		"rules":                 s.userSubRules(u, p),
+		"daily":                 daily,
+		"requests":              requests,
 		"account": map[string]any{
 			"username":                 u.Username,
 			"disabled":                 u.Disabled,

@@ -280,11 +280,11 @@ export default function MySubscribe() {
   return (
     <Layout>
       <div className="sub-page">
-        <UserPortalHead title="我的订阅" extra={(
+        <UserPortalHead title="我的订阅" extra={data?.user_topology_enabled !== false ? (
           <Link to="/my/topology" className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border-[1.5px] border-line text-[13px] font-semibold text-ink-soft hover:border-[color:var(--brand-from)] hover:text-[color:var(--brand-from)]">
             网络拓扑
           </Link>
-        )} />
+        ) : null} />
 
         {account.disabled && (
           <div className="mb-4 px-4 py-3 bg-transparent border-[1.5px] border-rose-500/40 rounded-xl text-rose-700 dark:text-rose-300 text-sm font-medium">

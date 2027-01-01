@@ -37,6 +37,14 @@ type autoswitchConfig struct {
 	MaxChains     int
 	RatePerMin    int
 	RatePerHour   int
+	// Segment degradation alerts (v0.26.2): independent of the master
+	// switch above — the sampler always runs, so a segment that stays
+	// congested/down for SegAlertCycles consecutive cycles raises one
+	// alert through the node-alert channels, at most once per
+	// SegAlertCooldownS per segment.
+	SegAlertEnabled   bool
+	SegAlertCycles    int
+	SegAlertCooldownS int
 }
 
 func (s *Server) autoswitchCfg() autoswitchConfig {
@@ -61,16 +69,19 @@ func (s *Server) autoswitchCfg() autoswitchConfig {
 		return n
 	}
 	return autoswitchConfig{
-		Enabled:       get("autoswitch_enabled", "") == "1",
-		IntervalS:     atoi("autoswitch_probe_interval_s", 30, 15, 120),
-		Margin:        atoi("autoswitch_margin", 15, 1, 100),
-		ConfirmCycles: atoi("autoswitch_confirm_cycles", 3, 1, 20),
-		MinDwellS:     atoi("autoswitch_min_dwell_s", 600, 0, 86400),
-		CooldownS:     atoi("autoswitch_cooldown_s", 600, 0, 86400),
-		HardCooldownS: atoi("autoswitch_hard_cooldown_s", 120, 0, 3600),
-		MaxChains:     atoi("autoswitch_max_chains", 5, 2, 20),
-		RatePerMin:    atoi("autoswitch_rate_per_min", 5, 1, 600),
-		RatePerHour:   atoi("autoswitch_rate_per_hour", 30, 1, 10000),
+		Enabled:           get("autoswitch_enabled", "") == "1",
+		IntervalS:         atoi("autoswitch_probe_interval_s", 30, 15, 120),
+		Margin:            atoi("autoswitch_margin", 15, 1, 100),
+		ConfirmCycles:     atoi("autoswitch_confirm_cycles", 3, 1, 20),
+		MinDwellS:         atoi("autoswitch_min_dwell_s", 600, 0, 86400),
+		CooldownS:         atoi("autoswitch_cooldown_s", 600, 0, 86400),
+		HardCooldownS:     atoi("autoswitch_hard_cooldown_s", 120, 0, 3600),
+		MaxChains:         atoi("autoswitch_max_chains", 5, 2, 20),
+		RatePerMin:        atoi("autoswitch_rate_per_min", 5, 1, 600),
+		RatePerHour:       atoi("autoswitch_rate_per_hour", 30, 1, 10000),
+		SegAlertEnabled:   get("seg_alert_enabled", "1") != "0",
+		SegAlertCycles:    atoi("seg_alert_cycles", 3, 1, 20),
+		SegAlertCooldownS: atoi("seg_alert_cooldown_s", 3600, 60, 86400),
 	}
 }
 
@@ -227,28 +238,42 @@ type histAcc struct {
 // autoswitchRuntime holds everything that must not survive a restart as
 // fact: sample windows (fail rate restarts with the process), suppression
 // reasons, alert latches and the sampling rotation cursor.
+// segAlertState tracks one deployed segment's degradation-alert progress:
+// consecutive bad (congested/down) cycles, when the bad streak started, and
+// when the last alert went out (cooldown + recovery bookkeeping).
+type segAlertState struct {
+	badCycles int
+	since     int64
+	alerted   bool
+	alertedAt int64
+}
+
 type autoswitchRuntime struct {
-	mu        sync.Mutex
-	windows   map[segRef]*segWindow
-	groups    map[int64]*aswGroupState
-	locks     map[int64]*sync.Mutex
-	alerted   map[string]bool
-	retestAt  map[int64]int64
-	hist      map[segRef]*histAcc
-	histBuck  int64
-	lastCycle int64
-	cursor    int
-	startedAt int64
+	mu           sync.Mutex
+	windows      map[segRef]*segWindow
+	groups       map[int64]*aswGroupState
+	locks        map[int64]*sync.Mutex
+	alerted      map[string]bool
+	retestAt     map[int64]int64
+	hist         map[segRef]*histAcc
+	histBuck     int64
+	lastCycle    int64
+	cursor       int
+	startedAt    int64
+	segAlerts    map[segRef]*segAlertState
+	groupAlertAt map[int64]int64
 }
 
 func newAutoswitchRuntime() *autoswitchRuntime {
 	return &autoswitchRuntime{
-		windows:  map[segRef]*segWindow{},
-		groups:   map[int64]*aswGroupState{},
-		locks:    map[int64]*sync.Mutex{},
-		alerted:  map[string]bool{},
-		retestAt: map[int64]int64{},
-		hist:     map[segRef]*histAcc{},
+		windows:      map[segRef]*segWindow{},
+		groups:       map[int64]*aswGroupState{},
+		locks:        map[int64]*sync.Mutex{},
+		alerted:      map[string]bool{},
+		retestAt:     map[int64]int64{},
+		hist:         map[segRef]*histAcc{},
+		segAlerts:    map[segRef]*segAlertState{},
+		groupAlertAt: map[int64]int64{},
 	}
 }
 
@@ -812,6 +837,7 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 	// same deduped sampler, so widening the scope does not widen the
 	// per-round probe budget machinery.
 	segSet := map[segRef]bool{}
+	segGroups := map[segRef][]int64{}
 	for _, g := range groups {
 		r := rules[g.ID]
 		if r == nil || r.Proto == "udp" {
@@ -828,9 +854,11 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 			}
 			for _, key := range chainSegments(r, hops) {
 				segSet[key] = true
+				segGroups[key] = append(segGroups[key], g.ID)
 			}
 		}
 	}
+	deployedSegs := map[segRef]bool{}
 	for _, r := range allRules {
 		if r.Disabled || r.Proto == "udp" {
 			continue
@@ -845,6 +873,7 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 		}
 		for _, key := range chainSegments(r, hopInputs) {
 			segSet[key] = true
+			deployedSegs[key] = true
 		}
 	}
 	keys := make([]segRef, 0, len(segSet))
@@ -891,6 +920,14 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 		wg.Wait()
 	}
 	s.flushSegHist()
+
+	// 2b) Segment degradation alerts run off the same fresh samples and,
+	// like the sampler, are NOT gated by the master switch: a segment that
+	// stays bad raises one alert even when auto-switching is off.
+	for k := range coveredSegs {
+		deployedSegs[k] = true
+	}
+	s.segAlertScan(cfg, now, nodeByID, deployedSegs, segGroups)
 
 	// 3) Decisions are the only gated part: with the master switch off the
 	// round ends here — samples and scores are fresh, nothing is decided
@@ -1213,6 +1250,13 @@ func (s *Server) sendLineGroupAlert(event string, g *db.LineGroup, r *db.Rule, d
 	if webhook == "" && (token == "" || chat == "") {
 		return
 	}
+	// Stamp the group's last alert time: segment degradation alerts for
+	// segments of this group stand down while a group alert is fresh, so
+	// one incident doesn't reach the admin twice.
+	rt := s.asw()
+	rt.mu.Lock()
+	rt.groupAlertAt[g.ID] = time.Now().Unix()
+	rt.mu.Unlock()
 	name := g.Name
 	if name == "" {
 		name = r.Name
@@ -1229,6 +1273,140 @@ func (s *Server) sendLineGroupAlert(event string, g *db.LineGroup, r *db.Rule, d
 	defer cancel()
 	if err := postNodeAlerts(ctx, webhook, token, chat, []nodeAlert{ev}); err != nil {
 		log.Printf("autoswitch: alert %s group %d: %v", event, g.ID, err)
+	}
+}
+
+// --- segment degradation alerts -------------------------------------------
+
+// segLabel renders a segment the way an admin thinks about it:
+// "入口 → 中转" for a node pair, "中转 → 出口 host:port" for the exit leg.
+func (s *Server) segLabel(key segRef, nodes map[int64]*db.Node) string {
+	name := func(id int64) string {
+		if n := nodes[id]; n != nil && n.Name != "" {
+			return n.Name
+		}
+		return fmt.Sprintf("节点 %d", id)
+	}
+	if key.exitLeg() {
+		return fmt.Sprintf("%s → 出口 %s", name(key.From), key.Target)
+	}
+	return fmt.Sprintf("%s → %s", name(key.From), name(key.To))
+}
+
+// segAlertScan runs once per sampling cycle over the deployed segments.
+// A segment graded congested or down for SegAlertCycles consecutive cycles
+// raises exactly one alert (then cools down for SegAlertCooldownS); when it
+// measurably recovers, one recovery alert follows. Segments covered by a
+// fresh group-level alert stand down — the group alert already told the
+// admin about the same incident. State is in-memory (like the group alert
+// latch): a panel restart may re-alert an ongoing incident once.
+func (s *Server) segAlertScan(cfg autoswitchConfig, now int64, nodes map[int64]*db.Node, deployed map[segRef]bool, segGroups map[segRef][]int64) {
+	rt := s.asw()
+	rt.mu.Lock()
+	for key := range rt.segAlerts {
+		if !deployed[key] || !cfg.SegAlertEnabled {
+			delete(rt.segAlerts, key)
+		}
+	}
+	rt.mu.Unlock()
+	if !cfg.SegAlertEnabled {
+		return
+	}
+	for key := range deployed {
+		q, _ := db.GetSegQuality(s.DB, key.From, key.To, key.Target)
+		fromDown := s.engineNodeDown(nodes[key.From], now)
+		toDown := false
+		if !key.exitLeg() {
+			toDown = s.engineNodeDown(nodes[key.To], now)
+		}
+		score, known, hard := segScoreOf(q, fromDown, toDown)
+		grade := ""
+		if known {
+			grade = gradeOf(score)
+			if hard {
+				grade = "down"
+			}
+		}
+		bad := grade == "congested" || grade == "down"
+
+		rt.mu.Lock()
+		st := rt.segAlerts[key]
+		if st == nil {
+			st = &segAlertState{}
+			rt.segAlerts[key] = st
+		}
+		var fire, recovered bool
+		var since int64
+		if bad {
+			if st.badCycles == 0 {
+				st.since = now
+			}
+			st.badCycles++
+			since = st.since
+			if st.badCycles >= cfg.SegAlertCycles && (!st.alerted || now-st.alertedAt >= int64(cfg.SegAlertCooldownS)) {
+				covered := false
+				for _, gid := range segGroups[key] {
+					if at := rt.groupAlertAt[gid]; at > 0 && now-at < int64(cfg.SegAlertCooldownS) {
+						covered = true
+					}
+				}
+				if !covered {
+					fire = true
+					st.alerted = true
+					st.alertedAt = now
+				}
+			}
+		} else {
+			if st.alerted && known {
+				recovered = true
+			}
+			st.badCycles = 0
+			st.alerted = false
+			st.since = 0
+		}
+		rt.mu.Unlock()
+
+		if fire {
+			label := s.segLabel(key, nodes)
+			mins := maxInt(1, int((now-since)/60))
+			var detail string
+			if grade == "down" {
+				detail = fmt.Sprintf("%s 持续不通：探测失败率 %d%%，已持续约 %d 分钟", label, int(q.FailRate*100), mins)
+			} else {
+				detail = fmt.Sprintf("%s 持续拥挤：当前延迟 %dms（基线 %dms），失败率 %d%%，已持续约 %d 分钟",
+					label, int(q.EwmaMs), int(q.BaselineMs), int(q.FailRate*100), mins)
+			}
+			s.sendSegAlert("seg_degraded", key, detail)
+		}
+		if recovered {
+			label := s.segLabel(key, nodes)
+			detail := fmt.Sprintf("%s 已恢复正常", label)
+			if q != nil && q.EwmaMs > 0 {
+				detail = fmt.Sprintf("%s 已恢复正常：当前延迟 %dms，失败率 %d%%", label, int(q.EwmaMs), int(q.FailRate*100))
+			}
+			s.sendSegAlert("seg_recovered", key, detail)
+		}
+	}
+}
+
+// sendSegAlert posts one segment event through the node-alert channels,
+// with the same settings and guarded transport as group alerts.
+func (s *Server) sendSegAlert(event string, key segRef, detail string) {
+	webhook, _ := db.GetSetting(s.DB, "alert_webhook_url")
+	token, _ := db.GetSettingSecret(s.DB, "alert_telegram_bot_token")
+	chat, _ := db.GetSetting(s.DB, "alert_telegram_chat_id")
+	webhook = strings.TrimSpace(webhook)
+	token = strings.TrimSpace(token)
+	chat = strings.TrimSpace(chat)
+	if webhook == "" && (token == "" || chat == "") {
+		return
+	}
+	ev := nodeAlert{Event: event, NodeID: key.From, Detail: detail, At: time.Now().Unix()}
+	ev.Text = ev.text()
+	ctx, cancel := context.WithTimeout(context.Background(), nodeAlertHTTPTimeout*2)
+	defer cancel()
+	if err := postNodeAlerts(ctx, webhook, token, chat, []nodeAlert{ev}); err != nil {
+		log.Printf("autoswitch: seg alert %s %v: %v", event, key, err)
 	}
 }
 
@@ -1304,23 +1482,38 @@ func maxInt(a, b int) int {
 
 // --- settings surface ---------------------------------------------------------
 
+// userTopologyEnabled reports whether non-admin users may see the network
+// topology (portal entry, page and API). Default on: the setting only
+// disables it when explicitly stored as "0". The admin side is never gated.
+func (s *Server) userTopologyEnabled() bool {
+	v, _ := db.GetSetting(s.DB, "user_topology_enabled")
+	return v != "0"
+}
+
 type autoswitchSettingsIn struct {
-	Enabled       *bool `json:"enabled"`
-	IntervalS     *int  `json:"probe_interval_s"`
-	Margin        *int  `json:"margin"`
-	ConfirmCycles *int  `json:"confirm_cycles"`
-	MinDwellS     *int  `json:"min_dwell_s"`
-	CooldownS     *int  `json:"cooldown_s"`
-	HardCooldownS *int  `json:"hard_cooldown_s"`
-	MaxChains     *int  `json:"max_chains"`
-	RatePerMin    *int  `json:"rate_per_min"`
-	RatePerHour   *int  `json:"rate_per_hour"`
+	Enabled             *bool `json:"enabled"`
+	UserTopologyEnabled *bool `json:"user_topology_enabled"`
+	SegAlertEnabled     *bool `json:"seg_alert_enabled"`
+	SegAlertCycles      *int  `json:"seg_alert_cycles"`
+	SegAlertCooldownS   *int  `json:"seg_alert_cooldown_s"`
+	IntervalS           *int  `json:"probe_interval_s"`
+	Margin              *int  `json:"margin"`
+	ConfirmCycles       *int  `json:"confirm_cycles"`
+	MinDwellS           *int  `json:"min_dwell_s"`
+	CooldownS           *int  `json:"cooldown_s"`
+	HardCooldownS       *int  `json:"hard_cooldown_s"`
+	MaxChains           *int  `json:"max_chains"`
+	RatePerMin          *int  `json:"rate_per_min"`
+	RatePerHour         *int  `json:"rate_per_hour"`
 }
 
 func (s *Server) autoswitchSettingsView() map[string]any {
 	c := s.autoswitchCfg()
 	return map[string]any{
-		"enabled": c.Enabled, "probe_interval_s": c.IntervalS, "margin": c.Margin,
+		"enabled": c.Enabled, "user_topology_enabled": s.userTopologyEnabled(),
+		"seg_alert_enabled": c.SegAlertEnabled, "seg_alert_cycles": c.SegAlertCycles,
+		"seg_alert_cooldown_s": c.SegAlertCooldownS,
+		"probe_interval_s":     c.IntervalS, "margin": c.Margin,
 		"confirm_cycles": c.ConfirmCycles, "min_dwell_s": c.MinDwellS,
 		"cooldown_s": c.CooldownS, "hard_cooldown_s": c.HardCooldownS,
 		"max_chains": c.MaxChains, "rate_per_min": c.RatePerMin, "rate_per_hour": c.RatePerHour,
@@ -1346,6 +1539,24 @@ func (s *Server) saveAutoswitchSettings(in *autoswitchSettingsIn) error {
 			return err
 		}
 	}
+	if in.UserTopologyEnabled != nil {
+		v := "0"
+		if *in.UserTopologyEnabled {
+			v = "1"
+		}
+		if err := db.SetSetting(s.DB, "user_topology_enabled", v); err != nil {
+			return err
+		}
+	}
+	if in.SegAlertEnabled != nil {
+		v := "0"
+		if *in.SegAlertEnabled {
+			v = "1"
+		}
+		if err := db.SetSetting(s.DB, "seg_alert_enabled", v); err != nil {
+			return err
+		}
+	}
 	fields := []struct {
 		name string
 		key  string
@@ -1362,6 +1573,8 @@ func (s *Server) saveAutoswitchSettings(in *autoswitchSettingsIn) error {
 		{"每组候选上限", "autoswitch_max_chains", in.MaxChains, 2, 20},
 		{"每分钟全局切换上限", "autoswitch_rate_per_min", in.RatePerMin, 1, 600},
 		{"每小时全局切换上限", "autoswitch_rate_per_hour", in.RatePerHour, 1, 10000},
+		{"段报警连续周期", "seg_alert_cycles", in.SegAlertCycles, 1, 20},
+		{"段报警冷却秒数", "seg_alert_cooldown_s", in.SegAlertCooldownS, 60, 86400},
 	}
 	for _, f := range fields {
 		if f.val == nil {
