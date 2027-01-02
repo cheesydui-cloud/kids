@@ -18,6 +18,7 @@ import { UserCardModal } from '../../components/UserCardModal'
 import { buildUserCardText, loadPanelBranding } from '../../lib/userCard'
 import { QRCodeButton } from '../../components/QRCodeModal'
 import { HealthDot } from '../../components/HealthDot'
+import TopologyView from '../../components/TopologyView'
 
 // Cap concurrent probe-chain calls for 「测试全部」 (each request fans out hops).
 const detailProbeLimit = createLimiter(6)
@@ -217,6 +218,7 @@ export default function UserDetail() {
     )
   }
   tabs.push({ id: 'rules', label: '规则', count: rules.length })
+  tabs.push({ id: 'topology', label: '拓扑' })
 
   // If role changes mid-session, fall back to overview rather than rendering empty.
   const activeTab = tabs.some(t => t.id === tab) ? tab : 'overview'
@@ -586,6 +588,10 @@ export default function UserDetail() {
             </TableBox>
           ) : <Empty title="该用户尚无规则" desc="可点击右上角「替用户创建规则」。" />}
         </SectionCard>
+      )}
+
+      {activeTab === 'topology' && (
+        <TopologyView admin lockedUserId={Number(id)} />
       )}
 
       <RuleFormModal

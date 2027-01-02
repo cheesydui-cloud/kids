@@ -22,7 +22,7 @@ const EMPTY = { node_id: '', owner_id: 0, name: '', proto: 'tcp', exit: '', exit
    browser, so the modal only deals in host:port here; the rules page
    resolves the relay URI client-side. Admin callers omit the prop and keep the
    plain host:port box. */
-export function RuleFormModal({ open, onClose, title, submitLabel = '保存', nodes = [], landingNodes, bindings = [], initial, onSubmit, onAddProxyURI, showStack = true, users }) {
+export function RuleFormModal({ open, onClose, title, submitLabel = '保存', nodes = [], landingNodes, bindings = [], initial, onSubmit, onAddProxyURI, showStack = true, users, pathPrefill = false }) {
   const [form, setForm] = useState(EMPTY)
   const [loading, setLoading] = useState(false)
   const toast = useToast()
@@ -234,6 +234,12 @@ export function RuleFormModal({ open, onClose, title, submitLabel = '保存', no
             groups={groups || undefined}
             options={groups ? undefined : entryOptions}
           />
+          {pathPrefill && (
+            <>
+              <label className="fl"></label>
+              <div className="text-xs text-ink-mut">路径由拓扑拖拽预填；协议、转发模式为表单默认，其余请按需填写。</div>
+            </>
+          )}
           {viaLevels.map(({ level, cands, chosen, mustVia }) => (
             <Fragment key={level}>
               <label className="fl">{level === 0 ? '线路层' : `线路层 ${level + 1}`}</label>

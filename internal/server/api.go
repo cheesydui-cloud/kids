@@ -2551,6 +2551,10 @@ func (s *Server) apiCreateRule(w http.ResponseWriter, r *http.Request) {
 		// EntryFamily selects the entry endpoint's IP family: "v4" (default),
 		// "v6", or "both". Empty defaults to "v4".
 		EntryFamily string `json:"entry_family"`
+		// Via marks the request's origin surface ("topology-drag" when the
+		// change came from a topology drag); it only lands in the audit
+		// detail and never changes validation.
+		Via string `json:"via"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -2915,6 +2919,10 @@ func (s *Server) apiUpdateRule(w http.ResponseWriter, r *http.Request) {
 		// EntryFamily selects the entry endpoint's IP family: "v4" (default),
 		// "v6", or "both". Empty defaults to "v4".
 		EntryFamily string `json:"entry_family"`
+		// Via marks the request's origin surface ("topology-drag" when the
+		// change came from a topology drag); it only lands in the audit
+		// detail and never changes validation.
+		Via string `json:"via"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -3050,7 +3058,11 @@ func (s *Server) apiUpdateRule(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	db.WriteAudit(s.DB, u.ID, "rule.save", strconv.FormatInt(id, 10), name)
+	auditDetail := name
+	if body.Via == "topology-drag" {
+		auditDetail = name + " · via=topology-drag"
+	}
+	db.WriteAudit(s.DB, u.ID, "rule.save", strconv.FormatInt(id, 10), auditDetail)
 	s.apiDispatchFanout(affected)
 	jsonOK(w, map[string]any{"ok": true, "entry": entry, "entry_v6": entryV6})
 }

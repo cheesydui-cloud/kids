@@ -829,6 +829,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/rules/{id}/toggle", s.apiToggleRule)
 			r.Delete("/rules/{id}", s.apiDeleteRule)
 			r.Post("/rules/{id}/hops/{pos}/reallocate", s.apiReallocateRuleHop)
+			r.Post("/rules/{id}/rewire/preview", s.apiRewirePreview)
 
 			r.Get("/users/{id}", s.apiGetUser)
 			r.Post("/users", s.apiCreateUser)

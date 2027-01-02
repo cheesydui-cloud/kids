@@ -501,6 +501,8 @@ func (s *Server) apiSwitchLineGroup(w http.ResponseWriter, r *http.Request, admi
 	}
 	var body struct {
 		ChainID int64 `json:"chain_id"`
+		// Via marks a topology-drag origin; audit-only, like rule.save.
+		Via string `json:"via"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式不正确")
@@ -514,6 +516,12 @@ func (s *Server) apiSwitchLineGroup(w http.ResponseWriter, r *http.Request, admi
 		}
 		jsonErr(w, code, err.Error())
 		return
+	}
+	if body.Via == "topology-drag" {
+		if u := userFromCtx(r.Context()); u != nil {
+			db.WriteAudit(s.DB, u.ID, "linegroup.switch", strconv.FormatInt(g.ID, 10),
+				fmt.Sprintf("切至候选 %d · via=topology-drag", body.ChainID))
+		}
 	}
 	nodeByID, userByID, segCache, _ := s.lgContext()
 	v, verr := s.buildLGView(g, nodeByID, userByID, segCache)
@@ -808,6 +816,21 @@ type topoChainView struct {
 	GroupID     *int64        `json:"group_id"`
 	Hops        []topoHop     `json:"hops"`
 	Segments    []segEvalView `json:"segments"`
+	// ViaNodeIDs is the rule's logical middle-layer path (drag-rewire
+	// operates on logical legs, not the expanded physical hops).
+	ViaNodeIDs []int64 `json:"via_node_ids"`
+	// Draggable reports whether the physical hop sequence is exactly the
+	// logical path (entry + vias): only then does every graph segment map
+	// to one logical leg and segment dragging is well-defined. Composite
+	// chains (a logical node expanding to several physical hops) stay
+	// form-only this phase.
+	Draggable       bool `json:"draggable"`
+	EntryListenPort int  `json:"entry_listen_port"`
+	// OwnerGrants (admin payload only) lists the node IDs the chain's
+	// owner is granted, when the owner is a regular user; nil means no
+	// grant restriction (admin-owned or ownerless rule). The topology
+	// drag pre-judgement mirrors the server-side grant check with it.
+	OwnerGrants []int64 `json:"owner_grants"`
 }
 
 type topoHop struct {
@@ -844,6 +867,16 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 	if err != nil {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	// Admin-only drag support data: per-user granted node sets for the
+	// topology drag pre-judgement (owner_grants on each chain).
+	grantsByUser := map[int64][]int64{}
+	if admin {
+		if grants, gerr := db.ListAllGrants(s.DB); gerr == nil {
+			for _, g := range grants {
+				grantsByUser[g.UserID] = append(grantsByUser[g.UserID], g.NodeID)
+			}
+		}
 	}
 	var rules []*db.Rule
 	if ownerFilter != nil {
@@ -884,12 +917,24 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 			ExitCountry: sharedGeo.countryForHost(rule.ExitHost),
 			RecentBytes: s.Hub.RuleRecentBytes(rule.ID),
 			Status:      "unknown", Segments: []segEvalView{}, Hops: []topoHop{},
+			ViaNodeIDs: append([]int64{}, rule.ViaNodeIDs...), EntryListenPort: rule.EntryListenPort,
+		}
+		if tv.ViaNodeIDs == nil {
+			tv.ViaNodeIDs = []int64{}
 		}
 		if rule.OwnerID.Valid {
 			oid := rule.OwnerID.Int64
 			tv.OwnerID = &oid
 			if u := userByID[oid]; u != nil {
 				tv.OwnerName = u.Username
+				// Grant restriction applies only to regular users (the
+				// same caliber as the rule-edit and switch paths).
+				if admin && u.Role == "user" {
+					tv.OwnerGrants = append([]int64{}, grantsByUser[oid]...)
+					if tv.OwnerGrants == nil {
+						tv.OwnerGrants = []int64{}
+					}
+				}
 			}
 		}
 		if g := groupByRule[rule.ID]; g != nil {
@@ -897,6 +942,19 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 		}
 		hops, herr := db.ListRuleHops(s.DB, rule.ID)
 		if herr == nil {
+			// Draggable iff the expanded physical hops are exactly the
+			// logical path (entry + vias) — see topoChainView.Draggable.
+			logical := append([]int64{rule.NodeID}, rule.ViaNodeIDs...)
+			if len(hops) == len(logical) {
+				same := true
+				for i, h := range hops {
+					if h.NodeID != logical[i] {
+						same = false
+						break
+					}
+				}
+				tv.Draggable = same
+			}
 			hopInputs := make([]db.HopInput, 0, len(hops))
 			anyDown := false
 			for _, h := range hops {
@@ -1016,13 +1074,18 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 		if !admin && !referenced[n.ID] {
 			continue
 		}
-		nodeViews = append(nodeViews, map[string]any{
+		nv := map[string]any{
 			"id": n.ID, "name": n.Name, "online": !s.engineNodeDown(n, now),
 			"disabled": n.Disabled, "node_type": n.NodeType,
 			"country": countryOfNode(n.ID),
-		})
+		}
+		if admin {
+			// Drag pre-judgement needs node roles (via-bit check).
+			nv["roles"] = n.Roles
+		}
+		nodeViews = append(nodeViews, nv)
 	}
-	jsonOK(w, map[string]any{
+	resp := map[string]any{
 		"nodes":  nodeViews,
 		"chains": chainsOut,
 		"groups": groupViews,
@@ -1032,5 +1095,18 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 			"down": summary["down"], "unknown": summary["unknown"],
 		},
 		"autoswitch_enabled": s.autoswitchCfg().Enabled,
-	})
+	}
+	if admin {
+		// Binding edges (node-pair level) for the drag legality
+		// pre-judgement; the server-side checks stay authoritative.
+		edges, berr := db.ListAllNodeBindings(s.DB)
+		if berr == nil {
+			bl := make([]map[string]any, 0, len(edges))
+			for _, e := range edges {
+				bl = append(bl, map[string]any{"from": e.UpstreamNodeID, "to": e.DownstreamNodeID})
+			}
+			resp["bindings"] = bl
+		}
+	}
+	jsonOK(w, resp)
 }
