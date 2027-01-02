@@ -68,6 +68,7 @@ type Hub struct {
 	mu           sync.RWMutex
 	conns        map[int64]*agentConn
 	speedCache   *speedCache
+	rateWin      *ruleRateWindow
 	counterSnaps counterSnapCache
 
 	// upgradeMu guards upgradeInFlight, the per-node upgrade
@@ -80,7 +81,7 @@ type Hub struct {
 }
 
 func NewHub(d *sql.DB) *Hub {
-	return &Hub{DB: d, conns: make(map[int64]*agentConn), speedCache: newSpeedCache(), upgradeInFlight: make(map[int64]bool)}
+	return &Hub{DB: d, conns: make(map[int64]*agentConn), speedCache: newSpeedCache(), rateWin: newRuleRateWindow(), upgradeInFlight: make(map[int64]bool)}
 }
 
 // beginNodeUpgrade claims nodeID's upgrade slot, reporting false when

@@ -38,6 +38,19 @@ const STATUS_META = {
   unknown: { label: '未知', color: 'gray' },
 }
 
+// Flag renders the small bundled flag image for an ISO country code.
+// Bundled SVGs (not emoji: Windows cannot render emoji flags). A missing
+// code or a failed load renders nothing — never a guessed flag.
+function Flag({ cc }) {
+  const [bad, setBad] = useState(false)
+  if (!cc || bad) return null
+  return (
+    <img src={`/flags/${cc.toLowerCase()}.svg`} alt={cc} title={cc} onError={() => setBad(true)}
+      className="inline-block w-[18px] h-[14px] rounded-[2px] object-cover flex-none"
+      style={{ boxShadow: 'inset 0 0 0 1px rgba(0,0,0,.10)' }} />
+  )
+}
+
 export default function TopologyView({ admin }) {
   const isMobile = useIsMobile()
   const [params, setParams] = useSearchParams()
@@ -45,6 +58,7 @@ export default function TopologyView({ admin }) {
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
   const [filterBad, setFilterBad] = useState(false)
+  const [widthMode, setWidthMode] = useState('today') // line-width caliber: today | recent (5 min)
   const [userFilter, setUserFilter] = useState('')
   const [graphOpen, setGraphOpen] = useState(true)
   const [expanded, setExpanded] = useState(null) // rule_id
@@ -125,7 +139,7 @@ export default function TopologyView({ admin }) {
     let out = chains
     if (filterBad) out = out.filter(c => c.status === 'down' || c.status === 'degraded')
     if (hlNode) {
-      out = out.filter(c => chainKeys(c).includes(hlNode))
+      out = out.filter(c => chainMatchesKey(c, hlNode))
     }
     return out
   }, [chains, filterBad, hlNode])
@@ -179,7 +193,7 @@ export default function TopologyView({ admin }) {
       <section className="card mb-[18px]">
         <div className="flex items-center gap-3 flex-wrap px-[22px] pt-4 pb-3">
           <div className="text-[17px] font-bold text-ink">网络拓扑</div>
-          <div className="text-[13px] text-ink-mut">线色 = 链 · 线宽 = 今日流量 · 红虚线 = 不通 · 线上数字 = 段延迟（采样趋势，非整链实测） · 直连链走中转列下方通道 · 点服务器或链看详情</div>
+          <div className="text-[13px] text-ink-mut">线色 = 链 · 线宽 = {widthMode === 'today' ? '今日流量' : '近 5 分钟速率'} · 红虚线 = 不通 · 线上数字 = 段延迟（采样趋势，非整链实测） · 直连链走中转列下方通道 · 点服务器或链看详情</div>
           <span className="flex-1" />
           {admin && owners.length > 0 && (
             <select className="input-field !w-auto text-[13px]" value={userFilter} onChange={e => setUserFilter(e.target.value)}>
@@ -194,6 +208,14 @@ export default function TopologyView({ admin }) {
             <button className={`px-3 py-1 rounded-full text-[12.5px] font-semibold border ${filterBad ? 'text-[color:var(--brand-from)] border-[color:var(--brand-from)]' : 'text-ink-mut border-transparent'}`}
               style={filterBad ? { background: 'rgba(208,138,98,.12)' } : undefined}
               onClick={() => setFilterBad(true)}>只看有问题的</button>
+          </div>
+          <div className="inline-flex rounded-full border-[1.5px] border-line p-0.5" title="线宽口径">
+            <button className={`px-3 py-1 rounded-full text-[12.5px] font-semibold border ${widthMode === 'today' ? 'text-[color:var(--brand-from)] border-[color:var(--brand-from)]' : 'text-ink-mut border-transparent'}`}
+              style={widthMode === 'today' ? { background: 'rgba(208,138,98,.12)' } : undefined}
+              onClick={() => setWidthMode('today')}>今日流量</button>
+            <button className={`px-3 py-1 rounded-full text-[12.5px] font-semibold border ${widthMode === 'recent' ? 'text-[color:var(--brand-from)] border-[color:var(--brand-from)]' : 'text-ink-mut border-transparent'}`}
+              style={widthMode === 'recent' ? { background: 'rgba(208,138,98,.12)' } : undefined}
+              onClick={() => setWidthMode('recent')}>近5分钟速率</button>
           </div>
           {!isMobile && (
             <button className="btn-secondary text-xs" onClick={() => setGraphOpen(!graphOpen)}>{graphOpen ? '收起' : '展开'}</button>
@@ -220,6 +242,7 @@ export default function TopologyView({ admin }) {
 
         {!isMobile && graphOpen && (
           <TopoGraph chains={visibleChains} nodes={data.nodes || []} hlNode={hlNode} setHlNode={setHlNode}
+            widthMode={widthMode}
             onSelectChain={(rid) => setExpanded(expanded === rid ? null : rid)}
             onSegTrend={openSegTrend} />
         )}
@@ -358,10 +381,18 @@ function chainKeys(c) {
   return keys
 }
 
+// A chain matches a highlight key when the key is one of its hop/exit
+// anchors, or the merged exit-host card it terminates at.
+function chainMatchesKey(c, key) {
+  if (!key) return true
+  if (chainKeys(c).includes(key)) return true
+  return key === `xh:${c.exit_host || c.exit}`
+}
+
 // TopoGraph renders the three-column SVG curve graph. Node boxes are real
 // DOM elements (measured after layout); curves are drawn between measured
 // anchor points so the graph stays correct at any width.
-function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend }) {
+function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend, widthMode }) {
   const wrapRef = useRef(null)
   const boxRefs = useRef(new Map())
   const [geom, setGeom] = useState({ w: 0, h: 0, pts: {} })
@@ -373,11 +404,29 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
     for (const c of chains) {
       const hops = c.hops || []
       hops.forEach((h, i) => {
-        const item = { key: `n:${h.node_id}`, id: h.node_id, name: h.name, online: h.online, sub: h.online === false ? '离线' : '在线' }
+        const item = { key: `n:${h.node_id}`, id: h.node_id, name: h.name, online: h.online, country: h.country || '', sub: h.online === false ? '离线' : '在线' }
         if (i === 0) e.set(item.key, item)
         else t.set(item.key, item)
       })
-      x.set(`x:${c.exit}`, { key: `x:${c.exit}`, name: c.exit, online: true, sub: '落地出口' })
+      // Exits merge by host: one card per host, its ports spread along the
+      // card's left edge as separate curve anchors, so chains stay distinct
+      // while the column stops fanning out one card per port.
+      const host = c.exit_host || c.exit
+      let xg = x.get(host)
+      if (!xg) {
+        xg = { key: `xh:${host}`, host, name: host, online: true, sub: '落地出口', country: '', ports: [] }
+        x.set(host, xg)
+      }
+      if (!xg.country && c.exit_country) xg.country = c.exit_country
+      let p = xg.ports.find(pp => pp.exit === c.exit)
+      if (!p) {
+        p = { exit: c.exit, port: c.exit_port, chains: 0 }
+        xg.ports.push(p)
+      }
+      p.chains++
+    }
+    for (const xg of x.values()) {
+      xg.ports.sort((a, b) => (a.port || 0) - (b.port || 0))
     }
     return { entries: [...e.values()], transits: [...t.values()], exits: [...x.values()] }
   }, [chains])
@@ -392,10 +441,20 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
       const r = el.getBoundingClientRect()
       pts[key] = { x: r.left - wr.left, y: r.top - wr.top, w: r.width, h: r.height, cx: r.left - wr.left + r.width / 2, cy: r.top - wr.top + r.height / 2 }
     })
+    // Synthesize one anchor per exit (host:port) along its merged host
+    // card's left edge; segment paths target these, not the card center.
+    for (const xg of exits) {
+      const r = pts[xg.key]
+      if (!r) continue
+      xg.ports.forEach((p, i) => {
+        const h = r.h / xg.ports.length
+        pts[`x:${p.exit}`] = { x: r.x, y: r.y + h * i, w: 0, h, cx: r.x, cy: r.y + h * (i + 0.5) }
+      })
+    }
     setGeom({ w: wr.width, h: wr.height, pts })
-  }, [])
+  }, [exits])
 
-  useLayoutEffect(() => { measure() }, [measure, chains, entries, transits, exits])
+  useLayoutEffect(() => { measure() }, [measure, chains, entries, transits, exits, hlNode])
   useEffect(() => {
     const onResize = () => measure()
     window.addEventListener('resize', onResize)
@@ -404,8 +463,9 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
     return () => { window.removeEventListener('resize', onResize); if (ro) ro.disconnect() }
   }, [measure])
 
-  const maxBytes = Math.max(1, ...chains.map(c => c.today_bytes || 0))
-  const widthFor = (b) => 1.5 + 5.5 * Math.sqrt((b || 0) / maxBytes)
+  const widthVal = (c) => widthMode === 'recent' ? (c.recent_bytes || 0) : (c.today_bytes || 0)
+  const maxBytes = Math.max(1, ...chains.map(widthVal))
+  const widthFor = (c) => 1.5 + 5.5 * Math.sqrt(widthVal(c) / maxBytes)
 
   const segPath = (a, b) => {
     if (!a || !b) return null
@@ -491,8 +551,54 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
             ref={el => { if (el) boxRefs.current.set(it.key, el); else boxRefs.current.delete(it.key) }}
             onClick={() => setHlNode(active ? null : it.key)}
             className={`relative pointer-events-auto cursor-pointer rounded-[14px] border-[1.5px] px-3 py-2.5 bg-surface ${off ? 'border-rose-500/70' : active ? 'border-[color:var(--brand-from)]' : 'border-line hover:border-[color:var(--brand-from)]'}`}>
-            <div className="text-[13.5px] font-semibold text-ink truncate" title={it.name}>{it.name}</div>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Flag cc={it.country} />
+              <div className="text-[13.5px] font-semibold text-ink truncate" title={it.name}>{it.name}</div>
+            </div>
             <div className={`text-xs font-semibold ${off ? 'text-rose-500' : 'text-emerald-500'}`}>{it.sub || (off ? '离线' : '在线')}</div>
+          </div>
+        )
+      })}
+    </div>
+  )
+
+  // Exit column: one merged card per host. A single-port host renders
+  // exactly like the old per-exit card; a multi-port host names the host,
+  // counts its ports, and — while selected — lists each port with its
+  // chain count so the port-level attribution stays one click away.
+  const renderExitColumn = (items, label) => (
+    <div className="flex flex-col gap-3 min-w-[150px] max-w-[220px] flex-1">
+      <div className="text-[12px] font-bold text-ink-mut text-center tracking-wide">{label}</div>
+      {items.map(it => {
+        const multi = it.ports.length > 1
+        const open = hlNode === it.key || it.ports.some(p => hlNode === `x:${p.exit}`)
+        const active = hlNode === it.key
+        return (
+          <div key={it.key}
+            ref={el => { if (el) boxRefs.current.set(it.key, el); else boxRefs.current.delete(it.key) }}
+            onClick={() => setHlNode(active ? null : it.key)}
+            className={`relative pointer-events-auto cursor-pointer rounded-[14px] border-[1.5px] px-3 py-2.5 bg-surface ${active ? 'border-[color:var(--brand-from)]' : 'border-line hover:border-[color:var(--brand-from)]'}`}>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <Flag cc={it.country} />
+              <div className="text-[13.5px] font-semibold text-ink truncate" title={multi ? it.host : it.ports[0].exit}>
+                {multi ? it.host : it.ports[0].exit}
+              </div>
+            </div>
+            <div className="text-xs font-semibold text-emerald-500">落地出口{multi ? ` · ${it.ports.length} 个端口` : ''}</div>
+            {open && multi && (
+              <div className="mt-1.5 flex flex-col gap-1">
+                {it.ports.map(p => {
+                  const pActive = hlNode === `x:${p.exit}`
+                  return (
+                    <button key={p.exit} type="button"
+                      onClick={(e) => { e.stopPropagation(); setHlNode(pActive ? null : `x:${p.exit}`) }}
+                      className={`text-left text-[12px] font-mono px-2 py-1 rounded-lg border ${pActive ? 'border-[color:var(--brand-from)] text-[color:var(--brand-from)]' : 'border-line-soft text-ink-soft hover:border-[color:var(--brand-from)]'}`}>
+                      :{p.port} <span className="text-ink-mut">· {p.chains} 条链</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
           </div>
         )
       })}
@@ -504,7 +610,7 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
       <svg className="absolute inset-0 pointer-events-none" width={geom.w} height={geom.h} viewBox={`0 0 ${geom.w} ${geom.h}`}>
         {chains.map(c => {
           const keys = chainKeys(c)
-          const dim = hlNode && !keys.includes(hlNode)
+          const dim = hlNode && !chainMatchesKey(c, hlNode)
           return keys.slice(0, -1).map((k, i) => {
             const p = segGeom(c, keys, i)
             if (!p) return null
@@ -513,7 +619,7 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
             return (
               <path key={`${c.rule_id}-${i}`} d={p.d} fill="none"
                 stroke={down ? '#f97066' : c.color}
-                strokeWidth={widthFor(c.today_bytes)}
+                strokeWidth={widthFor(c)}
                 strokeDasharray={down ? '7 6' : undefined}
                 opacity={dim ? 0.15 : 0.85} strokeLinecap="round" />
             )
@@ -539,7 +645,7 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
             <button key={`chip-${c.rule_id}-${i}`} type="button" title="看这一段的延迟趋势"
               onClick={(e) => { e.stopPropagation(); onSegTrend && onSegTrend(c, i) }}
               className="absolute px-2 py-[2px] rounded-full border-[1.5px] bg-surface text-[11px] font-bold text-ink-soft cursor-pointer hover:brightness-110"
-              style={{ left: p.mx, top: p.my, transform: 'translate(-50%,-50%)', borderColor: seg.grade === 'down' ? '#c0453e' : hex, color: measured ? hex : undefined }}>
+              style={{ left: p.mx, top: p.my, transform: 'translate(-50%,-50%)', zIndex: 10, borderColor: seg.grade === 'down' ? '#c0453e' : hex, color: measured ? hex : undefined }}>
               {measured ? `${Math.round(seg.ewma_ms)} ms` : seg.known ? meta.label : '未测'}
             </button>
           )
@@ -548,10 +654,10 @@ function TopoGraph({ chains, nodes, hlNode, setHlNode, onSelectChain, onSegTrend
       {/* pointer-events-none on the column layer: it spans the whole graph
           (including the bypass band), and must not swallow clicks meant for
           the segment chips underneath; the cards re-enable events. */}
-      <div className="relative flex justify-between gap-6 pointer-events-none">
+      <div className="relative flex justify-between gap-6 pointer-events-none" style={{ zIndex: 1 }}>
         {renderColumn(entries, '入口')}
         {renderColumn(transits, '中转')}
-        {renderColumn(exits, '出口')}
+        {renderExitColumn(exits, '出口')}
       </div>
       {chains.length === 0 && <div className="relative text-center text-[13px] text-ink-mut py-6">暂无链路</div>}
     </div>

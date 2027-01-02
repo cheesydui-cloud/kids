@@ -785,27 +785,36 @@ func (s *Server) apiSegmentHistory(w http.ResponseWriter, r *http.Request, admin
 }
 
 type topoChainView struct {
-	RuleID     int64         `json:"rule_id"`
-	RuleName   string        `json:"rule_name"`
-	OwnerID    *int64        `json:"owner_id"`
-	OwnerName  string        `json:"owner_name,omitempty"`
-	Proto      string        `json:"proto"`
-	Disabled   bool          `json:"disabled"`
-	EntryNode  int64         `json:"entry_node_id"`
-	Exit       string        `json:"exit"`
-	ExitLabel  string        `json:"exit_label,omitempty"`
-	TodayBytes int64         `json:"today_bytes"`
-	LatencyMs  *float64      `json:"latency_ms"`
-	Status     string        `json:"status"` // ok|degraded|down|unknown
-	GroupID    *int64        `json:"group_id"`
-	Hops       []topoHop     `json:"hops"`
-	Segments   []segEvalView `json:"segments"`
+	RuleID    int64  `json:"rule_id"`
+	RuleName  string `json:"rule_name"`
+	OwnerID   *int64 `json:"owner_id"`
+	OwnerName string `json:"owner_name,omitempty"`
+	Proto     string `json:"proto"`
+	Disabled  bool   `json:"disabled"`
+	EntryNode int64  `json:"entry_node_id"`
+	Exit      string `json:"exit"`
+	ExitHost  string `json:"exit_host"`
+	ExitPort  int    `json:"exit_port"`
+	// ExitCountry is the GeoIP country of the exit host ("" when unknown);
+	// display-only flag data, never a routing input.
+	ExitCountry string `json:"exit_country,omitempty"`
+	ExitLabel   string `json:"exit_label,omitempty"`
+	TodayBytes  int64  `json:"today_bytes"`
+	// RecentBytes is the chain's bytes in the trailing 5-minute window
+	// (entry-hop samples); the topology page's alternate line-width caliber.
+	RecentBytes int64         `json:"recent_bytes"`
+	LatencyMs   *float64      `json:"latency_ms"`
+	Status      string        `json:"status"` // ok|degraded|down|unknown
+	GroupID     *int64        `json:"group_id"`
+	Hops        []topoHop     `json:"hops"`
+	Segments    []segEvalView `json:"segments"`
 }
 
 type topoHop struct {
-	NodeID int64  `json:"node_id"`
-	Name   string `json:"name"`
-	Online bool   `json:"online"`
+	NodeID  int64  `json:"node_id"`
+	Name    string `json:"name"`
+	Online  bool   `json:"online"`
+	Country string `json:"country,omitempty"`
 }
 
 func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool) {
@@ -853,6 +862,17 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 	}
 	now := time.Now().Unix()
 	todayByRule, _ := db.RuleTrafficToday(s.DB, now)
+	// GeoIP countries are display-only; resolve once per node/host per
+	// request (the resolver additionally caches across requests).
+	nodeCountry := map[int64]string{}
+	countryOfNode := func(id int64) string {
+		if cc, ok := nodeCountry[id]; ok {
+			return cc
+		}
+		cc := sharedGeo.countryForNode(nodeByID[id])
+		nodeCountry[id] = cc
+		return cc
+	}
 	chainsOut := make([]topoChainView, 0, len(rules))
 	var totalToday int64
 	summary := map[string]int{"ok": 0, "degraded": 0, "down": 0, "unknown": 0}
@@ -860,7 +880,10 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 		tv := topoChainView{
 			RuleID: rule.ID, RuleName: rule.Name, Proto: rule.Proto, Disabled: rule.Disabled,
 			EntryNode: rule.NodeID, Exit: net.JoinHostPort(rule.ExitHost, strconv.Itoa(rule.ExitPort)),
-			Status: "unknown", Segments: []segEvalView{}, Hops: []topoHop{},
+			ExitHost: rule.ExitHost, ExitPort: rule.ExitPort,
+			ExitCountry: sharedGeo.countryForHost(rule.ExitHost),
+			RecentBytes: s.Hub.RuleRecentBytes(rule.ID),
+			Status:      "unknown", Segments: []segEvalView{}, Hops: []topoHop{},
 		}
 		if rule.OwnerID.Valid {
 			oid := rule.OwnerID.Int64
@@ -887,7 +910,7 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 				if !online {
 					anyDown = true
 				}
-				tv.Hops = append(tv.Hops, topoHop{NodeID: h.NodeID, Name: name, Online: online})
+				tv.Hops = append(tv.Hops, topoHop{NodeID: h.NodeID, Name: name, Online: online, Country: countryOfNode(h.NodeID)})
 			}
 			segs := chainSegments(rule, hopInputs)
 			allKnown := len(segs) > 0
@@ -996,6 +1019,7 @@ func (s *Server) apiTopology(w http.ResponseWriter, r *http.Request, admin bool)
 		nodeViews = append(nodeViews, map[string]any{
 			"id": n.ID, "name": n.Name, "online": !s.engineNodeDown(n, now),
 			"disabled": n.Disabled, "node_type": n.NodeType,
+			"country": countryOfNode(n.ID),
 		})
 	}
 	jsonOK(w, map[string]any{

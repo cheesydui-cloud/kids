@@ -79,6 +79,86 @@ func newSpeedCache() *speedCache {
 	return &speedCache{nodes: map[int64]*nodeSpeedState{}}
 }
 
+// --- trailing 5-minute per-rule byte window (topology line-width caliber) --
+
+// rateBucketSecs is the window's bucket size; rateBucketCount buckets cover
+// the trailing 5 minutes. The window is fed from entry-hop counter deltas
+// (position 0), so a chain's bytes are counted exactly once — the same
+// "never sum hop-by-hop" rule the per-rule speed snapshot follows. It is a
+// display caliber only: billing keeps using the hourly ledger, and a panel
+// restart simply starts the window empty (widths regrow within 5 minutes).
+const (
+	rateBucketSecs  = 5
+	rateBucketCount = 60 // 60 * 5s = 5 min
+)
+
+type ruleRateWindow struct {
+	mu    sync.Mutex
+	rules map[int64]*ruleRateBuckets
+}
+
+type ruleRateBuckets struct {
+	epoch [rateBucketCount]int64 // bucket epoch (unix / rateBucketSecs)
+	bytes [rateBucketCount]int64
+}
+
+func newRuleRateWindow() *ruleRateWindow {
+	return &ruleRateWindow{rules: map[int64]*ruleRateBuckets{}}
+}
+
+func (w *ruleRateWindow) add(ruleID, bytes int64, now time.Time) {
+	if w == nil || ruleID <= 0 || bytes == 0 {
+		return
+	}
+	e := now.Unix() / rateBucketSecs
+	idx := int(e % rateBucketCount)
+	if idx < 0 {
+		idx += rateBucketCount
+	}
+	w.mu.Lock()
+	b := w.rules[ruleID]
+	if b == nil {
+		b = &ruleRateBuckets{}
+		w.rules[ruleID] = b
+	}
+	if b.epoch[idx] != e {
+		b.epoch[idx] = e
+		b.bytes[idx] = 0
+	}
+	b.bytes[idx] += bytes
+	w.mu.Unlock()
+}
+
+// recentBytes returns the rule's bytes inside the trailing 5-minute window
+// ending at now (the current partial bucket included).
+func (w *ruleRateWindow) recentBytes(ruleID int64, now time.Time) int64 {
+	if w == nil || ruleID <= 0 {
+		return 0
+	}
+	e := now.Unix() / rateBucketSecs
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	b := w.rules[ruleID]
+	if b == nil {
+		return 0
+	}
+	var sum int64
+	for i := 0; i < rateBucketCount; i++ {
+		if b.epoch[i] > e-rateBucketCount && b.epoch[i] <= e {
+			sum += b.bytes[i]
+		}
+	}
+	return sum
+}
+
+// RuleRecentBytes exposes the hub's 5-minute window to the topology API.
+func (h *Hub) RuleRecentBytes(ruleID int64) int64 {
+	if h == nil {
+		return 0
+	}
+	return h.rateWin.recentBytes(ruleID, time.Now())
+}
+
 type counterDelta struct {
 	proto         string
 	listenPortStr string

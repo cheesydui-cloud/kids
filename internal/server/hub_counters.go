@@ -663,6 +663,17 @@ func (h *Hub) recordSpeed(nodeID int64, samples []accountedSample, hopMap map[st
 		})
 	}
 	h.speedCache.update(nodeID, deltas)
+	// Feed the topology page's trailing-5-minute window from entry hops
+	// only: every byte of a chain crosses its entry hop exactly once, so
+	// position 0 is the chain's own total (never a hop-by-hop sum).
+	if h.rateWin != nil {
+		now := time.Now()
+		for _, d := range deltas {
+			if d.ruleID > 0 && d.hopPos == 0 {
+				h.rateWin.add(d.ruleID, d.bytesUp+d.bytesDown, now)
+			}
+		}
+	}
 }
 
 // hopForSpeed attributes a sample to the rule the dashboard live tile reads.
