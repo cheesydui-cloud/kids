@@ -116,6 +116,38 @@ func TestHubAcceptsGoodToken(t *testing.T) {
 	}
 }
 
+func TestHubHelloPersistsProbedEgress(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	c := dialWS(t, srv)
+	hp, _ := json.Marshal(wsproto.Hello{NodeToken: "tok-good", AgentVersion: "v1.0", OS: "linux", Arch: "amd64", ProbedV4: "133.18.42.107"})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	env := recvEnvelope(t, c)
+	var ack wsproto.HelloAck
+	json.Unmarshal(env.Payload, &ack)
+	if ack.Error != "" {
+		t.Fatalf("hello_ack error: %s", ack.Error)
+	}
+	// The ack is written before the post-hello bookkeeping runs, so poll
+	// briefly for the stored value instead of assuming it landed already.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		got, err := db.GetNode(hub.DB, n.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.EgressIPProbed == "133.18.42.107" {
+			if got.EgressIPProbedAt <= 0 {
+				t.Fatalf("egress_ip_probed_at = %d, want a fresh timestamp", got.EgressIPProbedAt)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("egress_ip_probed = %q, want 133.18.42.107", got.EgressIPProbed)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestHubSecondConnReplacesFirst(t *testing.T) {
 	srv, hub, n := newHubTestServer(t)
 	c1 := dialWS(t, srv)

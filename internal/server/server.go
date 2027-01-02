@@ -763,6 +763,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/nodes/{id}/relay-host-v6", s.apiSetNodeRelayHostV6)
 			r.Post("/nodes/{id}/cf", s.apiSetNodeCF)
 			r.Post("/nodes/{id}/backend-ip", s.apiSetNodeBackendIP)
+		r.Post("/nodes/{id}/egress-ip", s.apiSetNodeEgressIP)
 			r.Post("/nodes/{id}/cf-lookup", s.apiLookupNodeCF)
 			r.Post("/nodes/{id}/cf-resync", s.apiResyncNodeCF)
 			r.Post("/nodes/{id}/port-range", s.apiUpdateNodePortRange)

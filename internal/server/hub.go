@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -274,6 +275,21 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 	applyDeclaredRelayHosts(h.DB, node, hello.DeclaredRelayHost, hello.DeclaredRelayHostV6)
 	fillNodeRelayHosts(h.DB, node, connectIP, hello.ProbedV4, hello.ProbedV6, hello.DeclaredRelayHost, hello.DeclaredRelayHostV6, hello.ControlProxy, hello.ReachableV4)
+	// Persist the agent's self-probed outbound IPv4 as the node's probed
+	// egress (v0.26.6): on a dual-IP node this — not the relay host — is
+	// the address the next hop and any whitelist see. Garbage from a
+	// misbehaving agent is ignored rather than stored.
+	if ip := strings.TrimSpace(hello.ProbedV4); ip != "" {
+		if a, err := netip.ParseAddr(ip); err == nil && a.Is4() {
+			now := time.Now().Unix()
+			if err := db.SetNodeEgressProbed(h.DB, node.ID, ip, now); err != nil {
+				log.Printf("hub: SetNodeEgressProbed: %v", err)
+			} else {
+				node.EgressIPProbed = ip
+				node.EgressIPProbedAt = now
+			}
+		}
+	}
 	// After fill, so a first seed of an empty relay does not look like a change.
 	// node.Address is still the previous connect IP; MarkNodeOnline does not
 	// mutate the in-memory struct.

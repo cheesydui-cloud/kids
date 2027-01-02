@@ -757,6 +757,7 @@ func (s *Server) apiGetNode(w http.ResponseWriter, r *http.Request) {
 		"upgrade":              deriveUpgradeStatus(n, lv, latestAgentSHA, time.Now()),
 		"granted_users":        grantedUsers,
 		"panel_lease_hours":    panelLeaseHoursFromDB(s.DB),
+		"ip_info":              s.nodeIPInfo(n),
 	}
 
 	// Include node_hops if composite, enriched with each child's name.

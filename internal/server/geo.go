@@ -80,15 +80,49 @@ func (g *geoResolver) countryForHost(host string) string {
 	return cc
 }
 
-// countryForNode picks the node's most public address: the relay host users
-// connect to first, then its v6 relay host, then the registered address.
+// countryForNode picks the country the topology flag shows for a node.
+// Since v0.26.6 that is the node's EGRESS country: a dual-IP node's flag
+// must sit where its traffic (and the segment probes) actually leave from,
+// not where the previous hop dials in. The effective egress is the manual
+// override first, then the agent-probed address; when neither yields a
+// country, fall back to the entry side — the relay host users connect to
+// first, then its v6 relay host, then the registered address.
 func (g *geoResolver) countryForNode(n *db.Node) string {
 	if n == nil {
 		return ""
 	}
-	for _, h := range []string{n.RelayHost, n.RelayHostV6, n.Address} {
+	for _, h := range []string{n.EgressIP, n.EgressIPProbed, n.RelayHost, n.RelayHostV6, n.Address} {
 		if cc := g.countryForHost(hostOnly(h)); cc != "" {
 			return cc
+		}
+	}
+	return ""
+}
+
+// ipv4ForHost resolves a host (IP literal or DNS name, port tolerated) to
+// its first IPv4 address, or "" when it cannot be resolved. Literals are
+// returned as-is (v6 literals yield ""). Used where an actual address is
+// needed — the node detail page's entry IP — rather than just a country.
+func (g *geoResolver) ipv4ForHost(host string) string {
+	host = hostOnly(host)
+	if host == "" {
+		return ""
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if ip.Is4() {
+			return ip.String()
+		}
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), geoDNSTimeout)
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	cancel()
+	if err != nil {
+		return ""
+	}
+	for _, ip := range ips {
+		if a, ok := netipxFromIP(ip); ok && a.Is4() {
+			return a.String()
 		}
 	}
 	return ""

@@ -48,6 +48,34 @@ func TestGeoResolverNodePreference(t *testing.T) {
 	}
 }
 
+func TestGeoResolverNodeEgressPreference(t *testing.T) {
+	g := &geoResolver{cache: map[string]geoCacheEntry{}}
+	// Dual-IP node (NNB Shanghai–Japan IX shape): entry in CN, the agent's
+	// probed egress in JP. Since v0.26.6 the topology flag follows the
+	// egress — that is where the node's traffic (and the segment probes)
+	// actually leave from.
+	n := &db.Node{RelayHost: "114.111.176.37", EgressIPProbed: "133.18.42.107"}
+	if got := g.countryForNode(n); got != "JP" {
+		t.Errorf("probed egress wins over entry: got %q, want JP", got)
+	}
+	// A manual egress override beats the probed value.
+	n.EgressIP = "8.8.8.8"
+	if got := g.countryForNode(n); got != "US" {
+		t.Errorf("manual egress wins over probed: got %q, want US", got)
+	}
+	// An egress with no table coverage falls back to the entry address.
+	n.EgressIP = "203.0.113.5"
+	n.EgressIPProbed = ""
+	if got := g.countryForNode(n); got != "CN" {
+		t.Errorf("uncovered egress falls back to entry: got %q, want CN", got)
+	}
+	// No egress at all keeps the pre-v0.26.6 entry behaviour.
+	n.EgressIP = ""
+	if got := g.countryForNode(n); got != "CN" {
+		t.Errorf("no egress falls back to entry: got %q, want CN", got)
+	}
+}
+
 func TestHostOnly(t *testing.T) {
 	cases := map[string]string{
 		"1.2.3.4":       "1.2.3.4",

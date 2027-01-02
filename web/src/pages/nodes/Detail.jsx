@@ -12,6 +12,22 @@ import { parsePo0Proxy, po0ProxyError, po0ExitCommand, po0InstallCommand, shq } 
 
 const card = 'bg-surface border border-line rounded-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)]'
 
+// Country code → 中文名 for the dual-IP rows. Only the codes the offline
+// GeoIP table commonly returns for this panel's nodes are listed; an
+// unlisted code falls back to the raw code rather than a guessed name.
+const CC_NAMES = { CN: '中国', JP: '日本', US: '美国', HK: '中国香港', TW: '中国台湾', SG: '新加坡', KR: '韩国', DE: '德国', GB: '英国', FR: '法国', NL: '荷兰', CA: '加拿大', AU: '澳大利亚', RU: '俄罗斯', IN: '印度', TH: '泰国', VN: '越南', MY: '马来西亚', ID: '印度尼西亚', PH: '菲律宾', TR: '土耳其', AE: '阿联酋', IT: '意大利', ES: '西班牙', SE: '瑞典', CH: '瑞士', PL: '波兰', BR: '巴西', ZA: '南非', AR: '阿根廷', CL: '智利', MX: '墨西哥', EG: '埃及', NG: '尼日利亚' }
+const ccName = (cc) => (cc ? (CC_NAMES[cc] || cc) : '')
+
+// Small bundled flag for an ISO country code, same asset set as the
+// topology page. A missing code or a failed load renders nothing — never
+// a guessed flag.
+function FlagImg({ cc }) {
+  const [bad, setBad] = useState(false)
+  if (!cc || bad) return null
+  return <img src={`/flags/${cc.toLowerCase()}.svg`} alt={cc} title={cc} onError={() => setBad(true)}
+    className="inline-block w-[18px] h-[13px] rounded-[2px] align-[-2px] mr-1.5 object-cover" />
+}
+
 function InstallCommandBlock({ title, hint, cmd, blurred, onCopy }) {
   return (
     <div className="mb-3">
@@ -92,6 +108,9 @@ export default function NodeDetail() {
   // CF DNS for line entry domain (same idea as 落地仓库).
   const [cfSync, setCfSync] = useState(false)
   const [backendIP, setBackendIP] = useState('')
+  // Manual egress override (dual-IP nodes). Empty = use the agent-probed
+  // egress; the effective value comes from data.ip_info.
+  const [egressIP, setEgressIP] = useState('')
   const [cfRecordName, setCfRecordName] = useState('')
   const [cfZoneID, setCfZoneID] = useState('')
   const [changeIPOpen, setChangeIPOpen] = useState(false)
@@ -137,6 +156,7 @@ export default function NodeDetail() {
     setPortRange(d.node?.port_range || '10001-60000')
     setCfSync(!!d.node?.cf_sync)
     setBackendIP(d.node?.backend_ip || '')
+    setEgressIP(d.node?.egress_ip || '')
     setCfRecordName(d.node?.cf_record_name || '')
     setCfZoneID(d.node?.cf_zone_id || '')
     setGroupID(d.node?.group_id ? String(d.node.group_id) : '')
@@ -230,6 +250,7 @@ export default function NodeDetail() {
   }
 
   const { node, panel_url, panel_url_configured, latest_agent_version, latest_agent_sha, panel_lease_hours: leaseHours } = data
+  const ipInfo = data.ip_info || {}
   const controlDown = isControlDown(node, leaseHours, nowSec)
   const ruleHops = data.rule_hops || []
   const nodeHops = data.node_hops || []
@@ -245,7 +266,16 @@ export default function NodeDetail() {
   }
   const saveRelay = async (e) => {
     e.preventDefault()
-    try { await api.post(`/nodes/${id}/relay-host`, { relay_host: relayHost }); toast('对外地址已保存'); load() } catch (err) { toast(err.message, 'error') }
+    try { await api.post(`/nodes/${id}/relay-host`, { relay_host: relayHost }); toast('入口地址已保存'); load() } catch (err) { toast(err.message, 'error') }
+  }
+  const saveEgress = async (e) => {
+    e.preventDefault()
+    try {
+      const res = await api.post(`/nodes/${id}/egress-ip`, { egress_ip: egressIP.trim() })
+      toast('出口 IP 已保存')
+      if (res?.node) applyData({ ...data, node: res.node, ip_info: res.ip_info })
+      load()
+    } catch (err) { toast(err.message, 'error') }
   }
   const saveRelayV6 = async (e) => {
     e.preventDefault()
@@ -276,7 +306,7 @@ export default function NodeDetail() {
   const pullFromCF = async () => {
     const looksIP = (s) => /^\d{1,3}(\.\d{1,3}){3}$/.test((s || '').trim())
     const ip = looksIP(backendIP) ? backendIP.trim() : (looksIP(relayHost) ? relayHost.trim() : '')
-    if (!ip) { toast('请先填写当前 IP', 'error'); return }
+    if (!ip) { toast('请先填写入口 IP', 'error'); return }
     setCfBusy(true)
     try {
       const d = await api.post(`/nodes/${id}/cf-lookup`, {
@@ -500,14 +530,38 @@ export default function NodeDetail() {
           <section className={`${card} px-[26px] py-[22px]`}>
             <h2 className="m-0 mb-[18px] text-[15px] font-bold">基本信息</h2>
             <div className="grid grid-cols-[auto_1fr]">
-              <InfoRow label="对外地址" mono>
+              <InfoRow label="入口地址" mono>
                 {node.relay_host ? <SensText blurred={blurred}>{node.relay_host}</SensText> : <span className="text-ink-mut">未设置（设置后才能进链路）</span>}
               </InfoRow>
               {relayIsProxy && (
                 <div className="col-span-2 mb-2 px-3 py-2 bg-transparent border-[1.5px] border-amber-500/45 rounded-xl text-amber-800 dark:text-amber-300 text-[13px]">
-                  对外地址写成了出口代理。用户和上一跳会连到出口机，不是这台 Po0。改成 Po0 自己的公网 IP 再保存。
+                  入口地址写成了出口代理。用户和上一跳会连到出口机，不是这台 Po0。改成 Po0 自己的公网 IP 再保存。
                 </div>
               )}
+              <InfoRow label="入口 IP" mono>
+                {ipInfo.entry_ip ? (
+                  <>
+                    <SensText blurred={blurred}>{ipInfo.entry_ip}</SensText>
+                    {ipInfo.entry_country && <span className="ml-2.5 font-sans text-[12.5px] text-ink-mut"><FlagImg cc={ipInfo.entry_country} />{ccName(ipInfo.entry_country)}</span>}
+                    <span className="ml-2 font-sans text-[12px] text-ink-mut">· 上一跳拨入用</span>
+                  </>
+                ) : <span className="text-ink-mut font-sans">未解析</span>}
+              </InfoRow>
+              <InfoRow label="出口 IP" mono>
+                {ipInfo.egress_ip ? (
+                  <>
+                    <SensText blurred={blurred}>{ipInfo.egress_ip}</SensText>
+                    {ipInfo.egress_country && <span className="ml-2.5 font-sans text-[12.5px] text-ink-mut"><FlagImg cc={ipInfo.egress_country} />{ccName(ipInfo.egress_country)}</span>}
+                    <span className="ml-2 align-middle font-sans text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 border-[1.5px] border-emerald-500/55 rounded-full px-2 py-[1px]">加白取此 IP</span>
+                    <div className="font-sans text-[12px] text-ink-mut mt-0.5">
+                      {ipInfo.egress_source === 'manual' && '手动设置 · '}
+                      {ipInfo.egress_source === 'probed' && <>Agent 自动探测上报 · {fmtTime(ipInfo.egress_probed_at || null)} · </>}
+                      {ipInfo.egress_source === 'entry' && '与入口相同 · '}
+                      流量真正出去的身份，下一跳与落地看到的来源就是它
+                    </div>
+                  </>
+                ) : <span className="text-ink-mut font-sans">未设置</span>}
+              </InfoRow>
               <InfoRow label="IPv6 对外地址" mono>
                 {node.relay_host_v6 ? <SensText blurred={blurred}>{node.relay_host_v6}</SensText> : <span className="text-ink-mut">未设置</span>}
               </InfoRow>
@@ -546,7 +600,7 @@ export default function NodeDetail() {
                   : <span className="text-ink-mut">无记录</span>}
               </InfoRow>
               <InfoRow label="出口变化">
-                {node.egress_note ? <span className="text-amber-800 dark:text-amber-300 break-all">{node.egress_note}</span> : <span className="text-ink-mut">无</span>}
+                {node.egress_note ? <span className="text-amber-800 dark:text-amber-300 break-all">{node.egress_note}</span> : <span className="text-ink-mut">无{ipInfo.egress_probed ? '（与上次探测的出口 IP 一致）' : ''}</span>}
               </InfoRow>
               <InfoRow label="资源警告" last>
                 {node.resource_warning ? <span className="text-amber-800 dark:text-amber-300 break-all">{node.resource_warning}</span> : <span className="text-ink-mut">无</span>}
@@ -581,6 +635,7 @@ export default function NodeDetail() {
                 onChange={e => setCmdRelayHost(e.target.value)} placeholder="IPv4 / 域名（可选）" />
               <input className="input-field font-mono" style={{ height: 30, maxWidth: 220 }} value={cmdRelayHostV6}
                 onChange={e => setCmdRelayHostV6(e.target.value)} placeholder="IPv6（可选）" />
+              <span className="text-[12px] text-ink-mut">双 IP 机器的出口 IP 由 Agent 上线后自动探测，不需要在安装命令里声明</span>
             </div>
             <div className="mb-3 flex items-center gap-2.5 flex-wrap text-[13px]">
               <label className="inline-flex items-center gap-2 text-ink-soft cursor-pointer select-none">
@@ -611,7 +666,7 @@ export default function NodeDetail() {
                 <span className="text-[12px] text-ink-mut">从 GitHub 镜像拉 nft-agent，不经过国外面板下载；装好后仍直连面板</span>
               )}
               {cmdPo0 && (
-                <span className="text-[12px] text-ink-mut">Po0 不直连面板。出口代理只给控制连接用，不要把它写成对外地址</span>
+                <span className="text-[12px] text-ink-mut">Po0 不直连面板。出口代理只给控制连接用，不要把它写成入口地址</span>
               )}
             </div>
             {cmdPo0 && (
@@ -666,10 +721,20 @@ export default function NodeDetail() {
               </form>
             </ConfigField>
 
-            <ConfigField label="对外地址" hint={relayIsProxy ? "这是出口代理的地址。改成 Po0 自己的公网 IP 再保存，保存后不会被代理地址盖掉" : "用户和上一跳连接这台机器时用的域名或 IP"}>
+            <ConfigField label="入口地址" hint={relayIsProxy ? "这是出口代理的地址。改成 Po0 自己的公网 IP 再保存，保存后不会被代理地址盖掉" : "用户和上一跳连接这台机器时用的域名或 IP。域名解析指向入口 IP"}>
               <form onSubmit={saveRelay} className="flex gap-2">
                 <input className="input-field font-mono flex-1" value={relayHost} onChange={e => setRelayHost(e.target.value)} placeholder="域名或 IP" disabled={node.relay_host_declared} />
                 <button type="submit" className="btn-primary flex-none px-5" disabled={node.relay_host_declared}>保存</button>
+              </form>
+            </ConfigField>
+
+            <ConfigField label={<>出口 IP <span className="ml-1 align-middle text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 border-[1.5px] border-emerald-500/55 rounded-full px-2 py-[1px]">加白取此 IP</span></>}
+              hint={ipInfo.egress_probed
+                ? `Agent 探测值：${ipInfo.egress_probed}${ipInfo.egress_probed_country ? `（${ccName(ipInfo.egress_probed_country)}` : ''}${ipInfo.egress_probed_at ? `，${fmtTime(ipInfo.egress_probed_at)} 上报` : ''}${ipInfo.egress_probed_country ? '）' : ''}。留空即用探测值；手动填写可覆盖。下一跳加白、拓扑国旗都按这个 IP 算`
+                : 'Agent 尚未上报探测值。留空时按入口 IP 算；手动填写可覆盖。下一跳加白、拓扑国旗都按这个 IP 算'}>
+              <form onSubmit={saveEgress} className="flex gap-2">
+                <input className="input-field font-mono flex-1" value={egressIP} onChange={e => setEgressIP(e.target.value)} placeholder="留空 = 用 Agent 探测值" />
+                <button type="submit" className="btn-primary flex-none px-5">保存</button>
               </form>
             </ConfigField>
 
@@ -689,7 +754,7 @@ export default function NodeDetail() {
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[12px] font-semibold text-ink-soft mb-1">
-                        当前 IP {cfSync && <span className="text-red-500">*</span>}
+                        入口 IP {cfSync && <span className="text-red-500">*</span>}
                       </label>
                       <input className="input-field font-mono text-sm w-full" value={backendIP}
                         onChange={e => setBackendIP(e.target.value)} placeholder="要写入 A 记录的 IPv4" />
@@ -705,6 +770,11 @@ export default function NodeDetail() {
                     <input className="input-field font-mono text-sm w-full" value={cfZoneID}
                       onChange={e => setCfZoneID(e.target.value)} placeholder="空则用系统设置默认 Zone" />
                   </div>
+                  {ipInfo.dual_ip && (
+                    <div className="px-3 py-2 bg-transparent border-[1.5px] border-amber-500/45 rounded-xl text-amber-800 dark:text-amber-300 text-[12.5px]">
+                      双 IP 机器：A 记录只指向入口 IP {ipInfo.entry_ip}，出口 IP（{ipInfo.egress_ip}）不参与解析 —— 填成出口 IP 上一跳就拨不进来。
+                    </div>
+                  )}
                   {(node.cf_last_sync_at > 0 || node.cf_last_error) && (
                     <div className={`text-[11px] ${node.cf_last_error ? 'text-red-600' : 'text-ink-mut'}`}>
                       {node.cf_last_sync_at > 0 && (
@@ -893,13 +963,13 @@ export default function NodeDetail() {
       <Modal open={changeIPOpen} onClose={() => !cfBusy && setChangeIPOpen(false)} title={`改 IP · ${node.name}`}>
         <form onSubmit={submitChangeIP} className="space-y-4">
           <div className="text-[13px] text-ink-soft">
-            对外地址 <span className="font-mono font-semibold text-ink">{node.relay_host || '（未设置）'}</span>
+            入口地址 <span className="font-mono font-semibold text-ink">{node.relay_host || '（未设置）'}</span>
             <div className="text-[12px] text-ink-mut mt-1">
               只改当前入口 IP 并推送到 CF A 记录；对外域名与用户链接不变。
             </div>
           </div>
           <div>
-            <label className="block text-[13px] font-semibold text-ink-soft mb-1.5">当前 IPv4</label>
+            <label className="block text-[13px] font-semibold text-ink-soft mb-1.5">入口 IPv4</label>
             <input className="input-field font-mono" value={changeIPVal}
               onChange={e => setChangeIPVal(e.target.value)}
               placeholder="例如 68.252.208.113" autoFocus />
