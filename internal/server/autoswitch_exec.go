@@ -23,6 +23,11 @@ import (
 var (
 	errSwitchRateLimited = errors.New("全局切换限速中，请稍后再试")
 	errSwitchNoop        = errors.New("目标链已是当前链")
+	// errSwitchStaleChain: the engine decided from a snapshot of the
+	// active chain, but the rule's live chain no longer matches it —
+	// a human edited the chain in between. The switch is refused so
+	// the manual edit is never silently overwritten (N-A2).
+	errSwitchStaleChain = errors.New("链路已在决策后被修改，放弃本次自动切换")
 )
 
 type switchOpts struct {
@@ -31,6 +36,12 @@ type switchOpts struct {
 	bypassRate     bool
 	allowRollback  bool
 	resolveDriftTo int64 // when >0, adopt this chain as active without regen (drift adoption)
+	// expectActiveVias, when non-nil, is the active candidate's via
+	// list as the decider saw it; execution refuses with
+	// errSwitchStaleChain when the rule's live chain has moved on.
+	// Only the engine's automatic paths set it — manual switches are
+	// intentional overwrites and leave it nil.
+	expectActiveVias []int64
 }
 
 // executeLineGroupSwitch switches a group to the target candidate. It
@@ -45,10 +56,12 @@ func (s *Server) executeLineGroupSwitch(groupID, targetChainID int64, reason, ac
 }
 
 // execSwitchLocked is executeLineGroupSwitch for callers already holding
-// the group lock.
-func (s *Server) execSwitchLocked(groupID, targetChainID int64, reason, actor string) (string, error) {
+// the group lock. expectActiveVias is the active candidate's via list as
+// the decider saw it (see switchOpts.expectActiveVias, N-A2).
+func (s *Server) execSwitchLocked(groupID, targetChainID int64, reason, actor string, expectActiveVias []int64) (string, error) {
 	return s.switchChainLocked(groupID, targetChainID, switchOpts{
 		reason: reason, actor: actor, allowRollback: reason == "quality" || reason == "manual",
+		expectActiveVias: expectActiveVias,
 	})
 }
 
@@ -84,6 +97,14 @@ func (s *Server) switchChainLocked(groupID, targetChainID int64, opts switchOpts
 	}
 	if g.ActiveChain == targetChainID && opts.resolveDriftTo == 0 {
 		return "", errSwitchNoop
+	}
+	// N-A2 recheck: the decision was made from a snapshot taken at the
+	// start of the cycle; if the rule's live chain no longer matches
+	// the snapshot's active candidate, a human edited it in between —
+	// refuse rather than silently overwrite the manual edit (the
+	// caller turns this into the group's drift state).
+	if opts.expectActiveVias != nil && !db.ViasEqual(s.currentLogicalVias(r), opts.expectActiveVias) {
+		return "", errSwitchStaleChain
 	}
 	fromChainID := g.ActiveChain
 	now := time.Now().Unix()

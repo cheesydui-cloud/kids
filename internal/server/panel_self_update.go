@@ -106,6 +106,11 @@ func runBuiltinPanelUpgrade(target string) error {
 	if err := replacePanelBinaryFn(exe, data); err != nil {
 		return err
 	}
+	// Audit D5: arm the rollback watch — the next starts must reach a
+	// healthy listener or the .prev binary is restored.
+	if err := recordPanelUpdatePending(exe, target); err != nil {
+		appendUpdateLog("记录升级回滚标记失败: " + err.Error() + "\n")
+	}
 	return nil
 }
 
@@ -180,6 +185,11 @@ func httpGetLimited(url string, limit int64) ([]byte, error) {
 // parent directory is swapped so the original path points at the new file.
 func replaceExecutable(dest string, data []byte) error {
 	panelReexecTarget = ""
+	// Audit D5: keep the outgoing binary as <exe>.prev so a bad update
+	// can be rolled back by CheckPanelUpdateRollback.
+	if err := preservePanelPrev(dest); err != nil {
+		return fmt.Errorf("保留旧版程序失败: %w", err)
+	}
 	dir := filepath.Dir(dest)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("无法写入新程序: %w", err)
@@ -196,6 +206,11 @@ func replaceExecutable(dest string, data []byte) error {
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("无法写入新程序: %w", err)
+	}
+	// Audit B-S2: fsync the staged binary before it is renamed live.
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("无法写入新程序: %w", err)
 	}

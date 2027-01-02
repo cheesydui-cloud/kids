@@ -6,6 +6,7 @@ import { BrandBadge } from './BrandMark'
 import { Badge, Modal, activateProps } from './ui'
 import { useUser } from './Layout'
 import { clearLoginAnnouncementSession } from './LoginAnnouncementModal'
+import { clearLocalLandingData } from '../lib/landing'
 import { getStoredTheme, normalizeSkin, resolvedDark, setStoredTheme } from '../lib/theme'
 
 const annColorMeta = {
@@ -106,6 +107,7 @@ export function UserPortalHead({ title = '我的订阅', extra = null }) {
   const handleLogout = async () => {
     try { await fetch('/api/logout', { method: 'POST' }) } catch {}
     clearLoginAnnouncementSession()
+    clearLocalLandingData()
     window.location.href = '/login'
   }
 

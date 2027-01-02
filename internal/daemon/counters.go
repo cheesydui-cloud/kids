@@ -87,16 +87,23 @@ func (d *Daemon) requeueCounterFrames(frames [][]wsproto.CounterSample) {
 	d.countersMu.Unlock()
 }
 
-// sampleDeltas reads the dataplane, then updates the cursor. The dataplane
-// read happens before countersMu so a reconcile holding the dataplane lock
-// cannot deadlock against a sampler that already holds countersMu.
+// sampleDeltas reads the dataplane and updates the cursor as one
+// consistent snapshot under countersMu (audit C-2). Reading outside the
+// lock let a stalled sampler resume with a pre-flush total after another
+// sampler had already advanced the cursor past it; the stale total then
+// looked like a counter reset and the whole span was counted again.
+// Holding the lock across the read cannot deadlock against reconcile:
+// Dataplane.Counters never calls back into the daemon and deliberately
+// does not take the dataplane reconcile lock, and applySerialized samples
+// before it takes reconcileMu, so no path holds a dataplane lock while
+// waiting for countersMu.
 func (d *Daemon) sampleDeltas() ([]wsproto.CounterSample, error) {
+	d.countersMu.Lock()
+	defer d.countersMu.Unlock()
 	cur, err := d.dp.Counters()
 	if err != nil {
 		return nil, err
 	}
-	d.countersMu.Lock()
-	defer d.countersMu.Unlock()
 	if d.lastCounters == nil {
 		d.lastCounters = map[string][2]int64{}
 	}

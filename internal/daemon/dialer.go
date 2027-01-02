@@ -180,6 +180,23 @@ type Dialer struct {
 	// push drops the control channel while nft keeps forwarding.
 	writeMu sync.Mutex
 
+	// applyMu serializes OnApply across every session of this Dialer
+	// (audit C-1). applySeq is a generation number assigned in frame
+	// receipt order; appliedSeq is the newest generation whose apply
+	// committed. runApply checks the generation BEFORE applying and
+	// drops a frame whose generation is not newer than the one already
+	// on the data plane, so a stale ruleset can never overwrite a newer
+	// one no matter how the apply goroutines are scheduled.
+	applyMu    sync.Mutex
+	applySeq   atomic.Uint64
+	appliedSeq atomic.Uint64
+
+	// upgradeInFlight is the agent-side upgrade single-flight (audit
+	// C-3): two upgrades running at once would share the .prev backup
+	// and pending marker, and one path's failure cleanup could delete
+	// the other's rollback source.
+	upgradeInFlight atomic.Bool
+
 	// progress is the last time the reconnect loop did something useful
 	// (a new attempt, a frame, a ping). The stall watchdog exits the
 	// process when this stops moving, which covers a dial or apply that
@@ -437,6 +454,52 @@ func (d *Dialer) Run(ctx context.Context) {
 	}
 }
 
+// sendCounterFrames pushes one round of counter frames over ws, strictly
+// in order (audit E1): a pre-flush epoch's totals must settle at the panel
+// before the next epoch's, or the fold at the panel drops the older tail.
+// A frame that fails to write is requeued so its bytes are re-reported
+// instead of silently lost.
+func (d *Dialer) sendCounterFrames(ctx context.Context, ws *websocket.Conn) {
+	if d.cfg.CountersFn == nil {
+		return
+	}
+	frames := d.cfg.CountersFn()
+	for i, frame := range frames {
+		cp, err := json.Marshal(wsproto.Counters{Samples: frame})
+		if err != nil {
+			log.Printf("dialer: marshal %s: %v", wsproto.TypeCounters, err)
+			if d.cfg.CountersRequeue != nil {
+				d.cfg.CountersRequeue(frames[i:])
+			}
+			return
+		}
+		if err := d.writeOne(ctx, ws, wsproto.Envelope{Type: wsproto.TypeCounters, Payload: cp}); err != nil {
+			log.Printf("dialer: write %s: %v", wsproto.TypeCounters, err)
+			if d.cfg.CountersRequeue != nil {
+				d.cfg.CountersRequeue(frames[i:])
+			}
+			// Counters are best-effort periodic telemetry; a single
+			// failed write on a flaky link should not tear the whole
+			// control channel down. The reader will still detect a
+			// truly dead conn.
+			return
+		}
+	}
+}
+
+// flushFinalCounters makes one last counter push when a session ends by
+// local shutdown (audit T2). Userspace counters live only in process
+// memory, so without this frame a graceful exit dropped everything
+// counted since the last periodic tick; only a hard kill loses that
+// window now. The session ctx is already cancelled on this path, so the
+// write runs on a fresh bounded context while the socket is still open
+// (runOnce closes it only after returning).
+func (d *Dialer) flushFinalCounters(ws *websocket.Conn) {
+	ctx, cancel := context.WithTimeout(context.Background(), dialerWriteTimeout)
+	defer cancel()
+	d.sendCounterFrames(ctx, ws)
+}
+
 // classifyDialerEnd maps a session end to a short stable label so operators
 // can grep journalctl for "reconnect reason=" without parsing free-form errors.
 func classifyDialerEnd(err error, helloAcked bool, lived time.Duration) string {
@@ -509,6 +572,11 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 	if err != nil {
 		return false, fmt.Errorf("dial %s: %w", d.cfg.URL, err)
 	}
+	// Audit D6: a successful dial is the panel-reachability signal for
+	// upgrade rollback counting — a start that never gets this far was
+	// running during a panel outage and must not count as a failed
+	// attempt of the new binary.
+	noteUpgradePanelReachable()
 	// The panel may push the upgrade binary inline over WS (~13MB); the default
 	// read limit (32KB) would reject that frame and break upgrades.
 	ws.SetReadLimit(64 << 20)
@@ -647,6 +715,14 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 	// after the serve loop has already returned and stopped draining.
 	readCh := make(chan wsproto.Envelope, 4)
 	errCh := make(chan error, 1)
+	// The reader runs on its own context, NOT the session ctx: a
+	// coder/websocket Read whose context is cancelled closes the
+	// connection, which would make the graceful-exit final counters
+	// flush (audit T2) write to a dead socket. The serve loop owns the
+	// shutdown order instead — flush first, then runOnce's deferred
+	// ws.Close ends the reader.
+	readCtx, readCancel := context.WithCancel(context.Background())
+	defer readCancel()
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
@@ -655,7 +731,7 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 			}
 		}()
 		for {
-			env, err := readOne(ctx, ws, dialerReadTimeout)
+			env, err := readOne(readCtx, ws, dialerReadTimeout)
 			if err != nil {
 				errCh <- err
 				return
@@ -683,8 +759,10 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 	for {
 		select {
 		case <-ctx.Done():
+			d.flushFinalCounters(ws)
 			return helloAcked, ctx.Err()
 		case <-d.stop:
+			d.flushFinalCounters(ws)
 			return helloAcked, nil
 		case err := <-errCh:
 			return helloAcked, err
@@ -716,7 +794,8 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 				id := env.ID
 				rev := ar.Rev
 				rules := append([]nft.Rule(nil), ar.Rules...)
-				go d.runApply(sessCtx, ws, applyCh, id, rev, rules)
+				seq := d.applySeq.Add(1)
+				go d.runApply(sessCtx, ws, applyCh, id, rev, rules, seq)
 			case wsproto.TypeUpgrade:
 				var u wsproto.Upgrade
 				if err := json.Unmarshal(env.Payload, &u); err != nil {
@@ -840,37 +919,7 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 			pingFails = 0
 			d.touchProgress()
 		case <-countersT.C:
-			if d.cfg.CountersFn == nil {
-				continue
-			}
-			frames := d.cfg.CountersFn()
-			if len(frames) == 0 {
-				continue
-			}
-			// Frames go out strictly in order (audit E1): a pre-flush
-			// epoch's totals must settle at the panel before the next
-			// epoch's, or the fold at the panel drops the older tail.
-			for i, frame := range frames {
-				cp, err := json.Marshal(wsproto.Counters{Samples: frame})
-				if err != nil {
-					log.Printf("dialer: marshal %s: %v", wsproto.TypeCounters, err)
-					if d.cfg.CountersRequeue != nil {
-						d.cfg.CountersRequeue(frames[i:])
-					}
-					break
-				}
-				if err := d.writeOne(ctx, ws, wsproto.Envelope{Type: wsproto.TypeCounters, Payload: cp}); err != nil {
-					log.Printf("dialer: write %s: %v", wsproto.TypeCounters, err)
-					if d.cfg.CountersRequeue != nil {
-						d.cfg.CountersRequeue(frames[i:])
-					}
-					// Counters are best-effort periodic telemetry; a single
-					// failed write on a flaky link should not tear the whole
-					// control channel down. The reader will still detect a
-					// truly dead conn.
-					break
-				}
-			}
+			d.sendCounterFrames(ctx, ws)
 		case res := <-d.upgradeCh:
 			ap, _ := json.Marshal(res.ack)
 			if err := d.writeOne(ctx, ws, wsproto.Envelope{Type: wsproto.TypeUpgradeAck, ID: res.id, Payload: ap}); err != nil {
@@ -884,10 +933,32 @@ func (d *Dialer) runOnce(ctx context.Context) (helloAcked bool, err error) {
 	}
 }
 
+// applyRulesetSerialized runs OnApply under applyMu and enforces the
+// generation order (audit C-1): a frame whose generation is not newer
+// than the newest committed apply is dropped without touching the data
+// plane — the plane is already strictly newer, so the frame is acked
+// OK and the panel's dispatch completes against the newer state.
+func (d *Dialer) applyRulesetSerialized(ctx context.Context, seq uint64, rev string, rules []nft.Rule) (warning string, err error) {
+	d.applyMu.Lock()
+	defer d.applyMu.Unlock()
+	if seq <= d.appliedSeq.Load() {
+		log.Printf("dialer: dropping stale apply_ruleset rev=%s seq=%d (already applied seq=%d)", rev, seq, d.appliedSeq.Load())
+		return "", nil
+	}
+	if d.cfg.OnApply != nil {
+		warning, err = d.cfg.OnApply(ctx, rev, rules)
+		if err != nil {
+			return "", err
+		}
+	}
+	d.appliedSeq.Store(seq)
+	return warning, nil
+}
+
 // runApply executes OnApply away from the serve select and posts the ack.
 // sessCtx is cancelled when the session ends, so a dropped connection
 // reconnects without waiting for nft to finish.
-func (d *Dialer) runApply(sessCtx context.Context, ws *websocket.Conn, applyCh chan applyDone, id, rev string, rules []nft.Rule) {
+func (d *Dialer) runApply(sessCtx context.Context, ws *websocket.Conn, applyCh chan applyDone, id, rev string, rules []nft.Rule, seq uint64) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("dialer: apply panic: %v", r)
@@ -922,14 +993,10 @@ func (d *Dialer) runApply(sessCtx context.Context, ws *websocket.Conn, applyCh c
 	})
 	ok := true
 	errMsg := ""
-	warning := ""
-	if d.cfg.OnApply != nil {
-		var applyErr error
-		warning, applyErr = d.cfg.OnApply(sessCtx, rev, rules)
-		if applyErr != nil {
-			ok = false
-			errMsg = applyErr.Error()
-		}
+	warning, applyErr := d.applyRulesetSerialized(sessCtx, seq, rev, rules)
+	if applyErr != nil {
+		ok = false
+		errMsg = applyErr.Error()
 	}
 	kaCancel()
 	ap, err := json.Marshal(wsproto.ApplyAck{Rev: rev, OK: ok, Error: errMsg, Warning: warning})

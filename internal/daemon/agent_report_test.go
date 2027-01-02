@@ -111,16 +111,25 @@ func TestRollbackRestoresOnThirdStartWithoutExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Audit D6: a start only counts once the previous start reached
+	// the panel. Each noteUpgradePanelReachable simulates a start
+	// whose dial succeeded but which died before a healthy hello.
 	if RollbackIfUpgradeUnhealthy() {
-		t.Fatal("attempt 1 must not roll back")
+		t.Fatal("first start (nothing counted yet) must not roll back")
 	}
 	got, err := os.ReadFile(exe)
 	if err != nil || string(got) != "new-binary" {
-		t.Fatalf("exe after attempt 1: %s %v", got, err)
+		t.Fatalf("exe after first start: %s %v", got, err)
 	}
+	noteUpgradePanelReachable()
+	if RollbackIfUpgradeUnhealthy() {
+		t.Fatal("attempt 1 must not roll back")
+	}
+	noteUpgradePanelReachable()
 	if RollbackIfUpgradeUnhealthy() {
 		t.Fatal("attempt 2 must not roll back")
 	}
+	noteUpgradePanelReachable()
 	if !RollbackIfUpgradeUnhealthy() {
 		t.Fatal("attempt 3 must roll back")
 	}
@@ -143,6 +152,40 @@ func TestRollbackRestoresOnThirdStartWithoutExit(t *testing.T) {
 	}
 }
 
+// Audit D6: while the panel is down, node restarts must never count
+// toward rollback — a healthy new binary survives a panel outage.
+func TestRollbackIgnoresStartsWhilePanelDown(t *testing.T) {
+	dir := t.TempDir()
+	SetUpgradeDir(dir)
+	t.Cleanup(func() {
+		ResetUpgradeStateForTest()
+		SetUpgradeDir("/var/lib/nft")
+	})
+	exe := filepath.Join(dir, "nft-agent")
+	bak := exe + ".prev"
+	_ = os.WriteFile(exe, []byte("new-binary"), 0o755)
+	_ = os.WriteFile(bak, []byte("old-binary"), 0o755)
+	if err := writePending(upgradePending{Exe: exe, Bak: bak, Attempts: 0, Version: "v0.10.0"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if RollbackIfUpgradeUnhealthy() {
+			t.Fatalf("start %d during panel outage must not roll back", i+1)
+		}
+	}
+	p, err := readPending()
+	if err != nil || p == nil {
+		t.Fatalf("pending: %v %v", p, err)
+	}
+	if p.Attempts != 0 {
+		t.Fatalf("attempts = %d, want 0 while panel unseen", p.Attempts)
+	}
+	got, _ := os.ReadFile(exe)
+	if string(got) != "new-binary" {
+		t.Fatalf("exe = %q, want new binary untouched", got)
+	}
+}
+
 func TestRollbackTimeoutRestartsWithoutHello(t *testing.T) {
 	dir := t.TempDir()
 	SetUpgradeDir(dir)
@@ -161,7 +204,7 @@ func TestRollbackTimeoutRestartsWithoutHello(t *testing.T) {
 	bak := exe + ".prev"
 	_ = os.WriteFile(exe, []byte("new"), 0o755)
 	_ = os.WriteFile(bak, []byte("old"), 0o755)
-	_ = writePending(upgradePending{Exe: exe, Bak: bak, Attempts: 2})
+	_ = writePending(upgradePending{Exe: exe, Bak: bak, Attempts: 2, PanelSeen: true})
 	if !RollbackIfUpgradeUnhealthy() {
 		t.Fatal("want rollback")
 	}

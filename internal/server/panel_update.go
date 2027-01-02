@@ -489,6 +489,14 @@ func (s *Server) apiGetPanelUpdate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiStartPanelUpdate(w http.ResponseWriter, r *http.Request) {
+	// Serialize the whole start sequence (audit C-4): the running
+	// check, the (network) latest-release fetch, the running-status
+	// write and the upgrade launch must be atomic against a second
+	// concurrent start, or two requests can both pass the check and
+	// double-start the upgrade.
+	s.panelUpdateMu.Lock()
+	defer s.panelUpdateMu.Unlock()
+
 	u := userFromCtx(r.Context())
 	current := serverVersion()
 	st := resolvePanelUpdateStatus(readPanelUpdateStatus(), current)

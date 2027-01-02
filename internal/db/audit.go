@@ -5,6 +5,24 @@ import (
 	"strings"
 )
 
+// WriteAuditToDBFile writes one audit row directly into the database
+// file at path (audit B-6). The migrate-import path uses it to record
+// the import in the *incoming* database: the audit row written to the
+// live DB would be overwritten together with that DB when the staged
+// snapshot is applied, so the record must travel inside the snapshot.
+func WriteAuditToDBFile(path string, userID int64, action, target, payload string) error {
+	d, err := sql.Open("sqlite", path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	if err := WriteAudit(d, userID, action, target, payload); err != nil {
+		return err
+	}
+	_, _ = d.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return nil
+}
+
 // AuditLog is one operator-visible audit record, joined with the actor's name.
 type AuditLog struct {
 	ID       int64  `json:"id"`

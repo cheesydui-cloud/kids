@@ -42,13 +42,13 @@ func ClashProxyYAML(uri, name string) (string, bool) {
 		return clashTrojan(uri, name)
 	case "hy2", "hysteria2":
 		return clashHy2(uri, name)
-		case "socks5", "socks5h", "socks":
-			return clashSocks5(uri, name)
-		case "mieru", "mierus":
-			return clashMieru(uri, name)
-		default:
-			return "", false
-		}
+	case "socks5", "socks5h", "socks":
+		return clashSocks5(uri, name)
+	case "mieru", "mierus":
+		return clashMieru(uri, name)
+	default:
+		return "", false
+	}
 }
 
 // NamedURI is a display name paired with a proxy URI for profile assembly.
@@ -517,18 +517,46 @@ func splitHP(s string) (string, int, bool) {
 	return host, port, true
 }
 
+// yamlQuoted renders s as a YAML double-quoted scalar. Beyond backslash
+// and quote, every control character is escaped (\n, \r, \t, \xXX for the
+// rest) so a poisoned field — e.g. a node name carrying a raw newline —
+// can never break out of the scalar and inject new keys into the whole
+// subscription document. Invalid UTF-8 bytes are replaced with U+FFFD
+// (range decoding already yields RuneError for them, written back as the
+// replacement character).
 func yamlQuoted(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return `"` + s + `"`
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch {
+		case r == '\\':
+			b.WriteString(`\\`)
+		case r == '"':
+			b.WriteString(`\"`)
+		case r == '\n':
+			b.WriteString(`\n`)
+		case r == '\r':
+			b.WriteString(`\r`)
+		case r == '\t':
+			b.WriteString(`\t`)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, `\x%02x`, r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func yamlScalar(s string) string {
-	if s == "" || strings.ContainsAny(s, ":#{}[],&*?|>!%@`'\" \t") {
+	if s == "" || strings.ContainsAny(s, ":#{}[],&*?|>!%@`'\" \t") || strings.ContainsFunc(s, isControlRune) {
 		return yamlQuoted(s)
 	}
 	return s
 }
+
+func isControlRune(r rune) bool { return r < 0x20 || r == 0x7f }
 
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {

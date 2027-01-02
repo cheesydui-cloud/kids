@@ -115,6 +115,11 @@ func (s *Server) apiServeBrandingLogo(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 	w.Header().Set("Pragma", "no-cache")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// An uploaded SVG is an active document: opened directly (top-level
+	// navigation) its script would run in the panel origin. The sandbox CSP
+	// keeps it inert on direct open while <img> embedding still renders it.
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Content-Disposition", "inline")
 	http.ServeFile(w, r, path)
 }
 

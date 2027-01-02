@@ -20,7 +20,18 @@ import (
 	"nft/internal/wsproto"
 )
 
+// beginUpgrade claims the single upgrade slot; endUpgrade frees it.
+func (d *Dialer) beginUpgrade() bool { return d.upgradeInFlight.CompareAndSwap(false, true) }
+func (d *Dialer) endUpgrade()        { d.upgradeInFlight.Store(false) }
+
 func (d *Dialer) handleUpgrade(ctx context.Context, u wsproto.Upgrade) wsproto.UpgradeAck {
+	// Single-flight (audit C-3): a second upgrade frame arriving while
+	// one is already running is refused, never queued — both would
+	// stage the same .prev backup and pending marker.
+	if !d.beginUpgrade() {
+		return wsproto.UpgradeAck{Error: "已有升级正在进行中"}
+	}
+	defer d.endUpgrade()
 	log.Printf("upgrade: received version=%s sha256=%s size=%d data=%d from=%s",
 		u.Version, u.SHA256, u.Size, len(u.Data), u.DownloadAt)
 

@@ -2,6 +2,7 @@ package db
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
@@ -10,11 +11,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,9 +30,105 @@ const (
 	migrateSubKeyName   = SubTokenKeyFile
 	MigrateIncomingDir  = "migrate-incoming"
 	MigrateReadyName    = "ready"
+	// MigrateApplyProgressName records how far ApplyStagedMigrate got
+	// (audit B-1). Without it a crash mid-apply left a half-swapped data
+	// dir that errored on every start and Fatalf-looped the panel.
+	MigrateApplyProgressName = "apply-progress"
 	// MaxExtractBytes caps uncompressed payload so a crafted archive cannot fill the disk.
 	MaxExtractBytes int64 = 2 << 30
+	// MaxExtractEntries caps the number of tar entries (audit B-S3) so a
+	// flood of tiny files cannot exhaust inodes before the byte cap trips.
+	MaxExtractEntries = 10000
+	// StagedMigrateMaxAge bounds how long a staged snapshot may sit
+	// unapplied (audit B-8). Both import paths restart the panel
+	// immediately, so 24h is generous for a manual --no-restart staging;
+	// beyond it the snapshot is stale relative to live writes and must
+	// not silently overwrite them on some later unrelated restart.
+	StagedMigrateMaxAge = 24 * time.Hour
 )
+
+// stageMu serializes StageIncoming against itself and against
+// ApplyStagedMigrate (audit B-S4): two admins importing at once must
+// never interleave copies into one mixed incoming snapshot.
+var stageMu sync.Mutex
+
+// Apply stage markers, in order. A stage counts as done when the
+// progress file contains its name or a later stage.
+const (
+	applyStageBackup = "backup"
+	applyStageDB     = "db"
+	applyStageKey    = "key"
+	applyStageBrand  = "brand"
+	applyStageDocs   = "docs"
+)
+
+var applyStageOrder = []string{applyStageBackup, applyStageDB, applyStageKey, applyStageBrand, applyStageDocs}
+
+func applyStageReached(progress, stage string) bool {
+	pi, si := -1, -1
+	for i, s := range applyStageOrder {
+		if s == progress {
+			pi = i
+		}
+		if s == stage {
+			si = i
+		}
+	}
+	return pi >= si && si >= 0
+}
+
+func readApplyProgress(inc string) string {
+	b, err := os.ReadFile(filepath.Join(inc, MigrateApplyProgressName))
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func writeApplyProgress(inc, stage string) error {
+	p := filepath.Join(inc, MigrateApplyProgressName)
+	if err := writeFileSync(p, []byte(stage+"\n"), 0o600); err != nil {
+		return err
+	}
+	return syncDir(inc)
+}
+
+// writeFileSync writes data and fsyncs before returning (audit B-S2).
+func writeFileSync(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// syncDir fsyncs a directory so a rename/create inside it survives a
+// power loss (audit B-S2).
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+
+func syncFile(path string) error {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
 
 // MigrateManifest describes a lossless panel snapshot. File hashes are SHA-256 of
 // the archived bytes (slash-separated paths, no leading "./").
@@ -298,21 +397,40 @@ func ExtractMigrateArchive(r io.Reader, destDir string) (*MigrateManifest, error
 // with the passphrase first when it is sealed (audit B3). Plain legacy
 // archives ignore the passphrase.
 func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase string) (*MigrateManifest, error) {
+	return ExtractMigrateArchiveWithVersion(r, destDir, passphrase, "")
+}
+
+// ExtractMigrateArchiveWithVersion is ExtractMigrateArchiveWithPassphrase
+// plus a panel-version compatibility check (audit B-S5) when
+// currentVersion is non-empty. Extraction streams (audit B-7): a plain
+// archive is never fully buffered; only a sealed archive is read whole,
+// because AES-GCM opening inherently needs the full ciphertext. Any
+// failure removes destDir so a rejected package leaves no half package
+// behind (audit B-S3).
+func ExtractMigrateArchiveWithVersion(r io.Reader, destDir string, passphrase, currentVersion string) (man *MigrateManifest, err error) {
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		return nil, err
 	}
-	// Read the whole upload first so a sealed archive can be opened
-	// before streaming extraction (audit B3); the upload cap matches
-	// the HTTP layer's (1GB package + slack).
-	pkg, err := io.ReadAll(io.LimitReader(r, (1<<30)+64<<20))
-	if err != nil {
-		return nil, err
+	defer func() {
+		if err != nil {
+			_ = os.RemoveAll(destDir)
+		}
+	}()
+
+	br := bufio.NewReader(r)
+	var src io.Reader = br
+	if magic, perr := br.Peek(len(migrateEncMagic)); perr == nil && IsEncryptedMigrateArchive(magic) {
+		pkg, rerr := io.ReadAll(io.LimitReader(br, (1<<30)+64<<20))
+		if rerr != nil {
+			return nil, rerr
+		}
+		plain, oerr := OpenMigrateArchive(pkg, passphrase)
+		if oerr != nil {
+			return nil, oerr
+		}
+		src = bytes.NewReader(plain)
 	}
-	pkg, err = OpenMigrateArchive(pkg, passphrase)
-	if err != nil {
-		return nil, err
-	}
-	gr, err := gzip.NewReader(bytes.NewReader(pkg))
+	gr, err := gzip.NewReader(src)
 	if err != nil {
 		return nil, fmt.Errorf("不是有效的搬家包（gzip）")
 	}
@@ -320,6 +438,7 @@ func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase
 	tr := tar.NewReader(gr)
 
 	var written int64
+	var entries int
 	got := map[string]string{}
 	for {
 		h, err := tr.Next()
@@ -328,6 +447,10 @@ func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase
 		}
 		if err != nil {
 			return nil, fmt.Errorf("搬家包损坏: %w", err)
+		}
+		entries++
+		if entries > MaxExtractEntries {
+			return nil, fmt.Errorf("搬家包文件条目过多（上限 %d）", MaxExtractEntries)
 		}
 		name := sanitizeTarName(h.Name)
 		if name == "" {
@@ -356,7 +479,11 @@ func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase
 			if err != nil {
 				return nil, err
 			}
-			n, copyErr := io.Copy(f, io.LimitReader(tr, h.Size+1))
+			// Hash while streaming to disk (audit B-S3): the hash is
+			// verified against the manifest below and any mismatch
+			// discards the whole extract via the deferred cleanup.
+			sum := sha256.New()
+			n, copyErr := io.Copy(io.MultiWriter(f, sum), io.LimitReader(tr, h.Size+1))
 			_ = f.Close()
 			if copyErr != nil {
 				return nil, copyErr
@@ -365,11 +492,7 @@ func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase
 				return nil, fmt.Errorf("搬家包文件 %s 长度不符", name)
 			}
 			written += n
-			sum, err := hashFile(target)
-			if err != nil {
-				return nil, err
-			}
-			got[name] = sum
+			got[name] = hex.EncodeToString(sum.Sum(nil))
 		default:
 			// skip other types
 		}
@@ -380,24 +503,39 @@ func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase
 	if err != nil {
 		return nil, fmt.Errorf("搬家包缺少 manifest.json")
 	}
-	var man MigrateManifest
-	if err := json.Unmarshal(raw, &man); err != nil {
+	var m MigrateManifest
+	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, fmt.Errorf("manifest.json 无法解析")
 	}
-	if man.Format != MigrateFormatV1 {
-		return nil, fmt.Errorf("不支持的搬家包格式 %q", man.Format)
+	if m.Format != MigrateFormatV1 {
+		return nil, fmt.Errorf("不支持的搬家包格式 %q", m.Format)
+	}
+	// Audit B-S5: the package version must not be newer than this panel.
+	if cv := strings.TrimSpace(currentVersion); cv != "" && cv != "dev" &&
+		m.PanelVersion != "" && comparePanelVersion(m.PanelVersion, cv) > 0 {
+		return nil, fmt.Errorf("搬家包来自更新的面板版本 %s（本机 %s），请先升级本机再导入", m.PanelVersion, cv)
 	}
 	dbPath := filepath.Join(destDir, migrateDBName)
 	if _, err := os.Stat(dbPath); err != nil {
 		return nil, fmt.Errorf("搬家包缺少 panel.db")
 	}
-	for name, want := range man.Files {
+	for name, want := range m.Files {
 		if name == migrateManifestName {
 			continue
 		}
 		have, ok := got[name]
 		if !ok || !strings.EqualFold(have, want) {
 			return nil, fmt.Errorf("搬家包校验失败: %s", name)
+		}
+	}
+	// Audit B-9: reverse check — a file the manifest does not list must
+	// not ride along into the data directory.
+	for name := range got {
+		if name == migrateManifestName {
+			continue
+		}
+		if _, ok := m.Files[name]; !ok {
+			return nil, fmt.Errorf("搬家包含清单外文件: %s", name)
 		}
 	}
 
@@ -410,16 +548,58 @@ func ExtractMigrateArchiveWithPassphrase(r io.Reader, destDir string, passphrase
 		return nil, fmt.Errorf("搬家包数据库无法打开: %w", err)
 	}
 	users, uerr := CountUsers(opened)
+	// Audit B-S5: node/rule counts are re-counted from the package DB,
+	// never trusted from the manifest's self-reported numbers.
+	nodes, nerr := CountNodes(opened)
+	rules, rerr := CountRules(opened)
 	_, _ = opened.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_ = opened.Close()
 	if uerr != nil {
 		return nil, uerr
 	}
+	if nerr != nil {
+		return nil, nerr
+	}
+	if rerr != nil {
+		return nil, rerr
+	}
 	if users < 1 {
 		return nil, fmt.Errorf("搬家包里没有用户，拒绝导入")
 	}
-	man.Users = users
-	return &man, nil
+	m.Users, m.Nodes, m.Rules = users, nodes, rules
+	return &m, nil
+}
+
+// comparePanelVersion compares dotted version tags ("v0.26.2"); it
+// returns -1/0/1 like strings.Compare on the numeric parts.
+func comparePanelVersion(a, b string) int {
+	pa, pb := parsePanelVersion(a), parsePanelVersion(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] != pb[i] {
+			if pa[i] < pb[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+func parsePanelVersion(v string) [3]int {
+	var out [3]int
+	v = strings.TrimSpace(v)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	if i := strings.IndexAny(v, "-+"); i >= 0 {
+		v = v[:i]
+	}
+	for i, p := range strings.Split(v, ".") {
+		if i >= 3 {
+			break
+		}
+		out[i], _ = strconv.Atoi(p)
+	}
+	return out
 }
 
 func sanitizeTarName(name string) string {
@@ -499,6 +679,12 @@ func ReadyMarker(dataDir string) string {
 // StageIncoming copies a validated extract dir into <dataDir>/migrate-incoming
 // and writes the ready marker. The next panel start applies it.
 func StageIncoming(dataDir, extractDir string) error {
+	stageMu.Lock()
+	defer stageMu.Unlock()
+	return stageIncomingLocked(dataDir, extractDir)
+}
+
+func stageIncomingLocked(dataDir, extractDir string) error {
 	if strings.TrimSpace(dataDir) == "" {
 		return fmt.Errorf("数据目录未知")
 	}
@@ -507,82 +693,201 @@ func StageIncoming(dataDir, extractDir string) error {
 	if err := os.MkdirAll(inc, 0o700); err != nil {
 		return err
 	}
-	if err := copyFile(filepath.Join(extractDir, migrateDBName), filepath.Join(inc, migrateDBName)); err != nil {
+	// Audit B-3: every copy is checked. A failed key/brand/docs copy
+	// aborts the stage and removes the partial snapshot instead of
+	// writing ready over an incomplete package.
+	fail := func(err error) error {
+		_ = os.RemoveAll(inc)
 		return err
 	}
-	_ = copyFile(filepath.Join(extractDir, migrateSubKeyName), filepath.Join(inc, migrateSubKeyName))
-	_ = copyDirIfExists(filepath.Join(extractDir, migrateBrandDir), filepath.Join(inc, migrateBrandDir))
-	_ = copyDirIfExists(filepath.Join(extractDir, migrateDocsDir), filepath.Join(inc, migrateDocsDir))
-	return os.WriteFile(filepath.Join(inc, MigrateReadyName), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
+	if err := copyFile(filepath.Join(extractDir, migrateDBName), filepath.Join(inc, migrateDBName)); err != nil {
+		return fail(err)
+	}
+	keySrc := filepath.Join(extractDir, migrateSubKeyName)
+	if _, err := os.Stat(keySrc); err == nil {
+		if err := copyFile(keySrc, filepath.Join(inc, migrateSubKeyName)); err != nil {
+			return fail(fmt.Errorf("暂存订阅密钥失败: %w", err))
+		}
+	} else if !os.IsNotExist(err) {
+		return fail(err)
+	}
+	if err := copyDirIfExists(filepath.Join(extractDir, migrateBrandDir), filepath.Join(inc, migrateBrandDir)); err != nil {
+		return fail(fmt.Errorf("暂存 Logo 目录失败: %w", err))
+	}
+	if err := copyDirIfExists(filepath.Join(extractDir, migrateDocsDir), filepath.Join(inc, migrateDocsDir)); err != nil {
+		return fail(fmt.Errorf("暂存文档资源失败: %w", err))
+	}
+	if err := writeFileSync(filepath.Join(inc, MigrateReadyName), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600); err != nil {
+		return fail(err)
+	}
+	return syncDir(inc)
+}
+
+// CancelStagedMigrate drops a staged-but-unapplied snapshot (audit
+// B-8's cancel entry point). It reports whether anything was staged. A
+// snapshot whose apply already started is left alone: Apply's resume
+// path owns it.
+func CancelStagedMigrate(dataDir string) (bool, error) {
+	stageMu.Lock()
+	defer stageMu.Unlock()
+	inc := IncomingDir(dataDir)
+	if _, err := os.Stat(filepath.Join(inc, MigrateReadyName)); err != nil {
+		return false, nil
+	}
+	if readApplyProgress(inc) != "" {
+		return false, fmt.Errorf("暂存快照已开始套用，无法取消")
+	}
+	if err := os.RemoveAll(inc); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ApplyStagedMigrate swaps a staged incoming snapshot over the live data dir.
 // Call before opening the live DB (process start). No-op if no ready marker.
+//
+// Audit B-1: each completed step is recorded in an apply-progress file
+// inside the incoming dir. A crash mid-apply therefore resumes (or
+// finishes) on the next start instead of erroring on the already-moved
+// panel.db and Fatalf-looping the panel. Every step is idempotent, so
+// re-running a completed step is harmless. Audit B-8: a ready marker
+// older than StagedMigrateMaxAge (and never started) is stale — it is
+// dropped with a warning, never silently applied.
 func ApplyStagedMigrate(dbPath string) error {
+	stageMu.Lock()
+	defer stageMu.Unlock()
 	dataDir := DataDirFromDBPath(dbPath)
 	if dataDir == "" {
 		return nil
 	}
 	inc := IncomingDir(dataDir)
 	ready := filepath.Join(inc, MigrateReadyName)
-	if _, err := os.Stat(ready); err != nil {
+	readyRaw, err := os.ReadFile(ready)
+	if err != nil {
 		return nil
 	}
+	progress := readApplyProgress(inc)
+	if progress == "" {
+		stagedAt, perr := time.Parse(time.RFC3339, strings.TrimSpace(string(readyRaw)))
+		if perr != nil || time.Since(stagedAt) > StagedMigrateMaxAge {
+			log.Printf("migrate: dropping stale staged snapshot in %s (ready=%q)", inc, strings.TrimSpace(string(readyRaw)))
+			_ = os.RemoveAll(inc)
+			return nil
+		}
+	}
+
 	srcDB := filepath.Join(inc, migrateDBName)
-	if _, err := os.Stat(srcDB); err != nil {
+	_, srcDBErr := os.Stat(srcDB)
+	dbDone := applyStageReached(progress, applyStageDB)
+	if srcDBErr != nil && !dbDone {
 		return fmt.Errorf("待导入快照缺少 panel.db")
 	}
 
-	bakDir := filepath.Join(dataDir, "backups")
-	_ = ensureDir(bakDir)
-	stamp := time.Now().Format("20060102-150405")
-	if _, err := os.Stat(dbPath); err == nil {
-		bak := filepath.Join(bakDir, "panel-pre-migrate-"+stamp+".db")
-		if err := snapshotLiveDB(dbPath, bak); err != nil {
-			return fmt.Errorf("备份当前数据库失败: %w", err)
+	if !applyStageReached(progress, applyStageBackup) {
+		bakDir := filepath.Join(dataDir, "backups")
+		// Audit B-11: the pre-migrate backup holds a full credential
+		// copy — owner-only directory and file.
+		if err := ensureDir(bakDir); err != nil {
+			return err
 		}
+		_ = os.Chmod(bakDir, 0o700)
+		stamp := time.Now().Format("20060102-150405")
+		if _, err := os.Stat(dbPath); err == nil {
+			bak := filepath.Join(bakDir, "panel-pre-migrate-"+stamp+".db")
+			if err := snapshotLiveDB(dbPath, bak); err != nil {
+				return fmt.Errorf("备份当前数据库失败: %w", err)
+			}
+			_ = os.Chmod(bak, 0o600)
+		}
+		if err := writeApplyProgress(inc, applyStageBackup); err != nil {
+			return err
+		}
+		progress = applyStageBackup
 	}
 
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
-	if err := replaceFile(srcDB, dbPath); err != nil {
-		return fmt.Errorf("替换数据库失败: %w", err)
-	}
-	srcKey := filepath.Join(inc, migrateSubKeyName)
-	if _, err := os.Stat(srcKey); err == nil {
-		if err := replaceFile(srcKey, filepath.Join(dataDir, migrateSubKeyName)); err != nil {
-			return fmt.Errorf("替换订阅密钥失败: %w", err)
+	if !dbDone {
+		_ = os.Remove(dbPath + "-wal")
+		_ = os.Remove(dbPath + "-shm")
+		if err := replaceFile(srcDB, dbPath); err != nil {
+			return fmt.Errorf("替换数据库失败: %w", err)
 		}
+		if err := syncFile(dbPath); err != nil {
+			return fmt.Errorf("同步数据库失败: %w", err)
+		}
+		_ = syncDir(dataDir)
+		if err := writeApplyProgress(inc, applyStageDB); err != nil {
+			return err
+		}
+		progress = applyStageDB
+	}
+	if !applyStageReached(progress, applyStageKey) {
+		srcKey := filepath.Join(inc, migrateSubKeyName)
+		if _, err := os.Stat(srcKey); err == nil {
+			if err := replaceFile(srcKey, filepath.Join(dataDir, migrateSubKeyName)); err != nil {
+				return fmt.Errorf("替换订阅密钥失败: %w", err)
+			}
+			_ = syncDir(dataDir)
+		}
+		if err := writeApplyProgress(inc, applyStageKey); err != nil {
+			return err
+		}
+		progress = applyStageKey
 	}
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
 
-	if err := replaceDirIfPresent(filepath.Join(inc, migrateBrandDir), filepath.Join(dataDir, migrateBrandDir)); err != nil {
-		return fmt.Errorf("替换 Logo 目录失败: %w", err)
+	if !applyStageReached(progress, applyStageBrand) {
+		if err := replaceDirIfPresent(filepath.Join(inc, migrateBrandDir), filepath.Join(dataDir, migrateBrandDir)); err != nil {
+			return fmt.Errorf("替换 Logo 目录失败: %w", err)
+		}
+		if err := writeApplyProgress(inc, applyStageBrand); err != nil {
+			return err
+		}
+		progress = applyStageBrand
 	}
-	if err := replaceDirIfPresent(filepath.Join(inc, migrateDocsDir), filepath.Join(dataDir, migrateDocsDir)); err != nil {
-		return fmt.Errorf("替换文档资源失败: %w", err)
+	if !applyStageReached(progress, applyStageDocs) {
+		if err := replaceDirIfPresent(filepath.Join(inc, migrateDocsDir), filepath.Join(dataDir, migrateDocsDir)); err != nil {
+			return fmt.Errorf("替换文档资源失败: %w", err)
+		}
+		if err := writeApplyProgress(inc, applyStageDocs); err != nil {
+			return err
+		}
 	}
 	return os.RemoveAll(inc)
+}
+
+// walCheckpointTruncate runs a TRUNCATE checkpoint and reports failure
+// (audit B-S1): a busy or errored checkpoint means the WAL tail is not
+// in the main file, so a snapshot taken now would silently lose it.
+func walCheckpointTruncate(d *sql.DB) error {
+	var busy, logFrames, checkpointed int
+	if err := d.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil {
+		return err
+	}
+	if busy != 0 {
+		return fmt.Errorf("wal_checkpoint busy (log=%d checkpointed=%d)", logFrames, checkpointed)
+	}
+	return nil
 }
 
 func snapshotLiveDB(src, dest string) error {
 	d, err := sql.Open("sqlite", src+"?_pragma=busy_timeout(5000)")
 	if err != nil {
-		return copyFile(src, dest)
+		return err
 	}
-	_, _ = d.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
-	berr := Backup(d, dest)
-	_ = d.Close()
-	if berr != nil {
-		return copyFile(src, dest)
+	defer d.Close()
+	// Audit B-S1: no silent fallback to a bare file copy — if the
+	// checkpoint or the VACUUM snapshot fails, the backup fails loudly
+	// instead of producing a copy that is missing its WAL tail.
+	if err := walCheckpointTruncate(d); err != nil {
+		return fmt.Errorf("checkpoint 当前数据库失败: %w", err)
 	}
-	return nil
+	return Backup(d, dest)
 }
 
 func replaceFile(src, dest string) error {
 	if err := os.Rename(src, dest); err == nil {
-		return nil
+		return syncDir(filepath.Dir(dest))
 	}
 	if err := copyFile(src, dest); err != nil {
 		return err
@@ -667,10 +972,17 @@ func copyFile(src, dest string) error {
 		return err
 	}
 	_, copyErr := io.Copy(out, in)
+	// Audit B-S2: fsync the temp file before the rename and the parent
+	// directory after it, so a power loss cannot resurrect a torn copy.
+	syncErr := out.Sync()
 	closeErr := out.Close()
 	if copyErr != nil {
 		_ = os.Remove(tmp)
 		return copyErr
+	}
+	if syncErr != nil {
+		_ = os.Remove(tmp)
+		return syncErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(tmp)
@@ -680,5 +992,5 @@ func copyFile(src, dest string) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(dest))
 }

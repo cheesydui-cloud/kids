@@ -11,14 +11,17 @@ import { api } from '../../lib/api'
 // disappears and this route bounces back to /my; the API refuses as well.
 export default function MyTopology() {
   const [allowed, setAllowed] = useState(null)
+  const [checkFailed, setCheckFailed] = useState(false)
   useEffect(() => {
     let live = true
     api.get('/my/subscribe')
-      .then(d => { if (live) setAllowed(d?.user_topology_enabled !== false) })
-      .catch(() => { if (live) setAllowed(true) })
+      .then(d => { if (live) { setAllowed(d?.user_topology_enabled !== false); setCheckFailed(false) } })
+      // Fail closed: if the switch cannot be confirmed, do not render the
+      // page on a guess — show an unavailable notice instead.
+      .catch(() => { if (live) { setAllowed(false); setCheckFailed(true) } })
     return () => { live = false }
   }, [])
-  if (allowed === false) return <Navigate to="/my" replace />
+  if (allowed === false && !checkFailed) return <Navigate to="/my" replace />
   return (
     <Layout>
       <div className="sub-page">
@@ -26,7 +29,11 @@ export default function MyTopology() {
         <div className="mb-3">
           <Link to="/my" className="text-[13px] text-ink-mut hover:text-ink-soft">← 返回我的订阅</Link>
         </div>
-        <TopologyView admin={false} />
+        {checkFailed ? (
+          <div className="text-sm text-ink-mut py-8 text-center">暂时无法确认拓扑功能状态，请稍后刷新重试。</div>
+        ) : (
+          <TopologyView admin={false} />
+        )}
       </div>
     </Layout>
   )

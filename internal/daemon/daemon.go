@@ -388,8 +388,8 @@ func (d *Daemon) effectivePanelLease() time.Duration {
 	if env := envPanelLease(); env > 0 {
 		return env
 	}
-	if d.panelLease > 0 {
-		return d.panelLease
+	if v := d.panelLease.Load(); v > 0 {
+		return time.Duration(v)
 	}
 	return defaultPanelLease
 }
@@ -556,7 +556,7 @@ func (d *Daemon) newPanelDialer() *Dialer {
 		SnapshotFn:      d.snapshotCounters,
 		OnConfigUpdate: func(poolSize int, lease time.Duration) {
 			if lease > 0 {
-				d.panelLease = lease
+				d.panelLease.Store(int64(lease))
 			}
 			if dp, ok := d.dp.(*forward.Dataplane); ok {
 				dp.SetPoolSize(poolSize)

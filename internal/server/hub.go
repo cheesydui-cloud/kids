@@ -69,10 +69,39 @@ type Hub struct {
 	conns        map[int64]*agentConn
 	speedCache   *speedCache
 	counterSnaps counterSnapCache
+
+	// upgradeMu guards upgradeInFlight, the per-node upgrade
+	// single-flight (audit C-3): a node may have only one upgrade in
+	// flight across both the synchronous (SendUpgrade) and the
+	// fire-and-forget (DispatchUpgrade) paths, so a single upgrade and
+	// an upgrade-all can never push competing upgrades to one agent.
+	upgradeMu       sync.Mutex
+	upgradeInFlight map[int64]bool
 }
 
 func NewHub(d *sql.DB) *Hub {
-	return &Hub{DB: d, conns: make(map[int64]*agentConn), speedCache: newSpeedCache()}
+	return &Hub{DB: d, conns: make(map[int64]*agentConn), speedCache: newSpeedCache(), upgradeInFlight: make(map[int64]bool)}
+}
+
+// beginNodeUpgrade claims nodeID's upgrade slot, reporting false when
+// an upgrade is already in flight for the node.
+func (h *Hub) beginNodeUpgrade(nodeID int64) bool {
+	h.upgradeMu.Lock()
+	defer h.upgradeMu.Unlock()
+	if h.upgradeInFlight == nil {
+		h.upgradeInFlight = make(map[int64]bool)
+	}
+	if h.upgradeInFlight[nodeID] {
+		return false
+	}
+	h.upgradeInFlight[nodeID] = true
+	return true
+}
+
+func (h *Hub) endNodeUpgrade(nodeID int64) {
+	h.upgradeMu.Lock()
+	delete(h.upgradeInFlight, nodeID)
+	h.upgradeMu.Unlock()
 }
 
 type agentConn struct {
@@ -265,6 +294,10 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	go h.writerLoop(ac)
 	go h.counterLoop(ac)
 	go h.reconcileOnConnect(node.ID, hello.LastAppliedRev)
+	// Bound post-auth frames to the same 4MB the hello path enforces via
+	// LimitReader (hubMaxReadBytes); without a read limit one oversized
+	// frame from an authenticated agent is buffered whole in memory.
+	ac.ws.SetReadLimit(hubMaxReadBytes)
 	h.readerLoop(ctx, ac)
 }
 
@@ -306,12 +339,20 @@ func (h *Hub) registerConn(ac *agentConn) {
 
 func (h *Hub) unregisterConn(ac *agentConn) {
 	h.mu.Lock()
+	// Only the connection still registered for the node may stamp it
+	// offline (audit C-S3): when a reconnect displaces this connection,
+	// the newer one is live, and stamping offline here produced a bogus
+	// offline window of about one ping cycle.
+	current := false
 	if cur, ok := h.conns[ac.nodeID]; ok && cur == ac {
 		delete(h.conns, ac.nodeID)
+		current = true
 	}
 	h.mu.Unlock()
 	ac.signalClose()
-	_ = db.MarkNodeOffline(h.DB, ac.nodeID)
+	if current {
+		_ = db.MarkNodeOffline(h.DB, ac.nodeID)
+	}
 }
 
 // DisconnectNode drops the node's live agent connection, if any. Used
@@ -552,7 +593,22 @@ func (h *Hub) SendProbe(nodeID int64, target string) (wsproto.ProbeAck, error) {
 	return h.SendProbeMode(nodeID, target, "")
 }
 
+// SendProbeTimeout is SendProbe with a caller-chosen wait bound (<= 0
+// keeps the default 10s). Used on latency-sensitive paths such as the
+// auto-switch fast chain probe, where the generic 10s timeout would
+// stall the caller.
+func (h *Hub) SendProbeTimeout(nodeID int64, target string, timeout time.Duration) (wsproto.ProbeAck, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	return h.sendProbe(nodeID, target, "", timeout)
+}
+
 func (h *Hub) SendProbeMode(nodeID int64, target, mode string) (wsproto.ProbeAck, error) {
+	return h.sendProbe(nodeID, target, mode, 10*time.Second)
+}
+
+func (h *Hub) sendProbe(nodeID int64, target, mode string, timeout time.Duration) (wsproto.ProbeAck, error) {
 	h.mu.RLock()
 	ac, ok := h.conns[nodeID]
 	h.mu.RUnlock()
@@ -580,7 +636,7 @@ func (h *Hub) SendProbeMode(nodeID int64, target, mode string) (wsproto.ProbeAck
 			return wsproto.ProbeAck{}, fmt.Errorf("malformed probe_ack: %w", err)
 		}
 		return ack, nil
-	case <-time.After(10 * time.Second):
+	case <-time.After(timeout):
 		return wsproto.ProbeAck{}, errors.New("probe timeout")
 	case <-ac.closed:
 		return wsproto.ProbeAck{}, errors.New("connection closed")

@@ -25,6 +25,9 @@ func TestLegacyProcKind(t *testing.T) {
 		{"singbox payload binary", []string{dir + "/singbox/sing-box", "run", "-c", dir + "/singbox/config.json"}, dir + "/singbox/sing-box", "singbox"},
 		{"singbox system binary our config", []string{"/usr/bin/sing-box", "run", "-c", dir + "/singbox/config.json"}, "/usr/bin/sing-box", "singbox"},
 		// Strangers that must never match:
+		{"child of another instance", []string{"/usr/local/bin/nft-agent", "cellgw", "--config", "/var/lib/other/cellgw/config.json"}, "/usr/local/bin/nft-agent", ""},
+		{"child mode without our dir", []string{"/usr/local/bin/nft-agent", "cellgw"}, "/usr/local/bin/nft-agent", ""},
+		{"singbox adjacent prefix dir", []string{"/usr/bin/sing-box", "run", "-c", "/var/lib/nft/cellgw2/config.json"}, "/usr/bin/sing-box", ""},
 		{"the daemon itself", []string{"/usr/local/bin/nft-agent", "daemon", "--state", "/var/lib/nft/state.json"}, "/usr/local/bin/nft-agent", ""},
 		{"someone elses sing-box", []string{"/usr/bin/sing-box", "run", "-c", "/etc/sing-box/config.json"}, "/usr/bin/sing-box", ""},
 		{"unrelated sleeper", []string{"sleep", "30"}, "/usr/bin/sleep", ""},
@@ -35,6 +38,73 @@ func TestLegacyProcKind(t *testing.T) {
 		if got := legacyProcKind(c.argv, c.exe, dir); got != c.want {
 			t.Errorf("%s: legacyProcKind(%v, %q) = %q, want %q", c.name, c.argv, c.exe, got, c.want)
 		}
+	}
+}
+
+// TestSignalLegacyProcessesRechecksIdentity (audit R3): signalling
+// must re-read each pid's identity at signal time. A pid whose current
+// identity does not match (the scan-time process exited and the pid was
+// reused, simulated here by a plain unrelated sleeper) must NOT be
+// signalled, while a process that still matches must be.
+func TestSignalLegacyProcessesRechecksIdentity(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep binary")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "cellgw")
+	singDir := filepath.Join(dir, "singbox")
+	if err := os.MkdirAll(singDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(sleep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeSB := filepath.Join(singDir, "sing-box")
+	if err := os.WriteFile(fakeSB, data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ours := exec.Command(fakeSB, "30")
+	if err := ours.Start(); err != nil {
+		t.Fatal(err)
+	}
+	oursDone := make(chan error, 1)
+	go func() { oursDone <- ours.Wait() }()
+
+	stranger := exec.Command(sleep, "30")
+	if err := stranger.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stranger.Process.Kill() //nolint:errcheck
+
+	sent := signalLegacyProcesses(dir, []int{stranger.Process.Pid, ours.Process.Pid}, syscall.SIGTERM)
+	if sent != 1 {
+		t.Fatalf("signalled %d processes, want exactly 1 (only the still-matching one)", sent)
+	}
+	select {
+	case <-oursDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("matching process was not signalled")
+	}
+	if err := stranger.Process.Signal(syscall.Signal(0)); err != nil {
+		t.Fatalf("non-matching (reused) pid was signalled: %v", err)
+	}
+}
+
+// TestRunCleanupCommandTimeout (audit R3): a hung cleanup helper must
+// be cut off by its timeout instead of blocking startup forever.
+func TestRunCleanupCommandTimeout(t *testing.T) {
+	sleep, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("no sleep binary")
+	}
+	start := time.Now()
+	if err := runCleanupCommand(sleep, 100*time.Millisecond, "30"); err == nil {
+		t.Fatal("expected a timeout error from the hung command")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("command ran %s despite a 100ms timeout", elapsed)
 	}
 }
 

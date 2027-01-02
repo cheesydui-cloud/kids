@@ -55,6 +55,23 @@ func CleanupHistory(d *sql.DB, p RetentionPolicy, now time.Time) error {
 			return fmt.Errorf("cleanup switch log: %w", err)
 		}
 	}
+	// Orphan seg_quality rows (M6): the current-state table has no time
+	// dimension, so age-based cleanup cannot apply — instead drop rows
+	// that no longer correspond to any live segment or exit: either
+	// endpoint node was deleted, or (exit legs) no remaining rule exits
+	// to that target anymore. Node-pair rows whose nodes both still
+	// exist are kept even when no rule currently deploys them: line
+	// group candidates sample them too, and their physical expansion
+	// is not expressible from the stored tables alone.
+	if _, err := tx.Exec(`DELETE FROM seg_quality
+		WHERE from_node_id NOT IN (SELECT id FROM nodes)
+		   OR (to_node_id <> 0 AND to_node_id NOT IN (SELECT id FROM nodes))
+		   OR (to_node_id = 0 AND NOT EXISTS (
+		        SELECT 1 FROM rules r
+		        WHERE seg_quality.target = r.exit_host || ':' || CAST(r.exit_port AS TEXT)
+		           OR seg_quality.target = '[' || r.exit_host || ']:' || CAST(r.exit_port AS TEXT)))`); err != nil {
+		return fmt.Errorf("cleanup orphan seg quality: %w", err)
+	}
 	if p.HourlyTrafficDays > 0 {
 		cutoff := hourKey(now.Add(-time.Duration(p.HourlyTrafficDays) * 24 * time.Hour))
 		// The reserved summary hour is a lifetime lump, not an hour of the chart.

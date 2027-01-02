@@ -15,7 +15,7 @@ COPY web/ ./
 RUN npm run build \
  && grep -q '<title>nft</title>' dist/index.html
 
-FROM golang:1.26-bookworm AS build
+FROM golang:1.26.3-bookworm AS build
 WORKDIR /src
 ARG VERSION=dev
 COPY go.mod go.sum ./

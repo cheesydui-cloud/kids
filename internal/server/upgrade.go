@@ -441,6 +441,10 @@ func validOriginHost(host string) bool {
 const upgradeAckTimeout = 8 * time.Minute
 
 func (h *Hub) SendUpgrade(nodeID int64, u wsproto.Upgrade) error {
+	if !h.beginNodeUpgrade(nodeID) {
+		return fmt.Errorf("节点升级正在进行中，请稍候")
+	}
+	defer h.endNodeUpgrade(nodeID)
 	h.mu.RLock()
 	ac, ok := h.conns[nodeID]
 	h.mu.RUnlock()
@@ -489,13 +493,38 @@ func (h *Hub) DispatchUpgrade(nodeID int64, u wsproto.Upgrade) error {
 	if h == nil {
 		return fmt.Errorf("节点未连接")
 	}
+	if !h.beginNodeUpgrade(nodeID) {
+		return fmt.Errorf("节点升级正在进行中，请稍候")
+	}
 	h.mu.RLock()
 	ac, ok := h.conns[nodeID]
 	h.mu.RUnlock()
 	if !ok || ac == nil {
+		h.endNodeUpgrade(nodeID)
 		return fmt.Errorf("节点未连接")
 	}
 	id := ac.nextID()
+	// Register a pending waiter purely to hold the single-flight slot:
+	// it is released when the agent's upgrade_ack arrives, the
+	// connection drops, or the ack budget expires — the same lifetime
+	// SendUpgrade waits synchronously.
+	ch := make(chan json.RawMessage, 1)
+	ac.pendMu.Lock()
+	ac.pending[id] = ch
+	ac.pendMu.Unlock()
+	go func() {
+		defer h.endNodeUpgrade(nodeID)
+		defer func() {
+			ac.pendMu.Lock()
+			delete(ac.pending, id)
+			ac.pendMu.Unlock()
+		}()
+		select {
+		case <-ch:
+		case <-ac.closed:
+		case <-time.After(upgradeAckTimeout):
+		}
+	}()
 	payload, _ := json.Marshal(u)
 	ac.enqueueWrite(wsproto.Envelope{Type: wsproto.TypeUpgrade, ID: id, Payload: payload})
 	return nil

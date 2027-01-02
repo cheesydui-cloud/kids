@@ -275,7 +275,22 @@ function hostport(s) {
   return [host, port]
 }
 
-function esc(s) { return (s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"') }
+// Escape a string for a YAML double-quoted scalar. Control characters
+// (newline above all) must never survive raw: a decoded %0A in a name or
+// password would otherwise break out of the scalar and inject new keys
+// (e.g. skip-cert-verify) into the user's imported Clash config.
+function esc(s) {
+  return String(s || '').replace(/[\\"\n\r\t\x00-\x1f\x7f]/g, (c) => {
+    switch (c) {
+      case '\\': return '\\\\'
+      case '"': return '\\"'
+      case '\n': return '\\n'
+      case '\r': return '\\r'
+      case '\t': return '\\t'
+      default: return '\\x' + c.charCodeAt(0).toString(16).padStart(2, '0')
+    }
+  })
+}
 function dec(s) { try { return decodeURIComponent(s) } catch { return s } }
 function b64(s) {
   const candidates = [s, s.replace(/-/g, '+').replace(/_/g, '/')]

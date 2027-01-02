@@ -474,15 +474,39 @@ func CheckAndResetTrafficCycle(d *sql.DB, u *User) (bool, error) {
 		return false, err
 	}
 	defer tx.Rollback()
+	// Re-read the reset marker inside the transaction (audit C-5): the
+	// caller's snapshot can be stale — a counter batch and the 60s
+	// enforcer can both decide a reset is due from the same pre-reset
+	// read. Without this guard the second, late reset re-zeroed traffic
+	// that had already been accounted into the new cycle.
+	var storedResetAt int64
+	if err := tx.QueryRow(`SELECT last_traffic_reset_at FROM users WHERE id=?`, u.ID).Scan(&storedResetAt); err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, err
+	}
+	if storedResetAt >= windowStart {
+		return false, nil // already reset for this window: idempotent no-op
+	}
 	hour, up, down, billed, err := cycleHourBaseline(tx, u.ID, now)
 	if err != nil {
 		return false, err
 	}
 	// cycle_start moves to now. The hour baseline keeps the earlier part of
-	// this hour out of the new cycle when the ledger is replayed.
-	if _, err := tx.Exec(`UPDATE users SET cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ?, cycle_boundary_hour = ?, cycle_boundary_up = ?, cycle_boundary_down = ?, cycle_boundary_billed = ? WHERE id=?`,
-		nowTs, nowTs, hour, up, down, billed, u.ID); err != nil {
+	// this hour out of the new cycle when the ledger is replayed. The
+	// UPDATE is guarded on the reset marker still holding the value just
+	// re-read, so a reset that committed in between turns this one into
+	// a no-op instead of a second wipe.
+	res, err := tx.Exec(`UPDATE users SET cycle_billed = 0, cycle_carry = 0, cycle_start = ?, last_traffic_reset_at = ?, cycle_boundary_hour = ?, cycle_boundary_up = ?, cycle_boundary_down = ?, cycle_boundary_billed = ? WHERE id=? AND last_traffic_reset_at=?`,
+		nowTs, nowTs, hour, up, down, billed, u.ID, storedResetAt)
+	if err != nil {
 		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return false, err
+	} else if n == 0 {
+		return false, nil
 	}
 	if _, err := tx.Exec(`UPDATE user_nodes SET cycle_raw = 0 WHERE user_id=?`, u.ID); err != nil {
 		return false, err

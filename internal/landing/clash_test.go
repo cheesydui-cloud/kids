@@ -1,6 +1,7 @@
 package landing
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -103,5 +104,55 @@ func TestClashProfileEmpty(t *testing.T) {
 	y := ClashProfile(nil)
 	if !strings.Contains(y, "proxies:") || !strings.Contains(y, "MATCH,PROXY") {
 		t.Fatalf("profile =\n%s", y)
+	}
+}
+
+// P-2: a poisoned field (raw newline / control chars / invalid UTF-8) must
+// stay inside its double-quoted scalar — it may not inject new keys into
+// the subscription YAML or break the document structure.
+func TestYAMLQuotedEscapesControlChars(t *testing.T) {
+	cases := map[string]string{
+		"plain":                        `"plain"`,
+		"a\nb":                         `"a\nb"`,
+		"a\rb":                         `"a\rb"`,
+		"a\tb":                         `"a\tb"`,
+		"a\x01b":                       `"a\x01b"`,
+		`q"q`:                          `"q\"q"`,
+		`back\slash`:                   `"back\\slash"`,
+		"bad\xffutf":                   "\"bad\ufffdutf\"",
+		"evil\nskip-cert-verify: true": `"evil\nskip-cert-verify: true"`,
+	}
+	for in, want := range cases {
+		if got := yamlQuoted(in); got != want {
+			t.Errorf("yamlQuoted(%q) = %q, want %q", in, got, want)
+		}
+		if strings.ContainsFunc(yamlQuoted(in), isControlRune) {
+			t.Errorf("yamlQuoted(%q) still contains a raw control character: %q", in, yamlQuoted(in))
+		}
+	}
+}
+
+func TestClashProxyYAMLPoisonedNameStaysOneScalar(t *testing.T) {
+	// vmess ps carrying a newline + an injected key: the generated proxy
+	// entry must keep exactly the line count of a clean entry and must not
+	// grow a real skip-cert-verify key.
+	payload := `{"v":"2","ps":"evil\nskip-cert-verify: true","add":"h.example","port":"443","id":"uuid-1","aid":"0","scy":"auto","net":"tcp","tls":""}`
+	uri := "vmess://" + base64.StdEncoding.EncodeToString([]byte(payload))
+	y, ok := ClashProxyYAML(uri, "")
+	if !ok {
+		t.Fatal("expected yaml")
+	}
+	clean, _ := ClashProxyYAML("vmess://"+base64.StdEncoding.EncodeToString([]byte(
+		`{"v":"2","ps":"evil","add":"h.example","port":"443","id":"uuid-1","aid":"0","scy":"auto","net":"tcp","tls":""}`)), "")
+	if got, want := strings.Count(y, "\n"), strings.Count(clean, "\n"); got != want {
+		t.Fatalf("poisoned entry has %d lines, clean has %d\n%s", got, want, y)
+	}
+	for _, line := range strings.Split(y, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "skip-cert-verify:") && !strings.Contains(line, "name:") {
+			t.Fatalf("injected key escaped its scalar:\n%s", y)
+		}
+	}
+	if !strings.Contains(y, `name: "evil\nskip-cert-verify: true"`) {
+		t.Fatalf("name scalar not escaped as expected:\n%s", y)
 	}
 }

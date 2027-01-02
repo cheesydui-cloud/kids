@@ -5,7 +5,7 @@ import { Layout, useToast } from '../components/Layout'
 import { Loading, Empty, Badge, CopyText, Modal, DateInput, Select } from '../components/ui'
 import { PageHeader, Panel, PanelToolbar, ToolbarButton, ToolbarActions, TableScroll, SearchInput } from '../components/page'
 import FolderBar, { MoveToFolderModal } from '../components/FolderBar'
-import { parseURIs, tryParseURI, extractUserPass, tryParseNaiveHTTPS, isAuthFormProtocol, buildSimpleAuthURI, rewriteRepoShareURI, repoShareHost } from '../lib/landing'
+import { parseURIsWithStats, tryParseURI, extractUserPass, tryParseNaiveHTTPS, isAuthFormProtocol, buildSimpleAuthURI, rewriteRepoShareURI, repoShareHost } from '../lib/landing'
 import { fmtDate, fmtDateInput, expiryBadge, fmtTrafficGB, unixFromDateInput } from '../lib/fmt'
 import { useIsMobile } from '../lib/useIsMobile'
 
@@ -1201,8 +1201,9 @@ function BulkImportForm({ folders = [], onClose, onDone }) {
     e.preventDefault()
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean)
     if (lines.length === 0) { toast('请输入至少一条 URI', 'error'); return }
-    const nodes = parseURIs(lines.join('\n'))
+    const { nodes, skipped } = parseURIsWithStats(lines.join('\n'))
     if (nodes.length === 0) { toast('未能解析出任何有效节点', 'error'); return }
+    if (skipped > 0) toast(`已跳过 ${skipped} 条无法解析的行`, 'error')
     setSubmitting(true)
     try {
       const gid = Number(groupId) || 0

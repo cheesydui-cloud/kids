@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -222,7 +221,7 @@ func cfRecordHost(host, recordName string) (string, error) {
 func (s *Server) apiCreateNodeRepoEntry(w http.ResponseWriter, r *http.Request) {
 	u := userFromCtx(r.Context())
 	var body nodeRepoBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -277,7 +276,7 @@ func (s *Server) apiUpdateNodeRepoEntry(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body nodeRepoBody
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -506,7 +505,7 @@ func (s *Server) apiBatchSetNodeRepoGroup(w http.ResponseWriter, r *http.Request
 		GroupID   *int64  `json:"group_id"`
 		GroupName string  `json:"group_name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -546,7 +545,7 @@ func (s *Server) apiCreateNodeRepoFolder(w http.ResponseWriter, r *http.Request)
 	var body struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -568,7 +567,7 @@ func (s *Server) apiRenameNodeRepoFolder(w http.ResponseWriter, r *http.Request)
 	var body struct {
 		Name string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -601,7 +600,7 @@ func (s *Server) apiBatchDeleteNodeRepoEntries(w http.ResponseWriter, r *http.Re
 		IDs     []int64 `json:"ids"`
 		Cascade bool    `json:"cascade"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -708,7 +707,7 @@ func (s *Server) apiAssignRepoToUser(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		NodeIDs []int64 `json:"node_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -755,7 +754,7 @@ func (s *Server) apiAssignRepoToUsers(w http.ResponseWriter, r *http.Request) {
 		NodeIDs []int64 `json:"node_ids"`
 		UserIDs []int64 `json:"user_ids"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -828,7 +827,7 @@ func (s *Server) apiSyncNodeRepoExpiry(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt *int64 `json:"expires_at"`
 	}
 	if r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeJSON(r, &body); err != nil {
 			jsonErr(w, http.StatusBadRequest, "invalid request body")
 			return
 		}
@@ -896,7 +895,7 @@ func (s *Server) apiBatchImportNodeRepo(w http.ResponseWriter, r *http.Request) 
 			URI      string `json:"uri"`
 		} `json:"nodes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -961,7 +960,7 @@ func (s *Server) apiSetNodeRepoBackendIP(w http.ResponseWriter, r *http.Request)
 		BackendIP string `json:"backend_ip"`
 		CFSync    *bool  `json:"cf_sync"` // nil = leave; true/false = set
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -1086,7 +1085,7 @@ func (s *Server) apiLookupNodeRepoCF(w http.ResponseWriter, r *http.Request) {
 		CFRecordName string `json:"cf_record_name"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeJSON(r, &body); err != nil {
 			jsonErr(w, http.StatusBadRequest, "invalid request body")
 			return
 		}

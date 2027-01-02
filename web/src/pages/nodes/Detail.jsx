@@ -8,7 +8,7 @@ import { Loading, Empty, Badge, ProtoBadge, ModeBadge, SensText, NodeTypeBadge, 
 import { TableBox, TopbarTitle } from '../../components/page'
 import { copyToClipboard } from '../../lib/clipboard'
 import { takeNodeSecret } from '../../lib/secretHandoff'
-import { parsePo0Proxy, po0ProxyError, po0ExitCommand, po0InstallCommand } from '../../lib/installCmd'
+import { parsePo0Proxy, po0ProxyError, po0ExitCommand, po0InstallCommand, shq } from '../../lib/installCmd'
 
 const card = 'bg-surface border border-line rounded-[14px] shadow-[0_1px_2px_rgba(16,24,40,0.04)]'
 
@@ -401,10 +401,10 @@ export default function NodeDetail() {
   const po0Parsed = parsePo0Proxy(cmdPo0Proxy)
   const relayIsProxy = !!(po0Parsed.ok && node?.relay_host && node.relay_host === po0Parsed.host)
   const portRangePart = node.port_range && node.port_range !== '10001-60000'
-    ? ` \\\n  --port-range ${node.port_range}`
-    : ' \\\n  --port-range 10001-60000'
-  const relayHostPart = cmdRelayHost.trim() ? ` \\\n  --relay-host ${cmdRelayHost.trim()}` : ''
-  const relayHostV6Part = cmdRelayHostV6.trim() ? ` \\\n  --relay-host-v6 ${cmdRelayHostV6.trim()}` : ''
+    ? ` \\\n  --port-range ${shq(node.port_range)}`
+    : ` \\\n  --port-range ${shq('10001-60000')}`
+  const relayHostPart = cmdRelayHost.trim() ? ` \\\n  --relay-host ${shq(cmdRelayHost.trim())}` : ''
+  const relayHostV6Part = cmdRelayHostV6.trim() ? ` \\\n  --relay-host-v6 ${shq(cmdRelayHostV6.trim())}` : ''
   const insecurePart = needsInsecure ? ' \\\n  --insecure' : ''
   // Tokens are stored as hashes only (v0.25.16): the panel can never show
   // an existing token again. revealedSecret carries the one-time value from
@@ -415,8 +415,8 @@ export default function NodeDetail() {
   const ghProxy = 'https://gh-proxy.com/'
   const ghInstallSh = `${ghProxy}https://raw.githubusercontent.com/cheesydui-cloud/kids/main/install.sh`
   const installCmd = cmdChina
-    ? `curl -fsSL ${ghInstallSh} | bash -s -- agent \\\n  --gh-proxy ${ghProxy} \\\n  --panel-url ${normalizedPanelUrl} \\\n  --token ${tokenForCmd}${portRangePart}${relayHostPart}${relayHostV6Part}${insecurePart}`
-    : `curl -fsSL ${normalizedPanelUrl}/v1/install-agent | bash -s -- \\\n  --panel-url ${normalizedPanelUrl} \\\n  --token ${tokenForCmd}${portRangePart}${relayHostPart}${relayHostV6Part}${insecurePart}`
+    ? `curl -fsSL ${shq(ghInstallSh)} | bash -s -- agent \\\n  --gh-proxy ${shq(ghProxy)} \\\n  --panel-url ${shq(normalizedPanelUrl)} \\\n  --token ${shq(tokenForCmd)}${portRangePart}${relayHostPart}${relayHostV6Part}${insecurePart}`
+    : `curl -fsSL ${shq(normalizedPanelUrl + '/v1/install-agent')} | bash -s -- \\\n  --panel-url ${shq(normalizedPanelUrl)} \\\n  --token ${shq(tokenForCmd)}${portRangePart}${relayHostPart}${relayHostV6Part}${insecurePart}`
   // What the reveal modal's "复制完整安装命令" copies: the same command the
   // operator sees below (the Po0 variant when that mode is on).
   const po0CmdForCopy = po0Parsed.ok

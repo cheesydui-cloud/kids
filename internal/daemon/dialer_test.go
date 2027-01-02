@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -152,6 +153,72 @@ func TestDialerSendsHelloAndReceivesAck(t *testing.T) {
 	frames := fh.Frames()
 	if len(frames) == 0 || frames[0].Type != wsproto.TypeHello {
 		t.Fatalf("expected first frame to be hello, got %+v", frames)
+	}
+}
+
+// TestDialerFlushesFinalCountersOnGracefulExit (audit T2): userspace
+// counters live only in process memory, so a graceful exit used to drop
+// everything since the last 5s tick. The serve loop must push one final
+// counters frame when the session ends via local shutdown (ctx cancel),
+// well before the periodic ticker would fire.
+func TestDialerFlushesFinalCountersOnGracefulExit(t *testing.T) {
+	fh := newFakeHub()
+	fh.onAck(wsproto.TypeHello, func(env wsproto.Envelope) wsproto.Envelope {
+		ack, _ := json.Marshal(wsproto.HelloAck{NodeID: 7, Name: "edge"})
+		return wsproto.Envelope{Type: wsproto.TypeHelloAck, ID: env.ID, Payload: ack}
+	})
+	srv := httptest.NewServer(fh.handler(t))
+	defer srv.Close()
+
+	var counterCalls atomic.Int64
+	dl := NewDialer(DialerConfig{
+		URL:          "ws" + strings.TrimPrefix(srv.URL, "http") + "/",
+		Token:        "tok",
+		AgentVersion: "v1",
+		GetState: func() (OwnerRuleset, AgentMeta) {
+			return OwnerRuleset{}, AgentMeta{}
+		},
+		OnApply: func(_ context.Context, rev string, rules []nft.Rule) (string, error) { return "", nil },
+		CountersFn: func() [][]wsproto.CounterSample {
+			counterCalls.Add(1)
+			up := int64(42)
+			return [][]wsproto.CounterSample{{{ListenPort: 12000, Proto: "tcp", CumUp: &up, BytesUp: 42}}}
+		},
+		CountersRequeue: func([][]wsproto.CounterSample) {},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := dl.runOnce(ctx)
+		done <- err
+	}()
+	waitConnected(t, dl)
+	cancel() // graceful local shutdown, far inside the 5s counters tick
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runOnce did not return after cancel")
+	}
+	if counterCalls.Load() == 0 {
+		t.Fatal("graceful exit never sampled the final counters")
+	}
+	// The hub records frames on its own goroutine; poll briefly for the
+	// final frame to land in its log.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		found := false
+		for _, f := range fh.Frames() {
+			if f.Type == wsproto.TypeCounters {
+				found = true
+			}
+		}
+		if found {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("graceful exit sent no final counters frame")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

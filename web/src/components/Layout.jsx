@@ -5,6 +5,7 @@ import { resolvedDark, getStoredTheme, setStoredTheme, applySkin, normalizeSkin 
 import { Loading } from './ui'
 import { BrandBadge } from './BrandMark'
 import { LoginAnnouncementModal, clearLoginAnnouncementSession } from './LoginAnnouncementModal'
+import { clearLocalLandingData } from '../lib/landing'
 
 /* ---------- User context ---------- */
 const UserCtx = createContext(null)
@@ -180,6 +181,7 @@ export function Layout({ children }) {
     try { await fetch('/api/logout', { method: 'POST' }) } catch {}
     // Allow the login-popup to show again after the next successful login.
     clearLoginAnnouncementSession()
+    clearLocalLandingData()
     window.location.href = '/login'
   }
 

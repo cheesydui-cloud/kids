@@ -79,8 +79,12 @@ type Daemon struct {
 	// panelSeen is the last time this process had a live panel session
 	// (hello_ack or still connected). The lease loop drops the panel
 	// segment when the panel stays gone past panelLease.
-	panelSeen  atomic.Int64
-	panelLease time.Duration // 0 = use panelLease(); tests inject a short value
+	panelSeen atomic.Int64
+	// panelLease is the panel-pushed lease in nanoseconds (audit C-6:
+	// atomic like panelSeen — the dialer's config-update callback
+	// writes it while the lease loop reads it). 0 = use the default /
+	// env value; tests inject a short value via Store.
+	panelLease atomic.Int64
 
 	// unresolvedHosts is the last reconcile's held-back targets, for status.
 	unresolvedHosts []string
@@ -92,9 +96,9 @@ type Daemon struct {
 // this method never takes d.mu, so the d.mu -> reconcileMu lock order is
 // preserved.
 func (d *Daemon) applySerialized(ctx context.Context, resolved []nft.Rule) error {
-	// Sample before the flush. sampleDeltas takes countersMu only around the
-	// cursor update and releases it before Reconcile, which holds the
-	// dataplane lock. On success, stash the sample: nft deletes the table
+	// Sample before the flush. sampleDeltas holds countersMu across the
+	// read and cursor update (audit C-2) and releases it before Reconcile,
+	// which holds the dataplane lock. On success, stash the sample: nft deletes the table
 	// and the kernel counters go back to zero, so the next poll cannot see
 	// these bytes.
 	//

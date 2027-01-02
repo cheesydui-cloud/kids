@@ -78,6 +78,7 @@ export default function TopologyView({ admin }) {
   }, [segDescriptor])
   const [probe, setProbe] = useState({}) // rule_id -> payload | 'loading'
   const [extraNodes, setExtraNodes] = useState([])
+  const [extraNodesError, setExtraNodesError] = useState('')
 
   const load = useCallback(() => {
     setLoading(true)
@@ -104,7 +105,7 @@ export default function TopologyView({ admin }) {
   // nodes from the topology payload are not enough to build new chains).
   useEffect(() => {
     if (admin) return
-    api.get('/my/rules').then(d => setExtraNodes(d.nodes || [])).catch(() => {})
+    api.get('/my/rules').then(d => { setExtraNodes(d.nodes || []); setExtraNodesError('') }).catch(e => setExtraNodesError(e.message || '加载失败'))
   }, [admin])
 
   const pickerNodes = useMemo(() => {
@@ -164,6 +165,11 @@ export default function TopologyView({ admin }) {
 
   return (
     <div>
+      {extraNodesError && (
+        <div className="border-[1.5px] border-rose-500/50 rounded-xl px-4 py-2.5 mb-4 text-[13px] text-rose-600 dark:text-rose-400">
+          候选节点列表加载失败（{extraNodesError}），节点池可能不完整，新建线路组时请先刷新页面确认节点齐全。
+        </div>
+      )}
       {!data.autoswitch_enabled && (
         <div className="border-[1.5px] border-amber-500/60 rounded-xl px-4 py-2.5 mb-4 text-[13px] text-ink-soft">
           全局自动切换未开启：系统持续采样观察，拓扑延迟与段分数照常更新，但不会自动切链；线路组仍可手动切换。在「系统设置 · 线路切换」里开启总开关后，自动切换生效。

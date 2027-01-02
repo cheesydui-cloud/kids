@@ -46,7 +46,7 @@ func TestDropPanelRulesetClearsPanelKeepsTui(t *testing.T) {
 
 func TestPanelLeaseLoopDropsAfterExpiry(t *testing.T) {
 	d := newTestDaemon(t)
-	d.panelLease = 80 * time.Millisecond
+	d.panelLease.Store(int64(80 * time.Millisecond))
 	d.owners = OwnerRuleset{
 		"panel": {{ID: "p1", Proto: "tcp", SrcPort: 21000, DestIP: "10.0.0.1", DestPort: 443}},
 	}
@@ -82,7 +82,7 @@ func TestPanelLeaseLoopDropsAfterExpiry(t *testing.T) {
 
 func TestPanelLeaseLoopKeepsRulesWhileConnected(t *testing.T) {
 	d := newTestDaemon(t)
-	d.panelLease = 80 * time.Millisecond
+	d.panelLease.Store(int64(80 * time.Millisecond))
 	d.owners = OwnerRuleset{
 		"panel": {{ID: "p1", Proto: "tcp", SrcPort: 21000, DestIP: "10.0.0.1", DestPort: 443}},
 	}

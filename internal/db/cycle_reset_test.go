@@ -114,6 +114,58 @@ func TestMonthlyResetDayWinsAndSnapshotsBoundary(t *testing.T) {
 	}
 }
 
+// TestCycleResetStaleSecondRunKeepsNewCycle (audit C-5): a second,
+// late reset driven by a STALE user snapshot (read before the first
+// reset committed, exactly what the 60s enforcer or a counter batch can
+// hold) must be a no-op. Before the fix the reset trusted the stale
+// snapshot, re-ran its unconditional UPDATE and zeroed traffic that had
+// already been accounted into the new cycle.
+func TestCycleResetStaleSecondRunKeepsNewCycle(t *testing.T) {
+	d := openTestDB(t)
+	uid := createTestUser(t, d)
+	now := time.Now().In(panelBusinessLocation)
+	if _, err := d.Exec(`UPDATE users SET traffic_reset_days=30, traffic_reset_day=1, created_at=?, last_traffic_reset_at=0, cycle_billed=32, total_billed=32 WHERE id=?`, now.Unix(), uid); err != nil {
+		t.Fatal(err)
+	}
+	u, err := GetUserByID(d, uid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := *u // snapshot taken before the first reset commits
+	reset, err := CheckAndResetTrafficCycle(d, u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reset {
+		t.Fatal("first reset must fire")
+	}
+	var cycleStart int64
+	if err := d.QueryRow(`SELECT cycle_start FROM users WHERE id=?`, uid).Scan(&cycleStart); err != nil {
+		t.Fatal(err)
+	}
+	// New-cycle traffic lands after the reset.
+	if _, err := d.Exec(`UPDATE users SET cycle_billed=5, total_billed=37 WHERE id=?`, uid); err != nil {
+		t.Fatal(err)
+	}
+	again, err := CheckAndResetTrafficCycle(d, &stale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again {
+		t.Fatal("stale second reset must be a no-op")
+	}
+	var cycle, total, start int64
+	if err := d.QueryRow(`SELECT cycle_billed, total_billed, cycle_start FROM users WHERE id=?`, uid).Scan(&cycle, &total, &start); err != nil {
+		t.Fatal(err)
+	}
+	if cycle != 5 || total != 37 {
+		t.Fatalf("new cycle wiped by stale reset: cycle=%d total=%d, want 5/37", cycle, total)
+	}
+	if start != cycleStart {
+		t.Fatalf("cycle_start moved by stale reset: %d, want %d", start, cycleStart)
+	}
+}
+
 func TestMonthlyResetAlreadyDoneThisWindow(t *testing.T) {
 	d := openTestDB(t)
 	uid := createTestUser(t, d)

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -250,6 +251,7 @@ type segAlertState struct {
 
 type autoswitchRuntime struct {
 	mu           sync.Mutex
+	segMu        sync.Mutex // serializes seg_quality read-modify-write (N-A1)
 	windows      map[segRef]*segWindow
 	groups       map[int64]*aswGroupState
 	locks        map[int64]*sync.Mutex
@@ -314,6 +316,57 @@ func (rt *autoswitchRuntime) setSuppress(id int64, reason string, at int64) {
 	st.suppress = reason
 	st.suppressAt = at
 	rt.mu.Unlock()
+}
+
+// pruneStale drops runtime entries whose group or segment is no longer
+// live (L-A2). Alert latch keys are "<kind>:<groupID>"; unparseable keys
+// are kept. Deleting a dead group's lock entry is safe: the group is
+// gone, so no legitimate holder can exist for it.
+func (rt *autoswitchRuntime) pruneStale(liveGroups map[int64]bool, liveSegs map[segRef]bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for key := range rt.windows {
+		if !liveSegs[key] {
+			delete(rt.windows, key)
+		}
+	}
+	for key := range rt.hist {
+		if !liveSegs[key] {
+			delete(rt.hist, key)
+		}
+	}
+	for key := range rt.segAlerts {
+		if !liveSegs[key] {
+			delete(rt.segAlerts, key)
+		}
+	}
+	for id := range rt.groups {
+		if !liveGroups[id] {
+			delete(rt.groups, id)
+		}
+	}
+	for id := range rt.locks {
+		if !liveGroups[id] {
+			delete(rt.locks, id)
+		}
+	}
+	for id := range rt.retestAt {
+		if !liveGroups[id] {
+			delete(rt.retestAt, id)
+		}
+	}
+	for id := range rt.groupAlertAt {
+		if !liveGroups[id] {
+			delete(rt.groupAlertAt, id)
+		}
+	}
+	for key := range rt.alerted {
+		if idx := strings.LastIndex(key, ":"); idx >= 0 {
+			if id, err := strconv.ParseInt(key[idx+1:], 10, 64); err == nil && !liveGroups[id] {
+				delete(rt.alerted, key)
+			}
+		}
+	}
 }
 
 func (rt *autoswitchRuntime) suppressOf(id int64) string {
@@ -433,6 +486,12 @@ func (s *Server) applySegSample(key segRef, ok bool, latMs int, at int64) {
 	acc.samples++
 	rt.mu.Unlock()
 
+	// The Get -> EWMA -> Upsert sequence must be atomic per segment:
+	// the engine sampler and a manual retest can fold samples into the
+	// same segment concurrently, and an unlocked read-modify-write loses
+	// one side's update (N-A1).
+	rt.segMu.Lock()
+	defer rt.segMu.Unlock()
 	q, _ := db.GetSegQuality(s.DB, key.From, key.To, key.Target)
 	if q == nil {
 		q = &db.SegQuality{FromNodeID: key.From, ToNodeID: key.To, Target: key.Target}
@@ -487,17 +546,34 @@ func (s *Server) flushSegHist() {
 	}
 }
 
+// fastProbeHopTimeout bounds one hop of the fast chain probe. The
+// generic probe primitive waits 10s; the fast check runs on the engine's
+// decision path, so a dead hop must cost seconds, not 10s (M3).
+const fastProbeHopTimeout = 3 * time.Second
+
 // probeActiveChain runs the whole-chain probe for a rule's deployed hops
 // (same shape as probeChainEndpoint) and feeds every hop result into the
 // segment cache. Returns the segments it covered and whether every hop
-// answered OK.
+// answered OK. Hops are probed concurrently (semaphore-capped, short
+// per-hop timeout): this runs inside the engine's single goroutine, and
+// the old serial shape cost hops x 10s of blocked engine time whenever
+// agents stopped answering (M3). Results are folded into the segment
+// cache in hop order after all probes settle, so one round is bounded
+// by roughly one hop timeout regardless of chain length.
 func (s *Server) probeActiveChain(r *db.Rule) (covered []segRef, allOK bool) {
 	hops, err := db.ListRuleHops(s.DB, r.ID)
 	if err != nil || len(hops) == 0 {
 		return nil, true
 	}
 	now := time.Now().Unix()
-	allOK = true
+	type hopResult struct {
+		key segRef
+		ok  bool
+		lat int
+	}
+	results := make([]hopResult, len(hops))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
 	for i, h := range hops {
 		var key segRef
 		if i+1 < len(hops) {
@@ -506,33 +582,40 @@ func (s *Server) probeActiveChain(r *db.Rule) (covered []segRef, allOK bool) {
 			key = segRef{From: h.NodeID, To: 0, Target: net.JoinHostPort(r.ExitHost, strconv.Itoa(r.ExitPort))}
 		}
 		target := net.JoinHostPort(h.TargetHost, strconv.Itoa(h.TargetPort))
-		var ok bool
-		var lat int
-		node, nerr := db.GetNode(s.DB, h.NodeID)
-		if nerr == nil && node != nil && node.NodeType == "self" {
-			start := time.Now()
-			conn, derr := dialPublicTarget(target)
-			if derr != nil {
-				ok = false
-			} else {
-				conn.Close()
-				ok = true
-				lat = int(time.Since(start).Milliseconds())
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(i int, h *db.RuleHop, key segRef, target string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			var ok bool
+			var lat int
+			node, nerr := db.GetNode(s.DB, h.NodeID)
+			if nerr == nil && node != nil && node.NodeType == "self" {
+				start := time.Now()
+				conn, derr := dialPublicTarget(target)
+				if derr == nil {
+					conn.Close()
+					ok = true
+					lat = int(time.Since(start).Milliseconds())
+				}
+			} else if s.Hub != nil {
+				ack, perr := s.Hub.SendProbeTimeout(h.NodeID, target, fastProbeHopTimeout)
+				if perr == nil && ack.OK {
+					ok = true
+					lat = ack.Latency
+				}
 			}
-		} else {
-			ack, perr := s.Hub.SendProbe(h.NodeID, target)
-			if perr != nil || !ack.OK {
-				ok = false
-			} else {
-				ok = true
-				lat = ack.Latency
-			}
-		}
-		if !ok {
+			results[i] = hopResult{key: key, ok: ok, lat: lat}
+		}(i, h, key, target)
+	}
+	wg.Wait()
+	allOK = true
+	for _, res := range results {
+		if !res.ok {
 			allOK = false
 		}
-		s.applySegSample(key, ok, lat, now)
-		covered = append(covered, key)
+		s.applySegSample(res.key, res.ok, res.lat, now)
+		covered = append(covered, res.key)
 	}
 	return covered, allOK
 }
@@ -790,6 +873,7 @@ func (s *Server) aswFastOfflineCheck(cfg autoswitchConfig, now int64) {
 // decision or a switch.
 func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 	groups, err := db.ListLineGroups(s.DB)
+	groupsOK := err == nil
 	if err != nil {
 		log.Printf("autoswitch: list line groups: %v", err)
 		groups = nil
@@ -800,6 +884,7 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 		return
 	}
 	allRules, err := db.ListAllRules(s.DB)
+	rulesOK := err == nil
 	if err != nil {
 		log.Printf("autoswitch: list rules: %v", err)
 		allRules = nil
@@ -929,6 +1014,26 @@ func (s *Server) aswCycle(cfg autoswitchConfig, now int64) {
 	}
 	s.segAlertScan(cfg, now, nodeByID, deployedSegs, segGroups)
 
+	// Prune in-memory engine state for groups and segments that no
+	// longer exist (L-A2): without this the runtime maps grow forever
+	// across group deletions and chain edits. Only prune on a cycle
+	// whose group/rule listings succeeded — a transient list error
+	// must not wipe live state.
+	if groupsOK && rulesOK {
+		liveGroups := make(map[int64]bool, len(groups))
+		for _, g := range groups {
+			liveGroups[g.ID] = true
+		}
+		liveSegs := make(map[segRef]bool, len(segSet)+len(coveredSegs))
+		for k := range segSet {
+			liveSegs[k] = true
+		}
+		for k := range coveredSegs {
+			liveSegs[k] = true
+		}
+		s.asw().pruneStale(liveGroups, liveSegs)
+	}
+
 	// 3) Decisions are the only gated part: with the master switch off the
 	// round ends here — samples and scores are fresh, nothing is decided
 	// and no chain is ever switched.
@@ -1002,9 +1107,7 @@ func (s *Server) aswDecideGroup(cfg autoswitchConfig, g *db.LineGroup, now int64
 		if !g.Drift {
 			_ = db.SetLineGroupDrift(s.DB, g.ID, true)
 		}
-		st := rt.groupState(g.ID)
-		st.suppress = "生效候选不存在，自动切换已暂停，请手动指定候选"
-		st.suppressAt = now
+		rt.setSuppress(g.ID, "生效候选不存在，自动切换已暂停，请手动指定候选", now)
 		return
 	}
 	drift := !db.ViasEqual(s.currentLogicalVias(r), active.ViaNodeIDs)
@@ -1099,8 +1202,15 @@ func (s *Server) aswDecideGroup(cfg autoswitchConfig, g *db.LineGroup, now int64
 			rt.setSuppress(g.ID, "硬切换冷却中", now)
 			return
 		}
-		res, err := s.execSwitchLocked(g.ID, target.Chain.ID, "hard_fail", "system")
+		res, err := s.execSwitchLocked(g.ID, target.Chain.ID, "hard_fail", "system", active.ViaNodeIDs)
 		if err != nil {
+			if errors.Is(err, errSwitchStaleChain) {
+				// The chain was hand-edited after this cycle's snapshot:
+				// go drift-dormant instead of overwriting the edit (N-A2).
+				_ = db.SetLineGroupDrift(s.DB, g.ID, true)
+				rt.setSuppress(g.ID, "链已被手动修改，自动切换已暂停", now)
+				return
+			}
 			rt.setSuppress(g.ID, "切换执行失败："+err.Error(), now)
 			log.Printf("autoswitch: hard switch group %d -> chain %d: %v", g.ID, target.Chain.ID, err)
 			return
@@ -1160,7 +1270,12 @@ func (s *Server) aswDecideGroup(cfg autoswitchConfig, g *db.LineGroup, now int64
 		rt.setSuppress(g.ID, why, now)
 		return
 	}
-	if _, err := s.execSwitchLocked(g.ID, target.Chain.ID, "quality", "system"); err != nil {
+	if _, err := s.execSwitchLocked(g.ID, target.Chain.ID, "quality", "system", active.ViaNodeIDs); err != nil {
+		if errors.Is(err, errSwitchStaleChain) {
+			_ = db.SetLineGroupDrift(s.DB, g.ID, true)
+			rt.setSuppress(g.ID, "链已被手动修改，自动切换已暂停", now)
+			return
+		}
 		rt.setSuppress(g.ID, "切换执行失败："+err.Error(), now)
 		log.Printf("autoswitch: quality switch group %d -> chain %d: %v", g.ID, target.Chain.ID, err)
 		return
@@ -1367,14 +1482,21 @@ func (s *Server) segAlertScan(cfg autoswitchConfig, now int64, nodes map[int64]*
 		rt.mu.Unlock()
 
 		if fire {
+			// q may be nil here: a never-sampled segment whose endpoint
+			// is offline grades "down" from hub state alone (the
+			// recovered branch below already guards for this).
+			var failRate, ewmaMs, baselineMs float64
+			if q != nil {
+				failRate, ewmaMs, baselineMs = q.FailRate, q.EwmaMs, q.BaselineMs
+			}
 			label := s.segLabel(key, nodes)
 			mins := maxInt(1, int((now-since)/60))
 			var detail string
 			if grade == "down" {
-				detail = fmt.Sprintf("%s 持续不通：探测失败率 %d%%，已持续约 %d 分钟", label, int(q.FailRate*100), mins)
+				detail = fmt.Sprintf("%s 持续不通：探测失败率 %d%%，已持续约 %d 分钟", label, int(failRate*100), mins)
 			} else {
 				detail = fmt.Sprintf("%s 持续拥挤：当前延迟 %dms（基线 %dms），失败率 %d%%，已持续约 %d 分钟",
-					label, int(q.EwmaMs), int(q.BaselineMs), int(q.FailRate*100), mins)
+					label, int(ewmaMs), int(baselineMs), int(failRate*100), mins)
 			}
 			s.sendSegAlert("seg_degraded", key, detail)
 		}
@@ -1521,41 +1643,26 @@ func (s *Server) autoswitchSettingsView() map[string]any {
 }
 
 func (s *Server) saveAutoswitchSettings(in *autoswitchSettingsIn) error {
-	set := func(key string, v int) error {
-		return db.SetSetting(s.DB, key, strconv.Itoa(v))
-	}
-	check := func(name string, v, lo, hi int) error {
-		if v < lo || v > hi {
-			return fmt.Errorf("%s 必须在 %d-%d 之间", name, lo, hi)
+	// Validate EVERY field first and stage all writes; only when the
+	// whole submission is valid does anything reach the database, in a
+	// single transaction. The old shape wrote the booleans (including
+	// the master switch) before validating the numbers, so a rejected
+	// save could silently turn auto-switching ON (M5).
+	var writes [][2]string
+	boolStr := func(b bool, on, off string) string {
+		if b {
+			return on
 		}
-		return nil
+		return off
 	}
 	if in.Enabled != nil {
-		v := ""
-		if *in.Enabled {
-			v = "1"
-		}
-		if err := db.SetSetting(s.DB, "autoswitch_enabled", v); err != nil {
-			return err
-		}
+		writes = append(writes, [2]string{"autoswitch_enabled", boolStr(*in.Enabled, "1", "")})
 	}
 	if in.UserTopologyEnabled != nil {
-		v := "0"
-		if *in.UserTopologyEnabled {
-			v = "1"
-		}
-		if err := db.SetSetting(s.DB, "user_topology_enabled", v); err != nil {
-			return err
-		}
+		writes = append(writes, [2]string{"user_topology_enabled", boolStr(*in.UserTopologyEnabled, "1", "0")})
 	}
 	if in.SegAlertEnabled != nil {
-		v := "0"
-		if *in.SegAlertEnabled {
-			v = "1"
-		}
-		if err := db.SetSetting(s.DB, "seg_alert_enabled", v); err != nil {
-			return err
-		}
+		writes = append(writes, [2]string{"seg_alert_enabled", boolStr(*in.SegAlertEnabled, "1", "0")})
 	}
 	fields := []struct {
 		name string
@@ -1580,12 +1687,24 @@ func (s *Server) saveAutoswitchSettings(in *autoswitchSettingsIn) error {
 		if f.val == nil {
 			continue
 		}
-		if err := check(f.name, *f.val, f.lo, f.hi); err != nil {
-			return err
+		if *f.val < f.lo || *f.val > f.hi {
+			return fmt.Errorf("%s 必须在 %d-%d 之间", f.name, f.lo, f.hi)
 		}
-		if err := set(f.key, *f.val); err != nil {
+		writes = append(writes, [2]string{f.key, strconv.Itoa(*f.val)})
+	}
+	if len(writes) == 0 {
+		return nil
+	}
+	tx, err := s.DB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, kv := range writes {
+		if _, err := tx.Exec(`INSERT INTO settings(key, value) VALUES(?, ?)
+			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, kv[0], kv[1]); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }

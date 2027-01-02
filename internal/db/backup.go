@@ -27,7 +27,12 @@ func Backup(d *sql.DB, destPath string) error {
 		_ = os.Remove(destPath)
 		return fmt.Errorf("validate backup %s: %w", destPath, err)
 	}
-	return nil
+	// Audit B-S2: the snapshot is only durable once the file and its
+	// directory are fsynced.
+	if err := syncFile(destPath); err != nil {
+		return fmt.Errorf("sync backup %s: %w", destPath, err)
+	}
+	return syncDir(filepath.Dir(destPath))
 }
 
 // ValidateBackup opens a snapshot read-only and runs SQLite's integrity_check.
@@ -193,26 +198,33 @@ func StartBackups(d *sql.DB, dbPath string, interval time.Duration, keep int) fu
 	return func() { close(stop) }
 }
 
-// pruneBackups keeps only the newest `keep` panel-*.db files in dir. Names embed
-// a sortable timestamp, so lexical order is chronological.
+// pruneBackups keeps the newest `keep` files per backup pool (audit
+// B-5): daily panel-*.db snapshots and panel-pre-migrate-*.db snapshots
+// are retained independently, so repeated imports can no longer evict
+// every daily backup. Names embed a sortable timestamp, so lexical
+// order is chronological within a pool.
 func pruneBackups(dir string, keep int) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
-	var files []string
+	pools := map[bool][]string{} // key: isPreMigrate
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasPrefix(e.Name(), "panel-") && strings.HasSuffix(e.Name(), ".db") {
-			files = append(files, e.Name())
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "panel-") || !strings.HasSuffix(e.Name(), ".db") {
+			continue
 		}
+		pre := strings.HasPrefix(e.Name(), "panel-pre-migrate-")
+		pools[pre] = append(pools[pre], e.Name())
 	}
-	if len(files) <= keep {
-		return
-	}
-	sort.Strings(files)
-	for _, name := range files[:len(files)-keep] {
-		if err := os.Remove(filepath.Join(dir, name)); err != nil {
-			log.Printf("backup: prune %s: %v", name, err)
+	for _, files := range pools {
+		if len(files) <= keep {
+			continue
+		}
+		sort.Strings(files)
+		for _, name := range files[:len(files)-keep] {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				log.Printf("backup: prune %s: %v", name, err)
+			}
 		}
 	}
 }

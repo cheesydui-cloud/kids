@@ -15,6 +15,12 @@ import (
 // the upstream panel on every request while staying fresh enough for edits.
 const cacheTTL = 60 * time.Second
 
+// cacheMaxEntries bounds the Fetcher cache: subscription URLs are
+// user-supplied and unbounded in variety, so without a cap the map would
+// grow forever. Expired entries are dropped first on insert; if the cap
+// is still hit, the oldest entries go next.
+const cacheMaxEntries = 256
+
 type cacheEntry struct {
 	nodes   []Node
 	fetched time.Time
@@ -121,9 +127,36 @@ func (f *Fetcher) Subscription(url string, force bool) ([]Node, error) {
 
 	nodes, err := f.fetch(url)
 	f.mu.Lock()
+	if _, ok := f.cache[url]; !ok && len(f.cache) >= cacheMaxEntries {
+		f.evictCacheLocked()
+	}
 	f.cache[url] = cacheEntry{nodes: nodes, fetched: time.Now(), err: err}
 	f.mu.Unlock()
 	return nodes, err
+}
+
+// evictCacheLocked makes room in the cache: expired entries first, then
+// the oldest by fetch time until there is a free slot. Caller holds f.mu.
+func (f *Fetcher) evictCacheLocked() {
+	now := time.Now()
+	for u, e := range f.cache {
+		if now.Sub(e.fetched) >= cacheTTL {
+			delete(f.cache, u)
+		}
+	}
+	for len(f.cache) >= cacheMaxEntries {
+		var oldestURL string
+		var oldest time.Time
+		for u, e := range f.cache {
+			if oldestURL == "" || e.fetched.Before(oldest) {
+				oldestURL, oldest = u, e.fetched
+			}
+		}
+		if oldestURL == "" {
+			return
+		}
+		delete(f.cache, oldestURL)
+	}
 }
 
 func (f *Fetcher) fetch(url string) ([]Node, error) {

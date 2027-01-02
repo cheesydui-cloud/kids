@@ -18,6 +18,9 @@ import (
 const (
 	migrateUploadMax = 1 << 30 // 1 GiB
 	migrateConfirm   = "覆盖本机数据"
+	// migrateMultipartMemory is the in-memory part of a multipart
+	// upload (audit B-7); the rest spills to disk temp files.
+	migrateMultipartMemory = 32 << 20
 )
 
 var restartPanelFn = restartPanelDefault
@@ -52,11 +55,18 @@ func (s *Server) apiExportMigrate(w http.ResponseWriter, r *http.Request) {
 	}
 	plain, man, err := db.BuildMigrateArchive(s.DB, s.brandDirForMigrate(), s.DocsDir, serverVersion())
 	if err != nil {
+		// Audit B-6: failed exports are audited too.
+		if u != nil {
+			db.WriteAudit(s.DB, u.ID, "settings.migrate_export_failed", "", err.Error())
+		}
 		jsonErr(w, http.StatusInternalServerError, "导出失败")
 		return
 	}
 	sealed, err := db.SealMigrateArchive(plain, pass)
 	if err != nil {
+		if u != nil {
+			db.WriteAudit(s.DB, u.ID, "settings.migrate_export_failed", "", err.Error())
+		}
 		jsonErr(w, http.StatusInternalServerError, "导出加密失败")
 		return
 	}
@@ -80,7 +90,10 @@ func (s *Server) apiImportMigrate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, migrateUploadMax+512*1024)
-	if err := r.ParseMultipartForm(migrateUploadMax + 512*1024); err != nil {
+	// Audit B-7: keep only a small in-memory multipart buffer; larger
+	// parts spill to temp files on disk instead of pinning up to 1GiB
+	// of RAM on a small VPS.
+	if err := r.ParseMultipartForm(migrateMultipartMemory); err != nil {
 		jsonErr(w, http.StatusBadRequest, "文件过大或格式不对（最大 1GB）")
 		return
 	}
@@ -104,18 +117,32 @@ func (s *Server) apiImportMigrate(w http.ResponseWriter, r *http.Request) {
 	defer os.RemoveAll(tmp)
 
 	extract := filepath.Join(tmp, "extract")
-	man, err := db.ExtractMigrateArchiveWithPassphrase(file, extract, r.FormValue("passphrase"))
+	man, err := db.ExtractMigrateArchiveWithVersion(file, extract, r.FormValue("passphrase"), serverVersion())
 	if err != nil {
+		// Audit B-6: a failed import is audited in the live DB (which
+		// stays in place precisely because the import failed).
+		if u != nil {
+			db.WriteAudit(s.DB, u.ID, "settings.migrate_import_failed", "", err.Error())
+		}
 		jsonErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if err := db.StageIncoming(dataDir, extract); err != nil {
+		if u != nil {
+			db.WriteAudit(s.DB, u.ID, "settings.migrate_import_failed", "", err.Error())
+		}
 		jsonErr(w, http.StatusInternalServerError, "暂存导入失败: "+err.Error())
 		return
 	}
 	if u != nil {
-		db.WriteAudit(s.DB, u.ID, "settings.migrate_import", "",
-			fmt.Sprintf("users=%d nodes=%d rules=%d", man.Users, man.Nodes, man.Rules))
+		// Audit B-6: the success record goes into the *incoming* DB —
+		// the live DB is about to be replaced by it, so a row written
+		// there would be overwritten and lost.
+		stagedDB := filepath.Join(db.IncomingDir(dataDir), "panel.db")
+		if err := db.WriteAuditToDBFile(stagedDB, u.ID, "settings.migrate_import", "",
+			fmt.Sprintf("users=%d nodes=%d rules=%d", man.Users, man.Nodes, man.Rules)); err != nil {
+			log.Printf("migrate: audit into staged db: %v", err)
+		}
 	}
 	if err := restartPanelFn(); err != nil {
 		jsonOK(w, map[string]any{
@@ -269,6 +296,25 @@ func ExportPanelToFileWithPassphrase(d *sql.DB, brandDir, docsDir, dest, version
 	return man, nil
 }
 
+// apiCancelStagedMigrate drops a staged-but-unapplied migrate snapshot
+// (audit B-8 cancel entry point).
+func (s *Server) apiCancelStagedMigrate(w http.ResponseWriter, r *http.Request) {
+	dataDir := s.dataDir()
+	if dataDir == "" {
+		jsonErr(w, http.StatusInternalServerError, "面板数据目录未知")
+		return
+	}
+	cancelled, err := db.CancelStagedMigrate(dataDir)
+	if err != nil {
+		jsonErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	if u := userFromCtx(r.Context()); u != nil && cancelled {
+		db.WriteAudit(s.DB, u.ID, "settings.migrate_import_cancel", "", "")
+	}
+	jsonOK(w, map[string]any{"ok": true, "cancelled": cancelled})
+}
+
 // ImportPanelFromFile stages a migrate archive for the next process start.
 func ImportPanelFromFile(archivePath, dataDir string) (*db.MigrateManifest, error) {
 	return ImportPanelFromFileWithPassphrase(archivePath, dataDir, "")
@@ -288,12 +334,19 @@ func ImportPanelFromFileWithPassphrase(archivePath, dataDir, passphrase string) 
 	}
 	defer os.RemoveAll(tmp)
 	extract := filepath.Join(tmp, "extract")
-	man, err := db.ExtractMigrateArchiveWithPassphrase(f, extract, passphrase)
+	man, err := db.ExtractMigrateArchiveWithVersion(f, extract, passphrase, serverVersion())
 	if err != nil {
 		return nil, err
 	}
 	if err := db.StageIncoming(dataDir, extract); err != nil {
 		return nil, err
+	}
+	// Audit B-6: the CLI import is audited inside the incoming DB (the
+	// live DB is replaced by it on the next start). User 0 = CLI/local.
+	stagedDB := filepath.Join(db.IncomingDir(dataDir), "panel.db")
+	if err := db.WriteAuditToDBFile(stagedDB, 0, "settings.migrate_import", "cli",
+		fmt.Sprintf("users=%d nodes=%d rules=%d", man.Users, man.Nodes, man.Rules)); err != nil {
+		log.Printf("migrate: audit into staged db: %v", err)
 	}
 	return man, nil
 }

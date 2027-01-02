@@ -74,9 +74,16 @@ func TestMigrateArchiveRoundTrip(t *testing.T) {
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(destDB, []byte("old"), 0o600); err != nil {
+	// The destination must be a real DB: since audit B-S1 the pre-migrate
+	// backup refuses to fall back to a bare copy of a non-database file.
+	oldDB, err := Open(destDB)
+	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := CreateUser(oldDB, "olduser", "hash", "admin"); err != nil {
+		t.Fatal(err)
+	}
+	oldDB.Close()
 	if err := StageIncoming(destRoot, extract); err != nil {
 		t.Fatal(err)
 	}

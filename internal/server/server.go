@@ -56,6 +56,36 @@ type Server struct {
 	presenceMu   sync.Mutex
 	presenceAt   time.Time
 	presenceSnap []presenceView
+	// dispatchMu guards dispatchLocks. Each per-node lock serializes
+	// dispatchToNode for that node: the ruleset snapshot is built and
+	// pushed strictly after the previous push to the same node has
+	// completed, so two concurrent mutations can never deliver a stale
+	// snapshot after a newer one (audit C-1).
+	dispatchMu    sync.Mutex
+	dispatchLocks map[int64]*sync.Mutex
+	// panelUpdateMu serializes apiStartPanelUpdate end to end (audit C-4).
+	panelUpdateMu sync.Mutex
+	// asyncMu/asyncStopped close the goAsync Add-vs-Stop Wait window
+	// (audit C-S3): once Stop sets asyncStopped under asyncMu, goAsync
+	// never Adds to asyncWg again, so Wait cannot miss a late Add.
+	asyncMu      sync.Mutex
+	asyncStopped bool
+}
+
+// nodeDispatchLock returns the mutex serializing dispatches to nodeID,
+// creating it on first use.
+func (s *Server) nodeDispatchLock(nodeID int64) *sync.Mutex {
+	s.dispatchMu.Lock()
+	defer s.dispatchMu.Unlock()
+	if s.dispatchLocks == nil {
+		s.dispatchLocks = make(map[int64]*sync.Mutex)
+	}
+	lk, ok := s.dispatchLocks[nodeID]
+	if !ok {
+		lk = &sync.Mutex{}
+		s.dispatchLocks[nodeID] = lk
+	}
+	return lk
 }
 
 func New(d *sql.DB) (*Server, error) {
@@ -298,6 +328,12 @@ func (s *Server) Stop() {
 		close(s.stopAutoswitch)
 		s.enforcerWg.Wait()
 		close(s.stopAll)
+		// Close the goAsync window (audit C-S3): from here on, under
+		// asyncMu, goAsync refuses to Add to asyncWg, so the Wait below
+		// cannot return while a late goroutine is still being added.
+		s.asyncMu.Lock()
+		s.asyncStopped = true
+		s.asyncMu.Unlock()
 		s.asyncWg.Wait()
 	})
 }
@@ -310,7 +346,16 @@ func (s *Server) goAsync(fn func()) {
 		return
 	default:
 	}
+	// The Add must be atomic against Stop's Wait (audit C-S3): Stop sets
+	// asyncStopped under this same mutex before waiting, so an Add can
+	// never land after the Wait has begun.
+	s.asyncMu.Lock()
+	if s.asyncStopped {
+		s.asyncMu.Unlock()
+		return
+	}
 	s.asyncWg.Add(1)
+	s.asyncMu.Unlock()
 	go func() {
 		defer s.asyncWg.Done()
 		select {
@@ -434,6 +479,14 @@ func (s *Server) enforceExitQuota(userID int64) {
 // sync status: success stamps last_apply_at and clears last_error;
 // failure stamps last_error while preserving last_apply_at.
 func (s *Server) dispatchToNode(nodeID int64) error {
+	// Serialize per node (audit C-1): the snapshot build, the push and
+	// the ack wait all happen under the node's lock, so the ruleset an
+	// agent ends up with is always the newest snapshot, never an older
+	// one that happened to be built or delivered late.
+	lk := s.nodeDispatchLock(nodeID)
+	lk.Lock()
+	defer lk.Unlock()
+
 	ruleHops, err := db.ActiveRuleHopsForPush(s.DB, nodeID)
 	if err != nil {
 		_ = db.MarkNodeDispatchError(s.DB, nodeID, err.Error())
@@ -457,14 +510,14 @@ func (s *Server) dispatchToNode(nodeID int64) error {
 // dispatchAfterMutation wraps the common "CRUD-handler dispatches to a
 // node and wants to surface failure to the admin doing the mutation"
 // pattern.
-func (s *Server) dispatchAfterMutation(w http.ResponseWriter, nodeID int64, action string) {
+func (s *Server) dispatchAfterMutation(w http.ResponseWriter, r *http.Request, nodeID int64, action string) {
 	if err := s.dispatchToNode(nodeID); err != nil {
-		setFlash(w, fmt.Sprintf("%s 已保存，但下发到节点失败：%v", action, err))
+		setFlash(w, r, fmt.Sprintf("%s 已保存，但下发到节点失败：%v", action, err))
 		log.Printf("dispatch node %d (%s): %v", nodeID, action, err)
 		return
 	}
 	if n, err := db.GetNode(s.DB, nodeID); err == nil && n.LastWarning != "" {
-		setFlash(w, fmt.Sprintf("%s 已保存，但 %s", action, n.LastWarning))
+		setFlash(w, r, fmt.Sprintf("%s 已保存，但 %s", action, n.LastWarning))
 	}
 }
 
@@ -474,7 +527,7 @@ func (s *Server) dispatchAfterMutation(w http.ResponseWriter, nodeID int64, acti
 // An overall timeout plus a bounded concurrency semaphore prevent a single
 // offline/slow node from holding the HTTP request for the full per-node
 // dispatch timeout.
-func (s *Server) dispatchAfterFanout(w http.ResponseWriter, nodeIDs []int64, action string) {
+func (s *Server) dispatchAfterFanout(w http.ResponseWriter, r *http.Request, nodeIDs []int64, action string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -521,7 +574,7 @@ func (s *Server) dispatchAfterFanout(w http.ResponseWriter, nodeIDs []int64, act
 	}
 	if len(failed) > 0 {
 		sort.Strings(failed)
-		setFlash(w, fmt.Sprintf("%s 已保存，但下发到 %d 个节点失败（%s）",
+		setFlash(w, r, fmt.Sprintf("%s 已保存，但下发到 %d 个节点失败（%s）",
 			action, len(failed), strings.Join(failed, "；")))
 	}
 }
@@ -749,6 +802,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/settings/update", s.apiStartPanelUpdate)
 			r.Get("/settings/migrate", s.apiExportMigrate)
 			r.Post("/settings/migrate", s.apiImportMigrate)
+			r.Delete("/settings/migrate", s.apiCancelStagedMigrate)
 			r.Get("/settings/backup", s.apiBackupStatus)
 			r.Get("/settings/cf-records", s.apiListCFRecords)
 			r.Post("/settings/cf-records", s.apiCreateCFRecord)

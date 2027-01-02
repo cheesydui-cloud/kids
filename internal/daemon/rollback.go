@@ -11,11 +11,13 @@ import (
 	"time"
 )
 
-// Upgrade rollback lives next to state. attempts counts process starts since
-// the binary was replaced. A hello that stays up clears the file. The third
-// start restores the previous executable onto disk but keeps running the new
-// binary long enough to hello with upgrade_rolled_back, then restarts into
-// the restored file. A panel that is merely down does not increment attempts.
+// Upgrade rollback lives next to state. attempts counts starts that
+// reached the panel since the binary was replaced (see PanelSeen: a
+// panel that is merely down does not increment attempts). A hello that
+// stays up clears the file. The third counted start restores the
+// previous executable onto disk but keeps running the new binary long
+// enough to hello with upgrade_rolled_back, then restarts into the
+// restored file.
 const (
 	upgradePendingName = "upgrade-pending.json"
 	upgradeMarkerName  = "upgrade-rolled-back"
@@ -40,6 +42,14 @@ type upgradePending struct {
 	Bak      string `json:"bak"`
 	Attempts int    `json:"attempts"`
 	Version  string `json:"version"`
+	// PanelSeen records that the previous start reached the panel
+	// (its WebSocket dial succeeded) without the pending upgrade ever
+	// being cleared by a healthy hello (audit D6). Only such a start
+	// counts as a failed attempt: a start that never saw the panel —
+	// the panel itself was down — must not move the rollback counter,
+	// or a healthy new binary gets rolled back just because the panel
+	// was unreachable while the node rebooted.
+	PanelSeen bool `json:"panel_seen"`
 }
 
 // SetUpgradeDir points rollback files at dir. Tests use a temp directory.
@@ -142,16 +152,38 @@ func clearUpgradePending() {
 	_ = os.Remove(pendingPath())
 }
 
-// RollbackIfUpgradeUnhealthy increments the pending start count. Below the
-// third start it returns false and the process continues. On the third start
-// it restores the previous binary onto disk, keeps this process running, and
-// arms a hello deadline.
+// noteUpgradePanelReachable is called by the dialer as soon as a
+// WebSocket dial to the panel succeeds (audit D6): that is the
+// panel-reachability signal for the pending upgrade. Reaching the
+// panel but never clearing the pending file (no healthy hello before
+// the process died) is what makes the *next* start count this one as
+// a failed attempt.
+func noteUpgradePanelReachable() {
+	p, err := readPending()
+	if err != nil || p == nil || p.PanelSeen {
+		return
+	}
+	p.PanelSeen = true
+	if err := writePending(*p); err != nil {
+		log.Printf("upgrade: write panel-seen marker: %v", err)
+	}
+}
+
+// RollbackIfUpgradeUnhealthy counts the previous start as a failed
+// attempt only if that start actually reached the panel (audit D6:
+// "面板宕机不计次" — starts during a panel outage do not increment).
+// Below the third counted attempt it returns false and the process
+// continues. On the third it restores the previous binary onto disk,
+// keeps this process running, and arms a hello deadline.
 func RollbackIfUpgradeUnhealthy() bool {
 	p, err := readPending()
 	if err != nil || p == nil {
 		return false
 	}
-	p.Attempts++
+	if p.PanelSeen {
+		p.Attempts++
+	}
+	p.PanelSeen = false
 	if p.Attempts < upgradeAttemptMax {
 		if err := writePending(*p); err != nil {
 			log.Printf("upgrade: write pending attempts: %v", err)

@@ -12,7 +12,7 @@ import (
 // flashRedirect sets a flash message and issues a 303 redirect. Replaces the
 // repeated setFlash + http.Redirect + return triple that appeared 35+ times.
 func (s *Server) flashRedirect(w http.ResponseWriter, r *http.Request, msg, path string) {
-	setFlash(w, msg)
+	setFlash(w, r, msg)
 	http.Redirect(w, r, path, http.StatusSeeOther)
 }
 

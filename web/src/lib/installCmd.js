@@ -29,7 +29,7 @@ export function po0ProxyError(reason) {
   return '代理地址要写成 http://出口地址:18443'
 }
 
-function shq(s) {
+export function shq(s) {
   return `'${String(s).replace(/'/g, `'\\''`)}'`
 }
 
@@ -51,17 +51,17 @@ export function po0InstallCommand({ panelUrl, token, portRange, relayHost, relay
   if (!parsed.ok) throw new Error(parsed.reason)
   const base = String(panelUrl || '').replace(/\/+$/, '')
   const lines = [
-    `curl -fsSL --max-time 60 -x ${parsed.proxy} \\`,
+    `curl -fsSL --max-time 60 -x ${shq(parsed.proxy)} \\`,
     `  -o /tmp/install-agent.sh \\`,
-    `  ${base}/v1/install-agent`,
+    `  ${shq(base + '/v1/install-agent')}`,
     `bash /tmp/install-agent.sh \\`,
-    `  --panel-url ${base} \\`,
-    `  --token ${token} \\`,
-    `  --port-range ${portRange || '10001-60000'} \\`,
+    `  --panel-url ${shq(base)} \\`,
+    `  --token ${shq(token)} \\`,
+    `  --port-range ${shq(portRange || '10001-60000')} \\`,
   ]
-  if (relayHost) lines.push(`  --relay-host ${relayHost} \\`)
-  if (relayHostV6) lines.push(`  --relay-host-v6 ${relayHostV6} \\`)
+  if (relayHost) lines.push(`  --relay-host ${shq(relayHost)} \\`)
+  if (relayHostV6) lines.push(`  --relay-host-v6 ${shq(relayHostV6)} \\`)
   if (insecure) lines.push(`  --insecure \\`)
-  lines.push(`  --proxy ${parsed.proxy}`)
+  lines.push(`  --proxy ${shq(parsed.proxy)}`)
   return lines.join('\n')
 }

@@ -3,9 +3,12 @@ package daemon
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"nft/internal/forward"
+	"nft/internal/wsproto"
 )
 
 // A failed counters send must not lose the deltas: reAddCounters rewinds the
@@ -38,6 +41,76 @@ func TestCounterSamplesRollbackOnFailedSend(t *testing.T) {
 	// This send "succeeds" (no rollback); with no new bytes the next poll is empty.
 	if got := d.counterSamples(); len(got) != 0 {
 		t.Fatalf("after commit with no new bytes, want no samples, got %+v", got)
+	}
+}
+
+// interleavingDataplane blocks its first Counters() call until released,
+// then reports a grown total on later calls. It models the C-2 interleave:
+// a poll sampler reads a total, a flush sampler advances the cursor past
+// it, and the stalled poll sampler then resumes with its stale reading.
+type interleavingDataplane struct {
+	fakeDataplane
+	calls   atomic.Int64
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *interleavingDataplane) Counters() ([]forward.Counter, error) {
+	if f.calls.Add(1) == 1 {
+		close(f.entered)
+		<-f.release
+		return []forward.Counter{{Proto: "tcp", ListenPort: 12000, BytesUp: 100, BytesDown: 0}}, nil
+	}
+	return []forward.Counter{{Proto: "tcp", ListenPort: 12000, BytesUp: 150, BytesDown: 0}}, nil
+}
+
+// TestConcurrentSamplesDoNotDoubleCount (audit C-2): two samplers racing
+// must together account exactly the dataplane total once. Before the fix
+// sampleDeltas read counters outside countersMu, so the stalled sampler's
+// stale 100 was compared against the cursor the other sampler had already
+// advanced to 150 and misread as a counter reset, re-reporting the whole
+// 100 (total 250 for 150 real bytes).
+func TestConcurrentSamplesDoNotDoubleCount(t *testing.T) {
+	fake := &interleavingDataplane{entered: make(chan struct{}), release: make(chan struct{})}
+	d := newTestDaemon(t)
+	d.dp = fake
+
+	aDone := make(chan []wsproto.CounterSample, 1)
+	go func() {
+		s, _ := d.sampleDeltas()
+		aDone <- s
+	}()
+	<-fake.entered
+
+	bDone := make(chan []wsproto.CounterSample, 1)
+	go func() {
+		s, _ := d.sampleDeltas()
+		bDone <- s
+	}()
+	// Give B its chance to finish first (the buggy interleave). With the
+	// fix B cannot read until A has committed its cursor, so it simply
+	// waits and this times out harmlessly.
+	var bSamples []wsproto.CounterSample
+	bFinished := false
+	select {
+	case bSamples = <-bDone:
+		bFinished = true
+	case <-time.After(500 * time.Millisecond):
+	}
+	close(fake.release)
+	aSamples := <-aDone
+	if !bFinished {
+		bSamples = <-bDone
+	}
+	var total int64
+	for _, s := range aSamples {
+		total += s.BytesUp
+	}
+	for _, s := range bSamples {
+		total += s.BytesUp
+	}
+	if total != 150 {
+		t.Fatalf("concurrent samples accounted %d bytes up, want exactly 150 (no double count)", total)
 	}
 }
 

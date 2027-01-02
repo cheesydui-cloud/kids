@@ -201,21 +201,20 @@ func (s *Server) csrfProtect(next http.Handler) http.Handler {
 	})
 }
 
-func setFlash(w http.ResponseWriter, msg string) {
-	http.SetCookie(w, &http.Cookie{Name: flashCookie, Value: url.QueryEscape(msg), Path: "/", MaxAge: 30})
-}
-
-func flashFromCookie(w http.ResponseWriter, r *http.Request) string {
-	c, err := r.Cookie(flashCookie)
-	if err != nil {
-		return ""
-	}
-	http.SetCookie(w, &http.Cookie{Name: flashCookie, Value: "", Path: "/", MaxAge: -1})
-	msg, err := url.QueryUnescape(c.Value)
-	if err != nil {
-		return ""
-	}
-	return msg
+// setFlash carries the same cookie attributes as the session cookie:
+// HttpOnly + SameSite=Lax always, Secure whenever the request itself
+// arrived over HTTPS (directly or via a trusted proxy), so plain-HTTP
+// local setups keep working.
+func setFlash(w http.ResponseWriter, r *http.Request, msg string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     flashCookie,
+		Value:    url.QueryEscape(msg),
+		Path:     "/",
+		MaxAge:   30,
+		HttpOnly: true,
+		Secure:   isSecureRequest(r),
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 func HashPassword(p string) (string, error) {

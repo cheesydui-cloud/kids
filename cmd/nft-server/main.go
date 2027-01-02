@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -85,6 +86,21 @@ func runServer(args []string) int {
 		return runResetAdmin(dbPath, resetAdminUser, resetAdminPw)
 	}
 
+	// Audit D5: if the previous panel self-update never reached a
+	// healthy start, restore the .prev binary and re-exec into it.
+	if rolled, rerr := server.CheckPanelUpdateRollback(); rerr != nil {
+		log.Printf("panel update rollback check: %v", rerr)
+	} else if rolled {
+		exe, eerr := os.Executable()
+		if eerr != nil {
+			log.Fatalf("panel update rolled back but cannot locate executable: %v", eerr)
+		}
+		log.Printf("panel update: rolled back to previous binary, re-exec %s", exe)
+		if eerr := syscall.Exec(exe, os.Args, os.Environ()); eerr != nil {
+			log.Fatalf("panel update rollback re-exec: %v", eerr)
+		}
+	}
+
 	if err := db.ApplyStagedMigrate(dbPath); err != nil {
 		log.Fatalf("apply staged migrate: %v", err)
 	}
@@ -120,9 +136,17 @@ func runServer(args []string) int {
 		Handler:           srv.Router(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", addr, err)
+	}
+	// Audit D5: reaching a bound listener is the panel self-update
+	// health signal — the pending-update marker (and the .prev
+	// binary) are only cleared once the new binary actually serves.
+	server.MarkPanelUpdateHealthy()
 	go func() {
 		log.Printf("nft server listening on %s", addr)
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatal(err)
 		}
 	}()
@@ -176,9 +200,13 @@ func runExport(args []string) int {
 	docsDir := filepath.Join(dataDir, "docs-assets")
 	man, err := server.ExportPanelToFileWithPassphrase(d, brandDir, docsDir, out, "", passphrase)
 	if err != nil {
+		// Audit B-6: CLI export attempts are audited too.
+		_ = db.WriteAudit(d, 0, "settings.migrate_export_failed", "cli", err.Error())
 		fmt.Fprintln(os.Stderr, "导出失败:", err)
 		return 1
 	}
+	_ = db.WriteAudit(d, 0, "settings.migrate_export", "cli",
+		fmt.Sprintf("users=%d nodes=%d rules=%d", man.Users, man.Nodes, man.Rules))
 	fmt.Printf("已导出 %s（用户 %d / 节点 %d / 规则 %d）\n", out, man.Users, man.Nodes, man.Rules)
 	if passphrase == "" {
 		fmt.Println("警告：未设置 -passphrase，搬家包未加密。文件含订阅口令和全部设置密钥，按机密保存。")
@@ -208,6 +236,12 @@ func runImport(args []string) int {
 	}
 	man, err := server.ImportPanelFromFileWithPassphrase(fs.Arg(0), dataDir, passphrase)
 	if err != nil {
+		// Audit B-6: a failed CLI import is audited in the live DB
+		// (best effort — the DB may itself be the problem).
+		if d, oerr := db.Open(dbPath); oerr == nil {
+			_ = db.WriteAudit(d, 0, "settings.migrate_import_failed", "cli", err.Error())
+			_ = d.Close()
+		}
 		fmt.Fprintln(os.Stderr, "导入失败:", err)
 		return 1
 	}

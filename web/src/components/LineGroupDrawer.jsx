@@ -15,6 +15,7 @@ export function LineGroupDrawer({ groupId, admin, nodes, onClose, onChanged }) {
   const confirm = useConfirm()
   const [group, setGroup] = useState(null)
   const [log, setLog] = useState([])
+  const [logError, setLogError] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState('')
   const [newVia, setNewVia] = useState([])
@@ -23,7 +24,7 @@ export function LineGroupDrawer({ groupId, admin, nodes, onClose, onChanged }) {
   const load = useCallback(() => {
     if (!groupId) return
     api.get(`${base}/${groupId}`).then(d => { setGroup(d.group); setError('') }).catch(e => setError(e.message))
-    api.get(`${base}/${groupId}/switch-log?limit=30`).then(d => setLog(d.entries || [])).catch(() => {})
+    api.get(`${base}/${groupId}/switch-log?limit=30`).then(d => { setLog(d.entries || []); setLogError('') }).catch(e => setLogError(e.message || '加载失败'))
   }, [groupId, base])
 
   useEffect(() => { load() }, [load])
@@ -224,7 +225,9 @@ export function LineGroupDrawer({ groupId, admin, nodes, onClose, onChanged }) {
 
               <div className="text-[13px] font-bold text-ink-mut mb-2">切换历史</div>
               <div className="mb-5">
-                {log.length === 0 && <div className="text-[13px] text-ink-mut">暂无切换记录</div>}
+                {logError
+                  ? <div className="text-[13px] text-rose-500">切换历史加载失败：{logError}</div>
+                  : log.length === 0 && <div className="text-[13px] text-ink-mut">暂无切换记录</div>}
                 {log.map(e => {
                   const reason = REASON_META[e.reason] || { label: e.reason, color: 'gray' }
                   const result = RESULT_META[e.result] || { label: e.result, color: 'gray' }

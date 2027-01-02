@@ -82,6 +82,12 @@ After=nft-daemon.service
 ExecStart=$INSTALL_DIR/nft-server --addr $addr
 Restart=always
 RestartSec=3
+# Sandbox items that do not change deployment behaviour: the panel never
+# needs new privileges or a shared /tmp. ProtectSystem/ProtectHome are
+# deliberately NOT set — the panel writes its data directory, brand/docs
+# assets and self-update binaries under its install/data paths.
+NoNewPrivileges=true
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target

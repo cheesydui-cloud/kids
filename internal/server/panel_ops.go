@@ -25,7 +25,7 @@ func (s *Server) apiBackupStatus(w http.ResponseWriter, r *http.Request) {
 		"interval_seconds": st.IntervalSeconds,
 		"key_file":         db.SubTokenKeyFile,
 		"key_source":       db.SubTokenKeySource(s.DB),
-		"restore":          "停掉 nft-server。把 backups 里校验过的 panel-日期.db 换成 panel.db，同目录的 sub_token.key 要一起留着（或设置相同的 NFT_SUB_TOKEN_KEY）。再启动。不要只拷数据库文件到一台没有这把密钥的新机器，否则已有订阅地址显示不出来，用户需要重置链接。每天的 panel-*.db 不含这把密钥。搬家包会带上它。",
+		"restore":          "停掉 nft-server。把 backups 里校验过的 panel-日期.db 换成 panel.db，同时删掉同目录的 panel.db-wal 和 panel.db-shm（不删的话旧 WAL 会被当成新库的一部分，旧数据会复活甚至损坏新库）。同目录的 sub_token.key 要一起留着（或设置相同的 NFT_SUB_TOKEN_KEY）。再启动。不要只拷数据库文件到一台没有这把密钥的新机器，否则已有订阅地址显示不出来，用户需要重置链接。每天的 panel-*.db 不含这把密钥。搬家包会带上它。",
 	})
 }
 

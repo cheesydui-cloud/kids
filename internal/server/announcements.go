@@ -35,7 +35,7 @@ func (s *Server) apiCreateAnnouncement(w http.ResponseWriter, r *http.Request) {
 		Color         string  `json:"color"`
 		LoginPopup    bool    `json:"login_popup"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -81,7 +81,7 @@ func (s *Server) apiUpdateAnnouncement(w http.ResponseWriter, r *http.Request) {
 		Color         string  `json:"color"`
 		LoginPopup    bool    `json:"login_popup"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -122,7 +122,7 @@ func (s *Server) apiPatchAnnouncementFlags(w http.ResponseWriter, r *http.Reques
 		LoginPopup *bool   `json:"login_popup"`
 		Color      *string `json:"color"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
 		return
 	}

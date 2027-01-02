@@ -47,6 +47,22 @@ export function saveSubURLs(username, text) {
   try { window.dispatchEvent(new Event('nf-landing-changed')) } catch {}
 }
 
+/* Logout hygiene: the three per-user keys above hold the user's own landing
+   URIs and subscription URLs in plaintext. On a shared browser the next
+   person must not read them back, so both logout paths wipe every key with
+   these prefixes (any username) alongside the announcement-marker reset. */
+export function clearLocalLandingData() {
+  try {
+    const prefixes = [LS_PREFIX, LS_SUB_URL_PREFIX, LS_SUB_CACHE_PREFIX]
+    const keys = []
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i)
+      if (k && prefixes.some(p => k.startsWith(p))) keys.push(k)
+    }
+    for (const k of keys) localStorage.removeItem(k)
+  } catch { /* storage unavailable — non-fatal */ }
+}
+
 export function loadSubCache(username) {
   if (!username) return []
   try {
@@ -183,16 +199,26 @@ export function nodeKey(n) {
 }
 
 /* Parse a multiline blob of proxy URIs into landing nodes, skipping blank
-   lines, comments (#...) and anything that doesn't resolve to host:port. */
-export function parseURIs(text) {
+   lines, comments (#...) and anything that doesn't resolve to host:port.
+   A malformed line never aborts the batch: it is counted in `skipped` so
+   callers can tell the user some lines were dropped instead of failing
+   (or silently losing) the whole import. */
+export function parseURIsWithStats(text) {
   const out = []
+  let skipped = 0
   for (let line of (text || '').split('\n')) {
     line = line.trim()
     if (!line || line.startsWith('#')) continue
-    const n = parseOne(line)
+    let n = null
+    try { n = parseOne(line) } catch { n = null }
     if (n) out.push(n)
+    else skipped++
   }
-  return out
+  return { nodes: out, skipped }
+}
+
+export function parseURIs(text) {
+  return parseURIsWithStats(text).nodes
 }
 
 /* Map "host:port" -> node; first wins, so callers should put higher-priority
@@ -368,7 +394,13 @@ export function allocateRelayDisplayNames(items) {
 
 function parseOne(uri) {
   const n = parseRaw(uri)
-  if (n) n.name = stripDedupSuffix(n.name)
+  if (!n) return null
+  // Type guards: subscription JSON fields are untrusted — a vmess `ps`
+  // that is a number/object (or a non-string host) must not throw or
+  // poison the node; coerce the name, reject unusable endpoints.
+  if (typeof n.name !== 'string') n.name = typeof n.name === 'number' ? String(n.name) : ''
+  if (typeof n.host !== 'string' || !n.host || !Number.isInteger(n.port)) return null
+  n.name = stripDedupSuffix(n.name)
   return n
 }
 
