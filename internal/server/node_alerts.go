@@ -231,6 +231,17 @@ func (ev nodeAlert) text() string {
 		return fmt.Sprintf("线路变差：%s", ev.Detail)
 	case "seg_recovered":
 		return fmt.Sprintf("线路恢复：%s", ev.Detail)
+	case "unattr_spike":
+		return fmt.Sprintf("未归属流量告警：%s", ev.Detail)
+	case "unattr_recovered":
+		return fmt.Sprintf("未归属流量恢复：%s", ev.Detail)
+	case "node_pack_80":
+		return fmt.Sprintf("流量包预警（80%%）：%s", ev.Detail)
+	case "node_pack_full":
+		return fmt.Sprintf("流量包已用满（100%%）：%s", ev.Detail)
+	case "daily_report":
+		// The detail IS the whole report body.
+		return ev.Detail
 	default:
 		return fmt.Sprintf("节点 %s%s %s", name, relay, ev.Event)
 	}

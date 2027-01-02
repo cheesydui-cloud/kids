@@ -180,6 +180,14 @@ type Node struct {
 	// values, so private rows written by v0.26.6 self-heal.
 	EgressIPObserved   string `json:"egress_ip_observed"`
 	EgressIPObservedAt int64  `json:"egress_ip_observed_at"`
+	// Monthly traffic pack (v0.26.8): TrafficPackBytes is the operator
+	// package size in bytes (0 = pack tracking off, the default for every
+	// pre-existing node); TrafficResetDay is the pack cycle's reset day of
+	// month (1-31, values past month end clamp to the last day; 0 = the
+	// calendar month). Admin-only like the other ops metadata: json:"-"
+	// keeps it out of tenant responses; the admin views re-add it.
+	TrafficPackBytes int64 `json:"-"`
+	TrafficResetDay  int   `json:"-"`
 }
 
 // NodeChildHop is one member of a composite node's chain, resolved to its
@@ -615,7 +623,7 @@ func ResetNodeSecret(d *sql.DB, id int64) (string, error) {
 
 // NOTE: scanNode and the inline scan in grants.go (ListNodesForUser) read these
 // columns in this exact order — keep all three in lockstep when adding a column.
-const nodeCols = `id,name,node_type,owner_id,address,secret,relay_host,relay_host_v6,online,agent_version,agent_sha,last_seen,last_apply_at,last_error,last_warning,disabled,local_migrated_at,port_range,created_at,last_upgrade_at,last_upgrade_version,last_upgrade_status,last_upgrade_error,sort_order,relay_host_declared,relay_host_v6_declared,roles,no_direct_exit,backend_ip,cf_sync,cf_zone_id,cf_record_name,cf_last_sync_at,cf_last_error,cf_last_ip,group_id,group_name,remark,expires_at,monthly_cost_cents,last_disconnect_reason,last_disconnect_at,egress_note,resource_warning,egress_ip,egress_ip_probed,egress_ip_probed_at,egress_ip_observed,egress_ip_observed_at`
+const nodeCols = `id,name,node_type,owner_id,address,secret,relay_host,relay_host_v6,online,agent_version,agent_sha,last_seen,last_apply_at,last_error,last_warning,disabled,local_migrated_at,port_range,created_at,last_upgrade_at,last_upgrade_version,last_upgrade_status,last_upgrade_error,sort_order,relay_host_declared,relay_host_v6_declared,roles,no_direct_exit,backend_ip,cf_sync,cf_zone_id,cf_record_name,cf_last_sync_at,cf_last_error,cf_last_ip,group_id,group_name,remark,expires_at,monthly_cost_cents,last_disconnect_reason,last_disconnect_at,egress_note,resource_warning,egress_ip,egress_ip_probed,egress_ip_probed_at,egress_ip_observed,egress_ip_observed_at,traffic_pack_bytes,traffic_reset_day`
 
 func GetNode(d DBTX, id int64) (*Node, error) {
 	row := d.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id = ?`, id)
@@ -645,6 +653,7 @@ func scanNode(r rowScanner) (*Node, error) {
 		&n.LastDisconnectReason, &n.LastDisconnectAt, &n.EgressNote, &n.ResourceWarning,
 		&n.EgressIP, &n.EgressIPProbed, &n.EgressIPProbedAt,
 		&n.EgressIPObserved, &n.EgressIPObservedAt,
+		&n.TrafficPackBytes, &n.TrafficResetDay,
 	); err != nil {
 		return nil, err
 	}

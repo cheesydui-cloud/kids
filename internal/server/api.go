@@ -749,8 +749,10 @@ func (s *Server) apiGetNode(w http.ResponseWriter, r *http.Request) {
 	// Node secrets are hash-only at rest (audit B1): the detail view
 	// never carries the plaintext (it is unrecoverable by design). The
 	// UI prompts a reset when the operator needs the install command.
+	detailView := nodeAdminView(n)
+	s.fillPackUsage(&detailView, n, time.Now())
 	resp := map[string]any{
-		"node": nodeWithSecret{adminNodeView: nodeAdminView(n), Secret: "", SecretHashed: true}, "rule_hops": views, "panel_url": panelURL,
+		"node": nodeWithSecret{adminNodeView: detailView, Secret: "", SecretHashed: true}, "rule_hops": views, "panel_url": panelURL,
 		"panel_url_configured": panelURL != "",
 		"latest_agent_version": lv,
 		"latest_agent_sha":     latestAgentSHA,
@@ -2106,6 +2108,13 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 			cfPrefix = "****"
 		}
 	}
+	unattrMB := 100
+	if v, _ := db.GetSetting(s.DB, "unattr_alert_threshold_mb"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			unattrMB = n
+		}
+	}
+	drH, drM := s.dailyReportTime()
 	logoName, _ := db.GetSetting(s.DB, panelLogoSetting)
 	tgToken, _ := db.GetSettingSecret(s.DB, "alert_telegram_bot_token")
 	tgConfigured, tgPrefix := maskedSecret(tgToken)
@@ -2132,6 +2141,9 @@ func (s *Server) apiGetSettings(w http.ResponseWriter, r *http.Request) {
 		"po0_fw_configured":         len(po0Entries) > 0,
 		"po0_fw_entries":            po0Entries,
 		"autoswitch":                s.autoswitchSettingsView(),
+		"unattr_alert_threshold_mb": unattrMB,
+		"daily_report_time":         fmt.Sprintf("%02d:%02d", drH, drM),
+		"daily_report_enabled":      s.dailyReportEnabled(),
 	})
 }
 
@@ -2161,6 +2173,10 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 		Po0ClearFW bool        `json:"po0_clear_fw"`
 		// Multi-line auto-switch parameters. Absent means leave unchanged.
 		Autoswitch *autoswitchSettingsIn `json:"autoswitch"`
+		// Batch A (v0.26.8): unattributed alert threshold + daily report.
+		UnattrAlertThresholdMB *int    `json:"unattr_alert_threshold_mb"`
+		DailyReportTime        *string `json:"daily_report_time"`
+		DailyReportEnabled     *bool   `json:"daily_report_enabled"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "请求格式错误")
@@ -2249,6 +2265,50 @@ func (s *Server) apiSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		db.WriteAudit(s.DB, u.ID, "settings.panel_skin", skin, "")
+	}
+	if body.UnattrAlertThresholdMB != nil {
+		n := *body.UnattrAlertThresholdMB
+		if n < 1 || n > 1024*1024 {
+			jsonErr(w, http.StatusBadRequest, "未归属告警阈值需在 1-1048576 MB 之间")
+			return
+		}
+		if err := db.SetSetting(s.DB, "unattr_alert_threshold_mb", strconv.Itoa(n)); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		db.WriteAudit(s.DB, u.ID, "settings.unattr_alert_threshold_mb", strconv.Itoa(n), "")
+	}
+	if body.DailyReportTime != nil {
+		t := strings.TrimSpace(*body.DailyReportTime)
+		parts := strings.Split(t, ":")
+		ok := false
+		if len(parts) == 2 {
+			h, e1 := strconv.Atoi(parts[0])
+			m, e2 := strconv.Atoi(parts[1])
+			ok = e1 == nil && e2 == nil && h >= 0 && h <= 23 && m >= 0 && m <= 59
+			if ok {
+				t = fmt.Sprintf("%02d:%02d", h, m)
+			}
+		}
+		if !ok {
+			jsonErr(w, http.StatusBadRequest, "日报时间需为 HH:MM")
+			return
+		}
+		if err := db.SetSetting(s.DB, "daily_report_time", t); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		db.WriteAudit(s.DB, u.ID, "settings.daily_report_time", t, "")
+	}
+	if body.DailyReportEnabled != nil {
+		val := "0"
+		if *body.DailyReportEnabled {
+			val = "1"
+		}
+		if err := db.SetSetting(s.DB, "daily_report_enabled", val); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 	}
 	if body.Autoswitch != nil {
 		if err := s.saveAutoswitchSettings(body.Autoswitch); err != nil {

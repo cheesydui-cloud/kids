@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -264,6 +265,13 @@ type autoswitchRuntime struct {
 	startedAt    int64
 	segAlerts    map[segRef]*segAlertState
 	groupAlertAt map[int64]int64
+	// segLoaded marks that persisted segment alert states (v0.26.8) have
+	// been read back into segAlerts; persist/delete mirror state changes
+	// to the alert_state table. Nil callbacks (unit tests) keep the old
+	// pure in-memory behaviour.
+	segLoaded   bool
+	persistFn   func(key, value string)
+	unpersistFn func(key string)
 }
 
 func newAutoswitchRuntime() *autoswitchRuntime {
@@ -284,6 +292,12 @@ func (s *Server) asw() *autoswitchRuntime {
 	defer s.aswMu.Unlock()
 	if s.aswRuntime == nil {
 		s.aswRuntime = newAutoswitchRuntime()
+		if s.DB != nil {
+			rt := s.aswRuntime
+			rt.persistFn = func(key, value string) { _ = db.SetAlertState(s.DB, key, value) }
+			rt.unpersistFn = func(key string) { _ = db.DeleteAlertState(s.DB, key) }
+			s.loadPersistedRuntimeStates(rt)
+		}
 	}
 	return s.aswRuntime
 }
@@ -315,7 +329,20 @@ func (rt *autoswitchRuntime) setSuppress(id int64, reason string, at int64) {
 	rt.mu.Lock()
 	st.suppress = reason
 	st.suppressAt = at
+	snap := *st
 	rt.mu.Unlock()
+	// Mirror the group bookkeeping (suppression, bad-cycle counters,
+	// last switch) so a restart resumes mid-cooldown instead of
+	// forgetting the fuse state (v0.26.8). setSuppress runs on every
+	// engine decision for the group, so the snapshot stays current.
+	if rt.persistFn != nil {
+		b, _ := json.Marshal(groupStatePersist{
+			HardCycles: snap.hardCycles, CongestCycles: snap.congestCycles,
+			LastSwitchAt: snap.lastSwitchAt, LastReason: snap.lastReason,
+			Suppress: snap.suppress, SuppressAt: snap.suppressAt, ExitDown: snap.exitDown,
+		})
+		rt.persistFn(groupStateKey(id), string(b))
+	}
 }
 
 // pruneStale drops runtime entries whose group or segment is no longer
@@ -1339,18 +1366,27 @@ func (s *Server) aswRateLimited(cfg autoswitchConfig, now int64) (bool, string) 
 
 func (rt *autoswitchRuntime) alertedLatch(key string) bool {
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	if rt.alerted[key] {
+		rt.mu.Unlock()
 		return true
 	}
 	rt.alerted[key] = true
+	rt.mu.Unlock()
+	// Fuse latches survive restarts (v0.26.8): a group that already fused
+	// and told the operator must not re-tell after a panel restart.
+	if rt.persistFn != nil && strings.HasPrefix(key, "fused:") {
+		rt.persistFn("latch|"+key, "1")
+	}
 	return false
 }
 
 func (rt *autoswitchRuntime) clearAlerted(key string) {
 	rt.mu.Lock()
-	defer rt.mu.Unlock()
 	delete(rt.alerted, key)
+	rt.mu.Unlock()
+	if rt.unpersistFn != nil && strings.HasPrefix(key, "fused:") {
+		rt.unpersistFn("latch|" + key)
+	}
 }
 
 // sendLineGroupAlert posts one group event through the node-alert channels
@@ -1413,14 +1449,23 @@ func (s *Server) segLabel(key segRef, nodes map[int64]*db.Node) string {
 // raises exactly one alert (then cools down for SegAlertCooldownS); when it
 // measurably recovers, one recovery alert follows. Segments covered by a
 // fresh group-level alert stand down — the group alert already told the
-// admin about the same incident. State is in-memory (like the group alert
-// latch): a panel restart may re-alert an ongoing incident once.
+// admin about the same incident. State is persisted (v0.26.8): an ongoing
+// incident does not re-alert after a panel restart, the cooldown keeps
+// counting from the persisted alert time, and a recovery after a restart
+// still sends its recovery alert.
 func (s *Server) segAlertScan(cfg autoswitchConfig, now int64, nodes map[int64]*db.Node, deployed map[segRef]bool, segGroups map[segRef][]int64) {
 	rt := s.asw()
+	if !rt.segLoaded {
+		rt.segLoaded = true
+		s.loadSegAlertStates(rt)
+	}
 	rt.mu.Lock()
 	for key := range rt.segAlerts {
 		if !deployed[key] || !cfg.SegAlertEnabled {
 			delete(rt.segAlerts, key)
+			if rt.unpersistFn != nil {
+				rt.unpersistFn(segAlertStateKey(key))
+			}
 		}
 	}
 	rt.mu.Unlock()
@@ -1450,6 +1495,7 @@ func (s *Server) segAlertScan(cfg autoswitchConfig, now int64, nodes map[int64]*
 			st = &segAlertState{}
 			rt.segAlerts[key] = st
 		}
+		before := *st
 		var fire, recovered bool
 		var since int64
 		if bad {
@@ -1479,7 +1525,11 @@ func (s *Server) segAlertScan(cfg autoswitchConfig, now int64, nodes map[int64]*
 			st.alerted = false
 			st.since = 0
 		}
+		changed := *st != before
 		rt.mu.Unlock()
+		if changed {
+			s.persistSegAlert(key, st)
+		}
 
 		if fire {
 			// q may be nil here: a never-sampled segment whose endpoint

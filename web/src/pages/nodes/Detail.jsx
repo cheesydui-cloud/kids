@@ -122,6 +122,8 @@ export default function NodeDetail() {
   const [remark, setRemark] = useState('')
   const [nodeExpires, setNodeExpires] = useState('')
   const [nodeCost, setNodeCost] = useState('')
+  const [packGB, setPackGB] = useState('')
+  const [packResetDay, setPackResetDay] = useState('')
   const [opsBusy, setOpsBusy] = useState(false)
   const [loadError, setLoadError] = useState('')
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
@@ -163,6 +165,8 @@ export default function NodeDetail() {
     setRemark(d.node?.remark || '')
     setNodeExpires(d.node?.expires_at ? fmtDateInput(d.node.expires_at) : '')
     setNodeCost(d.node?.monthly_cost_cents ? (d.node.monthly_cost_cents / 100).toFixed(2) : '')
+    setPackGB(d.node?.traffic_pack_bytes ? String(Math.round(d.node.traffic_pack_bytes / (1024 * 1024 * 1024) * 100) / 100) : '')
+    setPackResetDay(d.node?.traffic_reset_day ? String(d.node.traffic_reset_day) : '')
   }
   const load = () => {
     setLoading(true)
@@ -199,11 +203,16 @@ export default function NodeDetail() {
     try {
       const yuan = Number(nodeCost || 0)
       const cents = Number.isFinite(yuan) ? Math.max(0, Math.round(yuan * 100)) : 0
+      const gb = Number(packGB || 0)
+      const packBytes = Number.isFinite(gb) && gb > 0 ? Math.round(gb * 1024 * 1024 * 1024) : 0
+      const resetDay = Math.max(0, Math.min(31, parseInt(packResetDay, 10) || 0))
       await api.post(`/nodes/${id}/ops`, {
         group_id: groupID ? Number(groupID) : 0,
         remark,
         expires_at: unixFromDateInput(nodeExpires),
         monthly_cost_cents: cents,
+        traffic_pack_bytes: packBytes,
+        traffic_reset_day: resetDay,
       })
       toast('运维信息已保存')
       load()
@@ -860,6 +869,27 @@ export default function NodeDetail() {
               <input className="input-field w-full" value={remark}
                 onChange={e => setRemark(e.target.value)} placeholder="机房 / 用途 / 付款方式…" />
             </ConfigField>
+            <ConfigField label="月流量包（GB）">
+              <input className="input-field w-full" type="number" min="0" step="any"
+                value={packGB} onChange={e => setPackGB(e.target.value)} placeholder="留空或 0 = 不启用" />
+            </ConfigField>
+            <ConfigField label="流量重置日">
+              <input className="input-field w-full" type="number" min="0" max="31" step="1"
+                value={packResetDay} onChange={e => setPackResetDay(e.target.value)} placeholder="留空 = 自然月（每月 1 日）" />
+            </ConfigField>
+            {node.traffic_pack_bytes > 0 && (
+              <div className="md:col-span-2">
+                <div className="flex items-baseline justify-between text-[12.5px] text-ink-soft mb-1.5">
+                  <span>本周期物理流量（{node.pack_cycle_start ? fmtDateInput(node.pack_cycle_start) : ''} 起）</span>
+                  <span>{fmtBytes(node.pack_used_bytes || 0)} / {fmtBytes(node.traffic_pack_bytes)}（{Math.min(100, ((node.pack_used_bytes || 0) / node.traffic_pack_bytes * 100)).toFixed(1)}%）</span>
+                </div>
+                <div className="h-2 rounded-full bg-[color:var(--line)] overflow-hidden">
+                  <div className={`h-full rounded-full ${(node.pack_used_bytes || 0) >= node.traffic_pack_bytes ? 'bg-red-500' : (node.pack_used_bytes || 0) * 5 >= node.traffic_pack_bytes * 4 ? 'bg-amber-500' : 'bg-emerald-500'}`}
+                    style={{ width: `${Math.min(100, (node.pack_used_bytes || 0) / node.traffic_pack_bytes * 100)}%` }} />
+                </div>
+                <p className="text-[12px] text-ink-mut mt-1.5 mb-0">口径为节点物理量；80% 与 100% 各发一条告警（同周期不重复）。以运营商账单为准。</p>
+              </div>
+            )}
             <div className="md:col-span-2">
               <button type="submit" disabled={opsBusy} className="btn-primary px-5">{opsBusy ? '保存中…' : '保存运维信息'}</button>
             </div>

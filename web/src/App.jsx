@@ -21,6 +21,7 @@ const NodeRepo = lazy(() => import('./pages/NodeRepo'))
 const Docs = lazy(() => import('./pages/Docs'))
 const MySubscribe = lazy(() => import('./pages/my/Subscribe'))
 const Topology = lazy(() => import('./pages/Topology'))
+const Reconcile = lazy(() => import('./pages/Reconcile'))
 const MyTopology = lazy(() => import('./pages/my/Topology'))
 
 // ErrorBoundary: catches render errors in any child component and shows a
@@ -140,6 +141,7 @@ export default function App() {
           <Route path="/docs" element={<AdminRoute><Docs /></AdminRoute>} />
           <Route path="/node-repo" element={<AdminRoute><NodeRepo /></AdminRoute>} />
           <Route path="/topology" element={<AdminRoute><Topology /></AdminRoute>} />
+          <Route path="/reconcile" element={<AdminRoute><Reconcile /></AdminRoute>} />
 
           {/* Regular user: subscription only */}
           <Route path="/my" element={<UserRoute><MySubscribe /></UserRoute>} />

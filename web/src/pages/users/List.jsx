@@ -306,7 +306,7 @@ export default function UserList() {
 
 const ATTENTION_OPTS = [
   { value: '', label: '全部状态' },
-  { value: 'soon', label: '即将到期' },
+  { value: 'soon', label: '即将到期（7 天内）' },
   { value: 'expired', label: '已过期' },
   { value: 'disabled', label: '已禁用' },
   { value: 'quota-high', label: '流量将尽' },

@@ -239,6 +239,7 @@ export function Layout({ children }) {
             <NavGroup label="监控">
               <SideLink to="/" icon={<IconDashboard />} end>运营概览</SideLink>
               <SideLink to="/topology" icon={<IconTopology />}>网络拓扑</SideLink>
+              <SideLink to="/reconcile" icon={<IconAudit />}>流量对账</SideLink>
               {monitorUrl && (
                 <SideExtLink href={monitorUrl} icon={<IconMonitor />}>主机监控</SideExtLink>
               )}

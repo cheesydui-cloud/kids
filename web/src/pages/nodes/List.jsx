@@ -900,20 +900,35 @@ function billedTrafficCell(node, nodeTraffic, nodeRawTraffic) {
   return fmtBytes(billed)
 }
 
-// Renewal date + monthly cost, admin-only metadata.
+// Renewal date + monthly cost, admin-only metadata. When the node has a
+// traffic pack, its current-cycle physical usage rides along as a small
+// progress bar (operator figures are the bill of record, not these).
 function NodeOpsCell({ node }) {
   const badge = node.expires_at > 0 ? expiryBadge(node.expires_at) : null
   const cost = node.monthly_cost_cents > 0 ? `¥${(node.monthly_cost_cents / 100).toFixed(2)}/月` : ''
-  if (!badge && !cost) return <span className="text-ink-mut text-xs">—</span>
+  const pack = node.traffic_pack_bytes > 0 ? node.traffic_pack_bytes : 0
+  const used = node.pack_used_bytes || 0
+  const pct = pack > 0 ? Math.min(100, used / pack * 100) : 0
+  if (!badge && !cost && !pack) return <span className="text-ink-mut text-xs">—</span>
   return (
-    <span className="inline-flex items-center gap-1.5 flex-wrap">
-      {node.expires_at > 0 && (
-        <span className="text-xs text-ink-soft" title={fmtDate(node.expires_at)}>
-          {fmtDate(node.expires_at).slice(0, 10)}
+    <span className="inline-flex flex-col gap-1 min-w-[110px]">
+      <span className="inline-flex items-center gap-1.5 flex-wrap">
+        {node.expires_at > 0 && (
+          <span className="text-xs text-ink-soft" title={fmtDate(node.expires_at)}>
+            {fmtDate(node.expires_at).slice(0, 10)}
+          </span>
+        )}
+        {badge && <Badge color={badge.color}>{badge.label}</Badge>}
+        {cost && <span className="text-[11.5px] text-ink-mut">{cost}</span>}
+      </span>
+      {pack > 0 && (
+        <span className="block" title={`本周期物理流量 ${fmtBytes(used)} / 流量包 ${fmtBytes(pack)}（${pct.toFixed(1)}%），以运营商账单为准`}>
+          <span className="block h-1.5 rounded-full bg-[color:var(--line)] overflow-hidden w-[110px]">
+            <span className={`block h-full rounded-full ${pct >= 100 ? 'bg-red-500' : pct >= 80 ? 'bg-amber-500' : 'bg-emerald-500'}`} style={{ width: `${pct}%` }} />
+          </span>
+          <span className="text-[11px] text-ink-mut">{fmtBytes(used)} / {fmtBytes(pack)}</span>
         </span>
       )}
-      {badge && <Badge color={badge.color}>{badge.label}</Badge>}
-      {cost && <span className="text-[11.5px] text-ink-mut">{cost}</span>}
     </span>
   )
 }

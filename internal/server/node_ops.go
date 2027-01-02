@@ -26,6 +26,12 @@ type adminNodeView struct {
 	RuleCount            int      `json:"rule_count"`
 	UserCount            int      `json:"user_count"`
 	DownHops             []string `json:"down_hops,omitempty"`
+	// Traffic pack (v0.26.8): configured size/reset day plus the current
+	// cycle's physical usage, filled by adminViews/pack fill helpers.
+	TrafficPackBytes int64 `json:"traffic_pack_bytes"`
+	TrafficResetDay  int   `json:"traffic_reset_day"`
+	PackUsedBytes    int64 `json:"pack_used_bytes"`
+	PackCycleStart   int64 `json:"pack_cycle_start"`
 }
 
 func (s *Server) adminViews(nodes []*db.Node, lv, sha string, now time.Time) []adminNodeView {
@@ -42,10 +48,31 @@ func (s *Server) adminViews(nodes []*db.Node, lv, sha string, now time.Time) []a
 			v.RuleCount = impact[n.ID].Rules
 			v.UserCount = impact[n.ID].Users
 			v.DownHops = downHopNames(n)
+			s.fillPackUsage(&v, n, now)
 		}
 		views[i] = v
 	}
 	return views
+}
+
+// fillPackUsage computes the current pack cycle's physical usage for one
+// admin view. Nodes without a pack keep zeroes.
+func (s *Server) fillPackUsage(v *adminNodeView, n *db.Node, now time.Time) {
+	if n == nil {
+		return
+	}
+	v.TrafficPackBytes = n.TrafficPackBytes
+	v.TrafficResetDay = n.TrafficResetDay
+	if n.TrafficPackBytes <= 0 {
+		return
+	}
+	used, start, err := s.packUsage(n, now)
+	if err != nil {
+		log.Printf("nodes: pack usage %d: %v", n.ID, err)
+		return
+	}
+	v.PackUsedBytes = used
+	v.PackCycleStart = start.Unix()
 }
 
 func nodeAdminView(n *db.Node) adminNodeView {
@@ -156,6 +183,8 @@ func (s *Server) apiUpdateNodeOps(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt        *int64  `json:"expires_at"`
 		MonthlyCostCents *int64  `json:"monthly_cost_cents"`
 		GroupID          *int64  `json:"group_id"`
+		TrafficPackBytes *int64  `json:"traffic_pack_bytes"`
+		TrafficResetDay  *int    `json:"traffic_reset_day"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonErr(w, http.StatusBadRequest, "invalid request body")
@@ -180,6 +209,27 @@ func (s *Server) apiUpdateNodeOps(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if body.TrafficPackBytes != nil || body.TrafficResetDay != nil {
+		pack, day := cur.TrafficPackBytes, cur.TrafficResetDay
+		if body.TrafficPackBytes != nil {
+			if *body.TrafficPackBytes < 0 {
+				jsonErr(w, http.StatusBadRequest, "流量包不能为负")
+				return
+			}
+			pack = *body.TrafficPackBytes
+		}
+		if body.TrafficResetDay != nil {
+			if *body.TrafficResetDay < 0 || *body.TrafficResetDay > 31 {
+				jsonErr(w, http.StatusBadRequest, "流量重置日需在 0-31 之间（0=自然月）")
+				return
+			}
+			day = *body.TrafficResetDay
+		}
+		if err := db.UpdateNodeTrafficPack(s.DB, id, pack, day); err != nil {
+			jsonErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
 	if body.GroupID != nil {
 		if err := db.SetNodeFolder(s.DB, id, *body.GroupID); err != nil {
 			jsonErr(w, http.StatusBadRequest, err.Error())
@@ -194,5 +244,7 @@ func (s *Server) apiUpdateNodeOps(w http.ResponseWriter, r *http.Request) {
 		jsonErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	jsonOK(w, nodeAdminView(updated))
+	view := nodeAdminView(updated)
+	s.fillPackUsage(&view, updated, time.Now())
+	jsonOK(w, view)
 }

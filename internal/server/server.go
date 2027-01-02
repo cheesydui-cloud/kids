@@ -125,13 +125,14 @@ func NewWithDocsDir(d *sql.DB, docsDir string) (*Server, error) {
 		s.enforceExitQuota(userID)
 	}
 	hub.Redispatch = s.redispatchNodes
-	s.enforcerWg.Add(6)
+	s.enforcerWg.Add(7)
 	safeGo(func() { defer s.enforcerWg.Done(); s.expiryEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.cycleResetEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.landingSyncEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.landingExpiryEnforcer() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.nodeAlertLoop() })
 	safeGo(func() { defer s.enforcerWg.Done(); s.autoswitchLoop() })
+	safeGo(func() { defer s.enforcerWg.Done(); s.batchALoop() })
 	return s, nil
 }
 
@@ -750,6 +751,10 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/probe-hop", s.probeHopEndpoint)
 			r.Get("/dashboard", s.apiDashboard)
+			r.Get("/reconcile", s.apiReconcile)
+			r.Post("/reconcile/scan-alerts", s.apiBatchAScanNow)
+			r.Get("/daily-reports", s.apiListDailyReports)
+			r.Post("/daily-reports/run", s.apiRunDailyReport)
 			r.Post("/sub-fetch", s.apiSubFetch)
 			r.Get("/node-roles", s.apiGetNodeRoles)
 			r.Get("/nodes", s.apiListNodes)

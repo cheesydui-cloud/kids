@@ -68,6 +68,29 @@ function rowLooksPinned(row) {
   return /@[0-9]+\s*$/.test(row.token || '')
 }
 
+function DailyReportList({ reports }) {
+  const [openID, setOpenID] = useState(null)
+  if (!reports) return null
+  const list = reports.reports || []
+  if (!list.length) return <p className="text-[12px] text-ink-mut m-0">暂无日报记录。</p>
+  return (
+    <div className="border border-line rounded-lg divide-y divide-[color:var(--line)]">
+      {list.slice(0, 7).map(r => (
+        <div key={r.id} className="px-3 py-2">
+          <button type="button" className="w-full flex items-center gap-2 text-left" onClick={() => setOpenID(openID === r.id ? null : r.id)}>
+            <span className="text-[13px] font-semibold">{r.day}</span>
+            {r.sent
+              ? <span className="text-[11px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">已发送 · {r.channel}</span>
+              : <span className="text-[11px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">未发送（无通道）</span>}
+            <span className="text-[12px] text-ink-mut ml-auto">{openID === r.id ? '收起' : '展开'}</span>
+          </button>
+          {openID === r.id && <pre className="text-[12px] whitespace-pre-wrap mt-2 mb-1 text-ink-soft">{r.body}</pre>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export default function Settings() {
   const [tab, setTab] = useState('panel')
   const [form, setForm] = useState({
@@ -80,6 +103,9 @@ export default function Settings() {
     alert_telegram_prefix: '',
     alert_clear_telegram: false,
     alert_telegram_chat_id: '',
+    unattr_alert_threshold_mb: 100,
+    daily_report_time: '09:00',
+    daily_report_enabled: true,
     panel_skin: 'xuan',
     logo_url: '',
     show_rate_to_user: false,
@@ -113,6 +139,22 @@ export default function Settings() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [logoBusy, setLogoBusy] = useState(false)
+  const [reports, setReports] = useState(null)
+  const [reportBusy, setReportBusy] = useState(false)
+  const loadReports = () => api.get('/daily-reports').then(d => setReports(d)).catch(() => setReports(null))
+  useEffect(() => { loadReports() }, [])
+  const runReportNow = async () => {
+    setReportBusy(true)
+    try {
+      const rep = await api.post('/daily-reports/run', {})
+      toast(rep.sent ? '日报已发送' : '日报已生成（未配推送通道，仅存记录）')
+      loadReports()
+    } catch (e) {
+      toast(e.message || '生成失败', 'error')
+    } finally {
+      setReportBusy(false)
+    }
+  }
   const [error, setError] = useState('')
   const fileRef = useRef(null)
   const toast = useToast()
@@ -141,6 +183,9 @@ export default function Settings() {
         alert_telegram_prefix: data.alert_telegram_prefix || '',
         alert_clear_telegram: false,
         alert_telegram_chat_id: data.alert_telegram_chat_id || '',
+        unattr_alert_threshold_mb: data.unattr_alert_threshold_mb ?? 100,
+        daily_report_time: data.daily_report_time || '09:00',
+        daily_report_enabled: data.daily_report_enabled !== false,
         panel_skin: normalizeSkin(data.panel_skin),
         logo_url: data.logo_url || '',
         show_rate_to_user: !!data.show_rate_to_user,
@@ -239,6 +284,9 @@ export default function Settings() {
         monitor_url: form.monitor_url,
         alert_webhook_url: form.alert_webhook_url,
         alert_telegram_chat_id: form.alert_telegram_chat_id,
+        unattr_alert_threshold_mb: Math.max(1, parseInt(form.unattr_alert_threshold_mb, 10) || 100),
+        daily_report_time: form.daily_report_time || '09:00',
+        daily_report_enabled: !!form.daily_report_enabled,
         alert_clear_telegram: !!form.alert_clear_telegram,
         panel_skin: form.panel_skin,
         show_rate_to_user: form.show_rate_to_user,
@@ -296,6 +344,9 @@ export default function Settings() {
         alert_telegram_prefix: data.alert_telegram_prefix || '',
         alert_clear_telegram: false,
         alert_telegram_chat_id: data.alert_telegram_chat_id || '',
+        unattr_alert_threshold_mb: data.unattr_alert_threshold_mb ?? 100,
+        daily_report_time: data.daily_report_time || '09:00',
+        daily_report_enabled: data.daily_report_enabled !== false,
         panel_skin: normalizeSkin(data.panel_skin),
         logo_url: data.logo_url || '',
         cf_token_configured: !!data.cf_token_configured,
@@ -678,6 +729,35 @@ export default function Settings() {
                       </label>
                     )}
                     <p className="text-[12px] text-ink-mut m-0">节点离线超过 1 分钟、恢复在线、同步失败时通知。Webhook 收 JSON，Telegram 收同一句中文。留空则不发。不采集主机 CPU 和磁盘。</p>
+                  </div>
+                </div>
+                <div className="flex items-start gap-6 mt-[22px]">
+                  <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft pt-2">未归属告警</label>
+                  <div className="flex-1 max-w-[560px]">
+                    <div className="flex items-center gap-2">
+                      <input className="input-field w-[140px]" type="number" min="1" step="1"
+                        value={form.unattr_alert_threshold_mb} onChange={e => set('unattr_alert_threshold_mb', e.target.value)} />
+                      <span className="text-[13px] text-ink-soft">MB / 小时</span>
+                    </div>
+                    <p className="text-[12px] text-ink-mut mt-1.5 m-0">某节点最近 1 小时新增未归属流量超过该阈值时，通过上方通道发一条告警（写明节点与原因）；增量归零持续 1 小时后发恢复通知。对账明细见「流量对账」页。</p>
+                  </div>
+                </div>
+                <div className="flex items-start gap-6 mt-[22px]">
+                  <label className="w-[110px] flex-shrink-0 text-[14px] text-ink-soft pt-2">客户日报</label>
+                  <div className="flex-1 max-w-[560px] space-y-3">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <button type="button" role="switch" aria-checked={form.daily_report_enabled}
+                        className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors ${form.daily_report_enabled ? 'bg-[color:var(--brand-from)]' : 'bg-gray-600'}`}
+                        onClick={() => set('daily_report_enabled', !form.daily_report_enabled)}>
+                        <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${form.daily_report_enabled ? 'translate-x-6' : 'translate-x-1'}`} />
+                      </button>
+                      <span className="text-[13px] text-ink-soft">每天</span>
+                      <input className="input-field w-[110px]" type="time" value={form.daily_report_time} onChange={e => set('daily_report_time', e.target.value)} />
+                      <span className="text-[13px] text-ink-soft">发送（北京时间）</span>
+                      <button type="button" className="btn-secondary text-xs" disabled={reportBusy} onClick={runReportNow}>{reportBusy ? '生成中…' : '立即生成一份'}</button>
+                    </div>
+                    <p className="text-[12px] text-ink-mut m-0">一条消息汇总四类客户：7 天内到期未续、本周期流量已用 ≥80%、今日新增已停（过期/超额）、昨日跑量异常。没配推送通道时日报只存下面记录里，不会假装发过。</p>
+                    <DailyReportList reports={reports} />
                   </div>
                 </div>
               </>
