@@ -22,10 +22,18 @@ type nodeIPInfo struct {
 	EntryIP        string `json:"entry_ip"`
 	EntryCountry   string `json:"entry_country"`
 	EgressIP       string `json:"egress_ip"`     // effective egress (see effectiveEgress)
-	EgressSource   string `json:"egress_source"` // "manual" | "probed" | "entry" | ""
+	EgressSource   string `json:"egress_source"` // "manual" | "probed" | "observed" | "entry" | ""
 	EgressManual   string `json:"egress_manual"`
 	EgressProbed   string `json:"egress_probed"`
 	EgressProbedAt int64  `json:"egress_probed_at"`
+	// EgressObserved is the panel-observed connection source (v0.26.7),
+	// served only when it is a public IPv4.
+	EgressObserved        string `json:"egress_observed"`
+	EgressObservedAt      int64  `json:"egress_observed_at"`
+	EgressObservedCountry string `json:"egress_observed_country"`
+	// EgressIsPublic says whether the effective egress is a globally
+	// routable IPv4 — the only case where the whitelist badge may show.
+	EgressIsPublic bool   `json:"egress_is_public"`
 	EgressCountry  string `json:"egress_country"`
 	// EgressProbedCountry is the probed value's own country, shown in the
 	// config hint even when a manual override is in effect.
@@ -43,8 +51,12 @@ type nodeIPInfo struct {
 }
 
 // effectiveEgress applies the egress precedence for a node: the admin's
-// manual override wins, then the agent-probed address, then the entry IP
-// (a plain single-IP node, whose egress is its entry by definition).
+// manual override wins, then the agent-probed address, then the
+// panel-observed connection source, then the entry IP (a plain single-IP
+// node, whose egress is its entry by definition). Probed and observed
+// values count only when they are PUBLIC IPv4 addresses (v0.26.7): a NAT
+// box's self-probe is its private LAN address, which is not an egress
+// identity — rows written by v0.26.6 self-heal through this filter.
 func effectiveEgress(n *db.Node, entryIP string) (ip, source string) {
 	if n == nil {
 		return "", ""
@@ -52,8 +64,11 @@ func effectiveEgress(n *db.Node, entryIP string) (ip, source string) {
 	if v := strings.TrimSpace(n.EgressIP); v != "" {
 		return v, "manual"
 	}
-	if v := strings.TrimSpace(n.EgressIPProbed); v != "" {
+	if v := strings.TrimSpace(n.EgressIPProbed); publicIPv4(v) {
 		return v, "probed"
+	}
+	if v := strings.TrimSpace(n.EgressIPObserved); publicIPv4(v) {
+		return v, "observed"
 	}
 	if entryIP != "" {
 		return entryIP, "entry"
@@ -93,11 +108,22 @@ func (s *Server) nodeIPInfo(n *db.Node) nodeIPInfo {
 		info.EntryCountry = sharedGeo.countryForHost(n.RelayHost)
 	}
 	info.EgressManual = strings.TrimSpace(n.EgressIP)
-	info.EgressProbed = strings.TrimSpace(n.EgressIPProbed)
-	info.EgressProbedAt = n.EgressIPProbedAt
+	// Serve the probed/observed values only when they are public IPv4: a
+	// private stored probe (a NAT box's LAN address, possibly written by
+	// v0.26.6) must never be presented as an egress anywhere in the API.
+	if v := strings.TrimSpace(n.EgressIPProbed); publicIPv4(v) {
+		info.EgressProbed = v
+		info.EgressProbedAt = n.EgressIPProbedAt
+	}
+	if v := strings.TrimSpace(n.EgressIPObserved); publicIPv4(v) {
+		info.EgressObserved = v
+		info.EgressObservedAt = n.EgressIPObservedAt
+	}
 	info.EgressIP, info.EgressSource = effectiveEgress(n, info.EntryIP)
 	info.EgressCountry = sharedGeo.countryForHost(info.EgressIP)
 	info.EgressProbedCountry = sharedGeo.countryForHost(info.EgressProbed)
+	info.EgressObservedCountry = sharedGeo.countryForHost(info.EgressObserved)
+	info.EgressIsPublic = publicIPv4(info.EgressIP)
 	info.WhitelistIP = info.EgressIP
 	info.DualIP = info.EntryIP != "" && info.EgressIP != "" && info.EntryIP != info.EgressIP
 	return info

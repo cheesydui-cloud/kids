@@ -83,15 +83,26 @@ func (g *geoResolver) countryForHost(host string) string {
 // countryForNode picks the country the topology flag shows for a node.
 // Since v0.26.6 that is the node's EGRESS country: a dual-IP node's flag
 // must sit where its traffic (and the segment probes) actually leave from,
-// not where the previous hop dials in. The effective egress is the manual
-// override first, then the agent-probed address; when neither yields a
-// country, fall back to the entry side — the relay host users connect to
-// first, then its v6 relay host, then the registered address.
+// not where the previous hop dials in. The chain follows the effective
+// egress precedence — manual override, then the agent-probed address,
+// then the panel-observed connection source — with probed/observed values
+// counting only when they are public IPv4 (v0.26.7: a NAT box's private
+// self-probe must never steer the flag). When no egress yields a country,
+// fall back to the entry side — the relay host users connect to first,
+// then its v6 relay host, then the registered address.
 func (g *geoResolver) countryForNode(n *db.Node) string {
 	if n == nil {
 		return ""
 	}
-	for _, h := range []string{n.EgressIP, n.EgressIPProbed, n.RelayHost, n.RelayHostV6, n.Address} {
+	candidates := []string{n.EgressIP}
+	if publicIPv4(strings.TrimSpace(n.EgressIPProbed)) {
+		candidates = append(candidates, n.EgressIPProbed)
+	}
+	if publicIPv4(strings.TrimSpace(n.EgressIPObserved)) {
+		candidates = append(candidates, n.EgressIPObserved)
+	}
+	candidates = append(candidates, n.RelayHost, n.RelayHostV6, n.Address)
+	for _, h := range candidates {
 		if cc := g.countryForHost(hostOnly(h)); cc != "" {
 			return cc
 		}

@@ -69,6 +69,15 @@ func (ac *agentConn) maybeTouchLastSeen(d *sql.DB) {
 	if err := db.TouchNodeLastSeen(d, ac.nodeID); err != nil {
 		ac.lastSeenUnix.CompareAndSwap(now, prev)
 		log.Printf("hub: TouchNodeLastSeen node %d: %v", ac.nodeID, err)
+		return
+	}
+	// Keep the panel-observed egress fresh on the same throttle: the
+	// source address of this live connection is the node's public NAT
+	// identity (v0.26.7). Public IPv4 only, like the hello path.
+	if publicIPv4(ac.connectIP) {
+		if err := db.SetNodeEgressObserved(d, ac.nodeID, ac.connectIP, time.Now().Unix()); err != nil {
+			log.Printf("hub: SetNodeEgressObserved node %d: %v", ac.nodeID, err)
+		}
 	}
 }
 

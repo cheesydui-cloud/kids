@@ -165,11 +165,21 @@ type Node struct {
 	// node's outbound identity; EgressIPProbed is the agent's latest
 	// self-probed outbound IPv4, refreshed on every hello, with
 	// EgressIPProbedAt its unix time. The effective egress — what the next
-	// hop and any whitelist see as this node — is override, else probed,
-	// else the entry address. Empty on both means "same as entry".
+	// hop and any whitelist see as this node — is override, else a PUBLIC
+	// probed value, else the panel-observed connection source (below),
+	// else the entry address. Empty everywhere means "same as entry". A
+	// non-public probed value (a NAT box's LAN address) never counts.
 	EgressIP         string `json:"egress_ip"`
 	EgressIPProbed   string `json:"egress_ip_probed"`
 	EgressIPProbedAt int64  `json:"egress_ip_probed_at"`
+	// EgressIPObserved is the source address of the agent's control
+	// connection as seen by the panel (v0.26.7), with its unix time. On a
+	// NAT box the self-probe returns the private LAN address while this
+	// observed address is the public NAT identity; only public IPv4
+	// values are stored. Readers additionally filter non-public probed
+	// values, so private rows written by v0.26.6 self-heal.
+	EgressIPObserved   string `json:"egress_ip_observed"`
+	EgressIPObservedAt int64  `json:"egress_ip_observed_at"`
 }
 
 // NodeChildHop is one member of a composite node's chain, resolved to its
@@ -216,9 +226,9 @@ type Rule struct {
 	ExitBytes int64 `json:"exit_bytes"`
 	// Directional totals come from the last-hop ledger. Cycle columns count
 	// hours at or after the owner's cycle_start hour. They are display fields.
-	UpBytes       int64 `json:"up_bytes"`
-	DownBytes     int64 `json:"down_bytes"`
-	CycleUpBytes  int64 `json:"cycle_up_bytes"`
+	UpBytes        int64 `json:"up_bytes"`
+	DownBytes      int64 `json:"down_bytes"`
+	CycleUpBytes   int64 `json:"cycle_up_bytes"`
 	CycleDownBytes int64 `json:"cycle_down_bytes"`
 }
 
@@ -603,10 +613,9 @@ func ResetNodeSecret(d *sql.DB, id int64) (string, error) {
 	return plaintext, nil
 }
 
-
 // NOTE: scanNode and the inline scan in grants.go (ListNodesForUser) read these
 // columns in this exact order — keep all three in lockstep when adding a column.
-const nodeCols = `id,name,node_type,owner_id,address,secret,relay_host,relay_host_v6,online,agent_version,agent_sha,last_seen,last_apply_at,last_error,last_warning,disabled,local_migrated_at,port_range,created_at,last_upgrade_at,last_upgrade_version,last_upgrade_status,last_upgrade_error,sort_order,relay_host_declared,relay_host_v6_declared,roles,no_direct_exit,backend_ip,cf_sync,cf_zone_id,cf_record_name,cf_last_sync_at,cf_last_error,cf_last_ip,group_id,group_name,remark,expires_at,monthly_cost_cents,last_disconnect_reason,last_disconnect_at,egress_note,resource_warning,egress_ip,egress_ip_probed,egress_ip_probed_at`
+const nodeCols = `id,name,node_type,owner_id,address,secret,relay_host,relay_host_v6,online,agent_version,agent_sha,last_seen,last_apply_at,last_error,last_warning,disabled,local_migrated_at,port_range,created_at,last_upgrade_at,last_upgrade_version,last_upgrade_status,last_upgrade_error,sort_order,relay_host_declared,relay_host_v6_declared,roles,no_direct_exit,backend_ip,cf_sync,cf_zone_id,cf_record_name,cf_last_sync_at,cf_last_error,cf_last_ip,group_id,group_name,remark,expires_at,monthly_cost_cents,last_disconnect_reason,last_disconnect_at,egress_note,resource_warning,egress_ip,egress_ip_probed,egress_ip_probed_at,egress_ip_observed,egress_ip_observed_at`
 
 func GetNode(d DBTX, id int64) (*Node, error) {
 	row := d.QueryRow(`SELECT `+nodeCols+` FROM nodes WHERE id = ?`, id)
@@ -635,6 +644,7 @@ func scanNode(r rowScanner) (*Node, error) {
 		&n.GroupID, &n.GroupName, &n.Remark, &n.ExpiresAt, &n.MonthlyCostCents,
 		&n.LastDisconnectReason, &n.LastDisconnectAt, &n.EgressNote, &n.ResourceWarning,
 		&n.EgressIP, &n.EgressIPProbed, &n.EgressIPProbedAt,
+		&n.EgressIPObserved, &n.EgressIPObservedAt,
 	); err != nil {
 		return nil, err
 	}
@@ -694,6 +704,15 @@ func UpdateNodeEgressIP(d *sql.DB, id int64, ip string) error {
 // from its hello, with the time it was reported.
 func SetNodeEgressProbed(d *sql.DB, id int64, ip string, at int64) error {
 	_, err := d.Exec(`UPDATE nodes SET egress_ip_probed=?, egress_ip_probed_at=? WHERE id=?`,
+		strings.TrimSpace(ip), at, id)
+	return err
+}
+
+// SetNodeEgressObserved records the source address of the agent's control
+// connection as observed by the panel (hello and heartbeat), with the
+// time it was seen. Callers store public IPv4 values only.
+func SetNodeEgressObserved(d *sql.DB, id int64, ip string, at int64) error {
+	_, err := d.Exec(`UPDATE nodes SET egress_ip_observed=?, egress_ip_observed_at=? WHERE id=?`,
 		strings.TrimSpace(ip), at, id)
 	return err
 }

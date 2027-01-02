@@ -150,6 +150,7 @@ func ListNodesForUser(d *sql.DB, userID int64) ([]*Node, []*UserNode, error) {
 			&n.GroupID, &n.GroupName, &n.Remark, &n.ExpiresAt, &n.MonthlyCostCents,
 			&n.LastDisconnectReason, &n.LastDisconnectAt, &n.EgressNote, &n.ResourceWarning,
 			&n.EgressIP, &n.EgressIPProbed, &n.EgressIPProbedAt,
+			&n.EgressIPObserved, &n.EgressIPObservedAt,
 			&g.MaxForwards, &g.TrafficQuotaBytes, &g.RateLimitMBytes, &g.RateMbps, &g.GrantedAt, &g.CycleRaw,
 		); err != nil {
 			return nil, nil, err

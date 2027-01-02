@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -113,6 +112,10 @@ type agentConn struct {
 	ws      *websocket.Conn
 	writeCh chan []byte
 	closed  chan struct{}
+	// connectIP is the source address of this control connection as the
+	// panel sees it (extractIP of the upgrade request). On a NAT box it
+	// is the machine's public NAT address — the panel-observed egress.
+	connectIP string
 
 	// counterWake is a coalescing signal (buffer 1). The reader merges samples
 	// into counterPending and returns; counterLoop does the database work.
@@ -224,6 +227,8 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	connectIP := extractIP(r)
+
 	// Register before hello_ack so both sides can rely on the invariant
 	// "hello_ack visible => conn is in the hub map".
 	ac := &agentConn{
@@ -235,6 +240,7 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		closed:      make(chan struct{}),
 		pending:     make(map[string]chan json.RawMessage),
 		counterWake: make(chan struct{}, 1),
+		connectIP:   connectIP,
 	}
 	ac.lastSeenUnix.Store(time.Now().UnixNano())
 	h.registerConn(ac)
@@ -257,7 +263,6 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	connectIP := extractIP(r)
 	prevAddress := node.Address
 	if err := db.MarkNodeOnline(h.DB, node.ID, hello.AgentVersion, hello.AgentSHA, connectIP); err != nil {
 		log.Printf("hub: MarkNodeOnline: %v", err)
@@ -277,17 +282,31 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	fillNodeRelayHosts(h.DB, node, connectIP, hello.ProbedV4, hello.ProbedV6, hello.DeclaredRelayHost, hello.DeclaredRelayHostV6, hello.ControlProxy, hello.ReachableV4)
 	// Persist the agent's self-probed outbound IPv4 as the node's probed
 	// egress (v0.26.6): on a dual-IP node this — not the relay host — is
-	// the address the next hop and any whitelist see. Garbage from a
-	// misbehaving agent is ignored rather than stored.
-	if ip := strings.TrimSpace(hello.ProbedV4); ip != "" {
-		if a, err := netip.ParseAddr(ip); err == nil && a.Is4() {
-			now := time.Now().Unix()
-			if err := db.SetNodeEgressProbed(h.DB, node.ID, ip, now); err != nil {
-				log.Printf("hub: SetNodeEgressProbed: %v", err)
-			} else {
-				node.EgressIPProbed = ip
-				node.EgressIPProbedAt = now
-			}
+	// the address the next hop and any whitelist see. Only a PUBLIC IPv4
+	// is stored (v0.26.7): an agent behind NAT probes its default-route
+	// local source address — the box's private LAN address (nb.ix
+	// reported 172.16.2.29) — which is not an egress identity at all.
+	if ip := strings.TrimSpace(hello.ProbedV4); publicIPv4(ip) {
+		now := time.Now().Unix()
+		if err := db.SetNodeEgressProbed(h.DB, node.ID, ip, now); err != nil {
+			log.Printf("hub: SetNodeEgressProbed: %v", err)
+		} else {
+			node.EgressIPProbed = ip
+			node.EgressIPProbedAt = now
+		}
+	}
+	// Record the panel-observed egress (v0.26.7): the source address of
+	// this very connection. For a NAT box whose self-probe is private,
+	// this is the only truthful public identity the panel has — the NAT
+	// address the next hop actually sees. Public IPv4 only; an IPv6 or
+	// private (tunneled) control source is not an IPv4 egress.
+	if publicIPv4(connectIP) {
+		now := time.Now().Unix()
+		if err := db.SetNodeEgressObserved(h.DB, node.ID, connectIP, now); err != nil {
+			log.Printf("hub: SetNodeEgressObserved: %v", err)
+		} else {
+			node.EgressIPObserved = connectIP
+			node.EgressIPObservedAt = now
 		}
 	}
 	// After fill, so a first seed of an empty relay does not look like a change.

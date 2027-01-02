@@ -140,3 +140,23 @@ func TestRecordSpeedFeedsRateWindowFromEntryHopOnly(t *testing.T) {
 		t.Fatalf("RuleRecentBytes = %d, want 1000 (entry hop only, not hop-summed 2000)", got)
 	}
 }
+
+func TestGeoResolverNodeEgressObserved(t *testing.T) {
+	g := &geoResolver{cache: map[string]geoCacheEntry{}}
+	// NAT shape: private self-probe must not steer the flag; the public
+	// panel-observed source (JP) is the node's egress country.
+	n := &db.Node{RelayHost: "114.111.176.37", EgressIPProbed: "172.16.2.29", EgressIPObserved: "133.18.42.107"}
+	if got := g.countryForNode(n); got != "JP" {
+		t.Errorf("observed egress country: got %q, want JP", got)
+	}
+	// No observed value: private probed is skipped, entry country wins.
+	n.EgressIPObserved = ""
+	if got := g.countryForNode(n); got != "CN" {
+		t.Errorf("private probed skipped to entry: got %q, want CN", got)
+	}
+	// A private observed value is skipped the same way.
+	n.EgressIPObserved = "10.0.0.9"
+	if got := g.countryForNode(n); got != "CN" {
+		t.Errorf("private observed skipped to entry: got %q, want CN", got)
+	}
+}

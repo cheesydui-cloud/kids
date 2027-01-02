@@ -20,6 +20,8 @@ func TestEgressChangeNote(t *testing.T) {
 		{"domain relay", "1.1.1.1", "2.2.2.2", "exit.example", "", false, true},
 		{"no previous", "", "2.2.2.2", "9.9.9.9", "", false, true},
 		{"v6 connect", "1.1.1.1", "2001:db8::1", "9.9.9.9", "", false, true},
+		{"private connect ignored", "1.1.1.1", "172.16.2.29", "9.9.9.9", "", false, true},
+		{"cgnat connect ignored", "1.1.1.1", "100.64.0.5", "9.9.9.9", "", false, true},
 	}
 	for _, tc := range cases {
 		got := egressChangeNote(tc.prev, tc.connect, tc.relay, tc.declared, tc.declFlag)

@@ -898,3 +898,79 @@ func TestHubKeepsManualRelayHostWhenControlIsProxied(t *testing.T) {
 		t.Errorf("RelayHost = %q, want unchanged 203.0.113.50", got.RelayHost)
 	}
 }
+
+// TestHubHelloIgnoresPrivateProbedEgress reproduces the fault the user hit
+// on nb.ix (v0.26.6): the agent sits on a NAT box and probes its
+// default-route local source address — the machine's PRIVATE address
+// (172.16.2.29), not a public egress. The panel must not store it as the
+// probed egress; a private address is not an outbound identity and can
+// never be whitelisted.
+func TestHubHelloIgnoresPrivateProbedEgress(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	c := dialWS(t, srv)
+	hp, _ := json.Marshal(wsproto.Hello{NodeToken: "tok-good", AgentVersion: "v1.0", OS: "linux", Arch: "amd64", ProbedV4: "172.16.2.29"})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	env := recvEnvelope(t, c)
+	var ack wsproto.HelloAck
+	json.Unmarshal(env.Payload, &ack)
+	if ack.Error != "" {
+		t.Fatalf("hello_ack error: %s", ack.Error)
+	}
+	syncByPing(t, c)
+	got, err := db.GetNode(hub.DB, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EgressIPProbed != "" {
+		t.Fatalf("egress_ip_probed = %q, want empty (private probe 172.16.2.29 must not be stored)", got.EgressIPProbed)
+	}
+}
+
+// TestHubHelloStoresObservedPublicIP covers the panel-observed egress: the
+// agent's self-probe is its private LAN address (filtered), but it reaches
+// the panel from a public source address, which the panel records as the
+// observed egress with a timestamp.
+func TestHubHelloStoresObservedPublicIP(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	c := dialWSWithForwardedFor(t, srv, "133.18.42.107")
+	hp, _ := json.Marshal(wsproto.Hello{NodeToken: "tok-good", AgentVersion: "v1.0", OS: "linux", Arch: "amd64", ProbedV4: "172.16.2.29"})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	env := recvEnvelope(t, c)
+	var ack wsproto.HelloAck
+	json.Unmarshal(env.Payload, &ack)
+	if ack.Error != "" {
+		t.Fatalf("hello_ack error: %s", ack.Error)
+	}
+	syncByPing(t, c)
+	got, err := db.GetNode(hub.DB, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EgressIPProbed != "" {
+		t.Fatalf("egress_ip_probed = %q, want empty (private probe filtered)", got.EgressIPProbed)
+	}
+	if got.EgressIPObserved != "133.18.42.107" || got.EgressIPObservedAt <= 0 {
+		t.Fatalf("egress_ip_observed = %q at %d, want 133.18.42.107 with a fresh timestamp", got.EgressIPObserved, got.EgressIPObservedAt)
+	}
+}
+
+// A loopback/private control source is not a public egress: nothing is
+// recorded as observed, while a public self-probe still lands as probed.
+func TestHubHelloNoObservedFromPrivateSource(t *testing.T) {
+	srv, hub, n := newHubTestServer(t)
+	c := dialWS(t, srv)
+	hp, _ := json.Marshal(wsproto.Hello{NodeToken: "tok-good", AgentVersion: "v1.0", OS: "linux", Arch: "amd64", ProbedV4: "133.18.42.107"})
+	sendJSON(t, c, wsproto.Envelope{Type: wsproto.TypeHello, ID: "1", Payload: hp})
+	_ = recvEnvelope(t, c)
+	syncByPing(t, c)
+	got, err := db.GetNode(hub.DB, n.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.EgressIPProbed != "133.18.42.107" {
+		t.Fatalf("egress_ip_probed = %q, want 133.18.42.107", got.EgressIPProbed)
+	}
+	if got.EgressIPObserved != "" {
+		t.Fatalf("egress_ip_observed = %q, want empty (loopback source is not public)", got.EgressIPObserved)
+	}
+}

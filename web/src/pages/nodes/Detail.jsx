@@ -552,10 +552,11 @@ export default function NodeDetail() {
                   <>
                     <SensText blurred={blurred}>{ipInfo.egress_ip}</SensText>
                     {ipInfo.egress_country && <span className="ml-2.5 font-sans text-[12.5px] text-ink-mut"><FlagImg cc={ipInfo.egress_country} />{ccName(ipInfo.egress_country)}</span>}
-                    <span className="ml-2 align-middle font-sans text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 border-[1.5px] border-emerald-500/55 rounded-full px-2 py-[1px]">加白取此 IP</span>
+                    {ipInfo.egress_is_public && <span className="ml-2 align-middle font-sans text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 border-[1.5px] border-emerald-500/55 rounded-full px-2 py-[1px]">加白取此 IP</span>}
                     <div className="font-sans text-[12px] text-ink-mut mt-0.5">
                       {ipInfo.egress_source === 'manual' && '手动设置 · '}
                       {ipInfo.egress_source === 'probed' && <>Agent 自动探测上报 · {fmtTime(ipInfo.egress_probed_at || null)} · </>}
+                      {ipInfo.egress_source === 'observed' && <>面板观察 · {fmtTime(ipInfo.egress_observed_at || null)} · Agent 连入面板时的来源地址（NAT 机器的公网身份） · </>}
                       {ipInfo.egress_source === 'entry' && '与入口相同 · '}
                       流量真正出去的身份，下一跳与落地看到的来源就是它
                     </div>
@@ -728,12 +729,18 @@ export default function NodeDetail() {
               </form>
             </ConfigField>
 
-            <ConfigField label={<>出口 IP <span className="ml-1 align-middle text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 border-[1.5px] border-emerald-500/55 rounded-full px-2 py-[1px]">加白取此 IP</span></>}
-              hint={ipInfo.egress_probed
-                ? `Agent 探测值：${ipInfo.egress_probed}${ipInfo.egress_probed_country ? `（${ccName(ipInfo.egress_probed_country)}` : ''}${ipInfo.egress_probed_at ? `，${fmtTime(ipInfo.egress_probed_at)} 上报` : ''}${ipInfo.egress_probed_country ? '）' : ''}。留空即用探测值；手动填写可覆盖。下一跳加白、拓扑国旗都按这个 IP 算`
-                : 'Agent 尚未上报探测值。留空时按入口 IP 算；手动填写可覆盖。下一跳加白、拓扑国旗都按这个 IP 算'}>
+            <ConfigField label={<>出口 IP {ipInfo.egress_is_public && <span className="ml-1 align-middle text-[11px] font-semibold text-emerald-700 dark:text-emerald-300 border-[1.5px] border-emerald-500/55 rounded-full px-2 py-[1px]">加白取此 IP</span>}</>}
+              hint={[
+                ipInfo.egress_probed
+                  ? `Agent 探测值：${ipInfo.egress_probed}${ipInfo.egress_probed_country ? `（${ccName(ipInfo.egress_probed_country)}` : ''}${ipInfo.egress_probed_at ? `，${fmtTime(ipInfo.egress_probed_at)} 上报` : ''}${ipInfo.egress_probed_country ? '）' : ''}`
+                  : 'Agent 暂无公网探测值（NAT 机器探测到的是内网地址，不作数）',
+                ipInfo.egress_observed
+                  ? `面板观察值：${ipInfo.egress_observed}${ipInfo.egress_observed_country ? `（${ccName(ipInfo.egress_observed_country)}` : ''}${ipInfo.egress_observed_at ? `，${fmtTime(ipInfo.egress_observed_at)} 观察到` : ''}${ipInfo.egress_observed_country ? '）' : ''}`
+                  : null,
+                '留空时按 探测 → 面板观察 → 入口 IP 的顺序取；手动填写可覆盖。下一跳加白、拓扑国旗都按这个 IP 算',
+              ].filter(Boolean).join('。')}>
               <form onSubmit={saveEgress} className="flex gap-2">
-                <input className="input-field font-mono flex-1" value={egressIP} onChange={e => setEgressIP(e.target.value)} placeholder="留空 = 用 Agent 探测值" />
+                <input className="input-field font-mono flex-1" value={egressIP} onChange={e => setEgressIP(e.target.value)} placeholder="留空 = 自动（探测 → 面板观察 → 入口）" />
                 <button type="submit" className="btn-primary flex-none px-5">保存</button>
               </form>
             </ConfigField>
